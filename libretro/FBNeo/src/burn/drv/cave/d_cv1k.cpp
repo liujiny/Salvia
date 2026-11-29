@@ -28,6 +28,8 @@ struct DropDetail {
 	UINT64 stag_ticks, rep_ticks, snap_ticks, ons_ticks, stag_px, stag_calls, bpx[4];
 };
 // Capture all frames around the three reference spikes, including fast ones.
+extern void ymz770_music_sample(unsigned);
+extern void ymz770_music_report(void (*)(const char*));
 extern UINT64 epic12_review_column3_pixels();
 extern UINT64 epic12_review_frame_hash(unsigned *);
 struct BossAnchor { unsigned frame, pc[4]; unsigned pixels_hashed; UINT64 image_hash; UINT64 calls, pixels, ticks, total, column3_pixels; };
@@ -105,6 +107,7 @@ void cv1k_review_report(void (*emit)(const char*))
         cv1k_review.samples, cv1k_review.invalid, DriverClock, nBurnRenderCores,
         (unsigned)DrvDips[0], (unsigned)DrvDips[1], (unsigned)DrvDips[2], (unsigned)DrvDips[3], nBurnBpp);
     emit(text);
+    ymz770_music_report(emit);
     LARGE_INTEGER frequency;
     if (cv1k_review.samples && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
         double unit = 1000.0 / (double)frequency.QuadPart;
@@ -823,8 +826,12 @@ static void init_speedhack()
 	speedhack_set(hack_ram, hack_pc);
 }
 
+#ifdef _XBOX
+#endif
 static INT32 DrvInit()
 {
+#ifdef _XBOX
+#endif
 #ifdef _XBOX
 	cv1k_review.clear_window();
 	cv1k_review_tail.clear_window();
@@ -1083,6 +1090,16 @@ static INT32 DrvFrame()
 	INT32 nInterleave = 240;
 	INT32 nCyclesTotal[1] = { DriverClock / 60 };
 	INT32 nCyclesDone[1] = { nExtraCycles[0] };
+#ifdef _XBOX
+    INT32 bus_wait = 0;
+    if (!(DrvDips[1] & 8) && !(DrvDips[2] & 0x20)) {
+        if (nCyclesDone[0] > 0) {
+            bus_wait = nCyclesDone[0];
+            nCyclesDone[0] = 0;
+        }
+        Sh3SetBlitWait(&bus_wait);
+    }
+#endif
 
 	Sh3Open(0);
 
@@ -1108,9 +1125,16 @@ static INT32 DrvFrame()
 
 	if (pBurnSoundOut) {
 		ymz770_update(pBurnSoundOut, nBurnSoundLen);
+#if defined(_XBOX) && SALVIA_FBNEO_DIAGNOSTICS
+        ymz770_music_sample(cv1k_review.frames);
+#endif
 	}
 
 	nExtraCycles[0] = nCyclesDone[0] - nCyclesTotal[0];
+#ifdef _XBOX
+    Sh3SetBlitWait(NULL);
+    nExtraCycles[0] += bus_wait;
+#endif
 
 	Sh3Close();
 

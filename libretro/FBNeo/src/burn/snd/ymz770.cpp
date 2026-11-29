@@ -130,6 +130,41 @@ static ymz_channel m_channels[16];
 static ymz_sequence m_sequences[8];
 static ymz_sqc m_sqcs[8];
 
+#ifdef _XBOX
+// Private diagnostic build. One record per second, published at pause.
+struct MusicSample {
+    unsigned frame, active, seq_active;
+    UINT8 phrase[8], sequence[8], level[8];
+};
+static MusicSample music_samples[300];
+static unsigned music_count;
+void ymz770_music_sample(unsigned frame) {
+    if (frame == 0) music_count = 0;
+    if (frame % 60 || music_count >= 300) return;
+    MusicSample &s = music_samples[music_count++];
+    s.frame = frame;
+    s.active = s.seq_active = 0;
+    for (unsigned i=0; i<8; ++i) {
+        const ymz_channel &c = m_channels[i];
+        if (c.is_playing || c.output_remaining) s.active |= 1u << i;
+        if (m_sequences[i].is_playing) s.seq_active |= 1u << i;
+        s.phrase[i] = (UINT8)c.phrase;
+        s.sequence[i] = (UINT8)m_sequences[i].sequence;
+        s.level[i] = c.volume2;
+    }
+}
+void ymz770_music_report(void (*emit)(const char*)) {
+    char buf[512];
+    for (unsigned j=0; j<music_count; ++j) {
+        const MusicSample &s=music_samples[j];
+        int n=sprintf(buf,"music frame=%u active=%02x seq_active=%02x",s.frame,s.active,s.seq_active);
+        for(unsigned i=0;i<8;++i)
+            n+=sprintf(buf+n," %02x/%02x/%02x",s.sequence[i],s.phrase[i],s.level[i]);
+        emit(buf);
+    }
+}
+#endif
+
 static INT32 ymz_initted = 0;
 
 //-------------------------------------------------
