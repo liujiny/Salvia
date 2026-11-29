@@ -80,6 +80,7 @@ struct Sh3PpcState {
  // generated stores read through this structure. NULL unless the diagnostics
  // build compiles the mechanism in.
  UINT8 *code_stamp;
+ UINT32 chain_allow;
 };
 static Sh3PpcState sh3_ppc_state;
 // Driver-owned idle configuration, used by servicing and diagnostics. Never scanned
@@ -126,7 +127,7 @@ void Sh3SetDrcReadMirror(UINT8*, UINT32, UINT32, INT32) {}
 void Sh3SetDrcIdleWatch(const UINT32*, const UINT32*) {}
 void Sh3SetDrcDeviceRead(INT32, UINT32, INT32) {}
 INT32 Sh3SetDrcRam(UINT8*, UINT32, UINT32, UINT32) { return 0; }
-void Sh3DrcPrecompile(UINT32, UINT32, INT32) {}
+void Sh3DrcPrecompile(UINT32, UINT32, INT32, const Sh3AotSeed *, unsigned) {}
 UINT32 Sh3DrcCompileCount() { return 0; }
 UINT64 Sh3DrcGetCompileTicksFrame() { return 0; }
 void Sh3DrcResetCompileTicksFrame() {}

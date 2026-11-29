@@ -341,13 +341,13 @@ int main() {
  UINT8 *other_ram=(UINT8*)calloc(1,0x10000);
  *(UINT32*)(other_ram+0x5000)=0xaabbccdd;
  Sh3MapMemory(other_ram,0x0c000000,0x0c00ffff,MAP_READ);
- if(Sh3Ppc::ram_window.base || Sh3Ppc::used)return 12;
+ if(Sh3Ppc::ram_window.base || Sh3Ppc::used > Sh3Ppc::TRAMPOLINE_WORDS)return 12;
  if(!Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000))return 13;
  state(1);{UINT16 *p=(UINT16*)(ram+0x100);p[0]=0x6212;p[1]=0xffff;m_r[1]=0x0c005000;check();}
  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_READ);free(other_ram);
  if(Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000))return 14;
  Sh3MapHandler(0,0x0c000000,0x0c00ffff,MAP_WRITE);
- if(Sh3Ppc::ram_window.base || Sh3Ppc::used)return 15;
+ if(Sh3Ppc::ram_window.base || Sh3Ppc::used > Sh3Ppc::TRAMPOLINE_WORDS)return 15;
  state(1);{UINT16 *p=(UINT16*)(ram+0x100);p[0]=0x2132;p[1]=0xffff;m_r[1]=0x0c005000;check();}
  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_WRITE);
  if(!Sh3SetDrcRam(ram,0x0c000001,0x10000,0x10000) ||
@@ -378,7 +378,7 @@ int main() {
   m_sh4_icount=4;check();
  }
  Sh3SetReadLongHandler(1,read32);
- if(Sh3Ppc::ram_window.base || sh3_ppc_state.read_mirror || Sh3Ppc::used)return 18;
+ if(Sh3Ppc::ram_window.base || sh3_ppc_state.read_mirror || Sh3Ppc::used > Sh3Ppc::TRAMPOLINE_WORDS)return 18;
  state(1);{UINT16 *p=(UINT16*)(ram+0x100);p[0]=0x6212;p[1]=0xffff;m_r[1]=0x0c005000;check();}
  Sh3SetReadLongHandler(1,mirror32);
  printf("EDGE mirrored direct RAM / watched reads / handler invalidation PASS\n");
@@ -399,9 +399,9 @@ int main() {
   check();
  }
  // Lifecycle clears lookup entries, but keeps CPU registers and mapped RAM.
- sh3_drc_reset();if(Sh3Ppc::used) return 6;
+ sh3_drc_reset();if(Sh3Ppc::used > Sh3Ppc::TRAMPOLINE_WORDS) return 6;
  state(1);((UINT16*)(ram+0x100))[0]=0xe333;((UINT16*)(ram+0x100))[1]=0xffff;check();
- Sh3Scan(ACB_WRITE|ACB_DRIVER_DATA);if(Sh3Ppc::used)return 7;
+ Sh3Scan(ACB_WRITE|ACB_DRIVER_DATA);if(Sh3Ppc::used > Sh3Ppc::TRAMPOLINE_WORDS)return 7;
  state(1);check();
  // Tiny time slices, pending interrupts and delayed slots take the original
  // dispatch path; the full game test also exercises these in normal runs.
@@ -469,7 +469,7 @@ int main() {
   if(direct && Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000))return 27;
   Sh3MapHandler(handler,devices[slot]&~65535u,(devices[slot]&~65535u)+65535u,MAP_READ);
   Sh3SetReadLongHandler(handler,device32);Sh3SetDrcDeviceRead(slot,devices[slot],handler);
-  if(Sh3Ppc::used)return 28;
+  if(Sh3Ppc::used > Sh3Ppc::TRAMPOLINE_WORDS)return 28;
   for(unsigned v=0;v<16;++v)for(unsigned n=0;n<16;++n)for(unsigned m=0;m<16;++m) {
    state(1);UINT16 *p=(UINT16*)(ram+0x100);unsigned op=0x6002|(n<<8)|(m<<4);
    p[0]=v&1?0xa00e:(UINT16)op;p[1]=v&1?(UINT16)op:0xffff;
@@ -495,7 +495,7 @@ int main() {
   m_r[1]=devices[slot];check();++device_cases;
   Sh3MapHandler(handler,devices[slot]&~65535u,(devices[slot]&~65535u)+65535u,MAP_READ);
   Sh3SetReadLongHandler(handler,device32);
-  Sh3SetDrcDeviceRead(slot,0,-1);if(Sh3Ppc::used || sh3_device_reads[slot].callback)return 30;
+  Sh3SetDrcDeviceRead(slot,0,-1);if(Sh3Ppc::used > Sh3Ppc::TRAMPOLINE_WORDS || sh3_device_reads[slot].callback)return 30;
   state(1);{UINT16 *p=(UINT16*)(ram+0x100);p[0]=0x6012;p[1]=0xffff;}
   m_r[1]=devices[slot];check();++device_cases;
   Sh3SetReadLongHandler(handler,slot?original_lower:read32);
@@ -583,6 +583,68 @@ int main() {
  Sh3DrcPrecompile(0x0c000000, 0x10000);
  if(Sh3Ppc::used <= precompiled_used_before)return 32;
  printf("EDGE AOT precompilation / BFS control flow traversal PASS\n");
+ {
+  UINT16 *p=(UINT16*)(ram+0x300);
+  p[0]=0x0009; // nop
+  p[1]=0xa000; // bra 0x0c000306 (pc=0x302+4+0=0x306)
+  p[2]=0x0009; // nop
+  p[3]=0x7001; // add #1, r0
+  p[4]=0xaffb; // bra 0x0c000300 (pc=0x308+4-10=0x302? -5*2=-10 -> 0x30c-10=0x302; -6*2=-12 -> 0x30c-12=0x300)
+  p[4]=0xaffa; // bra 0x0c000300
+  p[5]=0x0009; // nop
+  state(1); m_pc=0x0c000300; m_r[0]=0; m_sh4_icount=4;
+  if(!sh3_drc_dispatch_impl<true,false>()) return 33;
+  m_sh4_icount=4;
+  if(!sh3_drc_dispatch_impl<true,false>()) return 34;
+  m_r[0]=0; m_sh4_icount=20;
+  sh3_drc_work.clear();
+  if(!sh3_drc_dispatch_impl<true,false>()) return 35;
+  if(m_r[0] < 2) return 36;
+  printf("EDGE stamp-chain / direct block chaining PASS\n");
+ }
+ {
+  // Long-branch idiom: BT/BF skipping NOP + BRA target + delay slot
+  for (int taken = 0; taken < 2; ++taken) {
+   UINT16 *p = (UINT16*)(ram + 0x400);
+   p[0] = 0x8902; // bt 0x0c000408
+   p[1] = 0x0009; // nop
+   p[2] = 0xa004; // bra 0x0c000410
+   p[3] = 0x76ff; // add #-1, r6 (delay slot, caches r6 in cold path)
+   p[4] = 0x7605; // add #5, r6 (must reload r6 cleanly on taken path!)
+   p[5] = 0xffff;
+   p[8] = 0x760a; // add #10, r6 (at 0x410)
+   p[9] = 0xffff;
+   state(1); m_pc = 0x0c000400; m_r[6] = 100; m_sr = taken ? (m_sr | T) : (m_sr & ~T);
+   m_sh4_icount = 20;
+   check();
+  }
+  printf("EDGE long-branch idiom PASS\n");
+ }
+ {
+  // Distinct unreachable entries make opcode and range filtering observable.
+  Sh3SetDrcRam(NULL,0,0,0);
+  memset(ram,0xff,0x10000);
+  const UINT32 base=0x0c000000;
+  const Sh3AotSeed checks[]={{base+0xe000,0x7001},{base+0xe100,0x7002},
+                             {base+0xe201,0x7001},{base+0x10000,0x7001}};
+  for(unsigned i=0;i<3;++i) {
+   UINT16 *words=(UINT16*)(ram+0xe000+0x100*i);
+   words[0]=0x7001; words[1]=0x000b; words[2]=0x0009;
+  }
+  if(Sh3SetDrcRam(ram,base,0x10000,0x10000))return 37;
+  Sh3DrcPrecompile(base,0x10000,0,checks,4);
+  for(unsigned i=0;i<4;++i) {
+   UINT32 pc=checks[i].pc;
+   unsigned index=((pc>>1)^(pc>>11)^(pc>>21))&(Sh3Ppc::CACHE_SETS-1);
+   bool found=false;
+   for(unsigned way=0;way<Sh3Ppc::WAYS;++way) {
+    const Sh3Ppc::Block &b=Sh3Ppc::blocks[index*Sh3Ppc::WAYS+way];
+    if(b.pc==pc && b.entry)found=true;
+   }
+   if(found!=(i==0))return 38;
+  }
+  printf("EDGE AOT priority seed accepted / wrong opcode, odd and out-of-range rejected PASS\n");
+ }
  Sh3SetDrcRam(NULL,0,0,0);
  printf("PASS %u cases compiled %u fallback %u\n",cases,compiled,fallback);
  Sh3Exit();return 0;

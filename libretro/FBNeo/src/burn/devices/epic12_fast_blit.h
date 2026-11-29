@@ -115,8 +115,8 @@ static void epic12_blend_fixed(BLIT_PARAMS)
 	const int in_x_off = src_x + (FlipX ? -x0 : x0);
 	int cur_src_y = (src_y >= 4096) ? (src_y + yf * y0) : ((src_y + yf * y0) & 0x0fff);
 
-	const UINT32 *cur_in = gfx + (cur_src_y << 13) + in_x_off;
-	UINT32 *cur_out = m_bitmaps + ((dst_y_start + y0) << 13) + dst_x_start + x0;
+	const UINT32 *cur_in = gfx + (size_t)cur_src_y * EPIC12_VRAM_STRIDE + in_x_off;
+	UINT32 *cur_out = m_bitmaps + (size_t)(dst_y_start + y0) * EPIC12_VRAM_STRIDE + dst_x_start + x0;
 
 	if (FlipX) epic12_prefetch_row_flip(cur_in, width_bytes);
 	else epic12_prefetch_row(cur_in, width_bytes);
@@ -129,8 +129,8 @@ static void epic12_blend_fixed(BLIT_PARAMS)
 
 		if (y + 1 < y1) {
 			cur_src_y = (src_y >= 4096) ? (cur_src_y + yf) : ((cur_src_y + yf) & 0x0fff);
-			cur_in = gfx + (cur_src_y << 13) + in_x_off;
-			cur_out += 0x2000;
+			cur_in = gfx + (size_t)cur_src_y * EPIC12_VRAM_STRIDE + in_x_off;
+			cur_out += EPIC12_VRAM_STRIDE;
 			if (FlipX) epic12_prefetch_row_flip(cur_in, width_bytes);
 			else epic12_prefetch_row(cur_in, width_bytes);
 			epic12_prefetch_row(cur_out, width_bytes);

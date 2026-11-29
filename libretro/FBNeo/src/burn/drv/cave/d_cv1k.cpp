@@ -21,6 +21,25 @@ static SalviaReviewProfile<4> cv1k_review;
 static SalviaReviewTail<4> cv1k_review_tail;
 static SalviaReviewStalls<4> cv1k_review_stalls;
 static SalviaReviewStalls<4> cv1k_review_drops;
+struct DropDetail {
+	unsigned frame, dispatch, interp, shits, rmap, dirty, clean, svc, tmr, blit;
+	unsigned cycles, pc[4];
+	SalviaReviewTick total, blit_ticks, worker_busy_ticks;
+	UINT64 stag_ticks, rep_ticks, snap_ticks, ons_ticks, stag_px, stag_calls, bpx[4];
+};
+// Capture all frames around the three reference spikes, including fast ones.
+extern UINT64 epic12_review_column3_pixels();
+extern UINT64 epic12_review_frame_hash(unsigned *);
+struct BossAnchor { unsigned frame, pc[4]; unsigned pixels_hashed; UINT64 image_hash; UINT64 calls, pixels, ticks, total, column3_pixels; };
+static BossAnchor boss_anchor[64];
+static bool check_boss_pixels;
+static unsigned boss_anchor_count;
+static DropDetail s_drop_details[8];
+static unsigned s_drop_detail_count;
+static UINT16 s_frame1104_ops[64];
+static UINT16 s_frame287_ops[64];
+static bool s_frame1104_captured = false;
+static bool s_frame287_captured = false;
 static SalviaReviewTick cv1k_review_slow_ticks;
 #if SALVIA_FBNEO_DIAGNOSTICS
 struct StartupDetail {
@@ -112,6 +131,14 @@ void cv1k_review_report(void (*emit)(const char*))
     }
     if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
         const double unit = 1000.0 / (double)frequency.QuadPart;
+        for (unsigned i = 0; i < boss_anchor_count; ++i) {
+            const BossAnchor &a = boss_anchor[i];
+            sprintf(text,"boss_image frame=%u pixels=%u word_hash=%016I64x", a.frame, a.pixels_hashed, a.image_hash);
+            emit(text);
+            sprintf(text, "boss_anchor frame=%u pc=%08x/%08x/%08x/%08x stag_calls=%I64u stag_px=%I64u stag_ms=%.3f total_ms=%.3f col3_px=%I64u",
+                a.frame, a.pc[0], a.pc[1], a.pc[2], a.pc[3], a.calls, a.pixels, a.ticks * unit, a.total * unit, a.column3_pixels);
+            emit(text);
+        }
         sprintf(text, "core_stall_watch frames=%u invalid=%u threshold_ms=100 count=%u retained=%u peak_ms=%.3f coverage=all_core_frames",
             cv1k_review_stalls.frames, cv1k_review_stalls.invalid, cv1k_review_stalls.count,
             cv1k_review_stalls.retained, cv1k_review_stalls.peak * unit);
@@ -133,9 +160,45 @@ void cv1k_review_report(void (*emit)(const char*))
                     sd.compiled_blocks, sd.interp_steps);
                 emit(text);
             }
+            for (unsigned i = 0; i < s_drop_detail_count; ++i) {
+                const DropDetail &d = s_drop_details[i];
+                sprintf(text, "drop_detail frame=%u cyc=%u pc=%08x/%08x/%08x/%08x dispatch=%u interp=%u svc=%u tmr=%u blit=%u wbusy_ms=%.3f stag_ms=%.3f stag_calls=%I64u stag_px=%I64u bpx=%I64u/%I64u/%I64u/%I64u rep_ms=%.3f snap_ms=%.3f ons_ms=%.3f",
+                    d.frame, d.cycles, d.pc[0], d.pc[1], d.pc[2], d.pc[3],
+                    d.dispatch, d.interp, d.svc, d.tmr, d.blit,
+                    d.worker_busy_ticks * unit,
+                    d.stag_ticks * unit, (unsigned __int64)d.stag_calls, (unsigned __int64)d.stag_px,
+                    (unsigned __int64)d.bpx[0], (unsigned __int64)d.bpx[1], (unsigned __int64)d.bpx[2], (unsigned __int64)d.bpx[3],
+                    d.rep_ticks * unit, d.snap_ticks * unit, d.ons_ticks * unit);
+                emit(text);
+            }
+            if (s_frame1104_captured) {
+                for (int r = 0; r < 4; ++r) {
+                    const UINT16 *p = &s_frame1104_ops[r * 16];
+                    sprintf(text, "f63_ops_%08x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x",
+                        0x0c0dce00u + r * 32u,
+                        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);
+                    emit(text);
+                }
+            }
+            if (s_frame287_captured) {
+                for (int r = 0; r < 2; ++r) {
+                    const UINT16 *p = &s_frame287_ops[r * 16];
+                    sprintf(text, "f1817_ops_%08x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x",
+                        0x0c088534u + r * 32u,
+                        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);
+                    emit(text);
+                }
+                for (int r = 2; r < 4; ++r) {
+                    const UINT16 *p = &s_frame287_ops[r * 16];
+                    sprintf(text, "f1817_ops_%08x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x",
+                        0x0c06af90u + (r - 2) * 32u,
+                        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);
+                    emit(text);
+                }
+            }
         }
-        if (cv1k_review_drops.retained) {
-            sprintf(text, "core_drop_watch frames=%u invalid=%u threshold_ms=25 count=%u retained=%u peak_ms=%.3f coverage=steady_state_frames",
+        if (cv1k_review_drops.frames) {
+            sprintf(text, "core_drop_watch frames=%u invalid=%u threshold_ms=16.95 count=%u retained=%u peak_ms=%.3f coverage=steady_state_frames",
                 cv1k_review_drops.frames, cv1k_review_drops.invalid, cv1k_review_drops.count,
                 cv1k_review_drops.retained, cv1k_review_drops.peak * unit);
             emit(text);
@@ -147,6 +210,42 @@ void cv1k_review_report(void (*emit)(const char*))
                     event.ticks[2] * unit, event.ticks[3] * unit, event.total * unit, event.compiled,
                     event.draws, event.uploads, event.worker_wait * unit);
                 emit(text);
+            }
+            for (unsigned i = 0; i < s_drop_detail_count; ++i) {
+                const DropDetail &d = s_drop_details[i];
+                sprintf(text, "drop_detail frame=%u cyc=%u pc=%08x/%08x/%08x/%08x dispatch=%u interp=%u svc=%u tmr=%u blit=%u wbusy_ms=%.3f stag_ms=%.3f stag_calls=%I64u stag_px=%I64u bpx=%I64u/%I64u/%I64u/%I64u rep_ms=%.3f snap_ms=%.3f ons_ms=%.3f",
+                    d.frame, d.cycles, d.pc[0], d.pc[1], d.pc[2], d.pc[3],
+                    d.dispatch, d.interp, d.svc, d.tmr, d.blit,
+                    d.worker_busy_ticks * unit,
+                    d.stag_ticks * unit, (unsigned __int64)d.stag_calls, (unsigned __int64)d.stag_px,
+                    (unsigned __int64)d.bpx[0], (unsigned __int64)d.bpx[1], (unsigned __int64)d.bpx[2], (unsigned __int64)d.bpx[3],
+                    d.rep_ticks * unit, d.snap_ticks * unit, d.ons_ticks * unit);
+                emit(text);
+            }
+            if (s_frame1104_captured) {
+                for (int r = 0; r < 4; ++r) {
+                    const UINT16 *p = &s_frame1104_ops[r * 16];
+                    sprintf(text, "f63_ops_%08x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x",
+                        0x0c0dce00u + r * 32u,
+                        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);
+                    emit(text);
+                }
+            }
+            if (s_frame287_captured) {
+                for (int r = 0; r < 2; ++r) {
+                    const UINT16 *p = &s_frame287_ops[r * 16];
+                    sprintf(text, "f1817_ops_%08x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x",
+                        0x0c088534u + r * 32u,
+                        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);
+                    emit(text);
+                }
+                for (int r = 2; r < 4; ++r) {
+                    const UINT16 *p = &s_frame287_ops[r * 16];
+                    sprintf(text, "f1817_ops_%08x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x %04x",
+                        0x0c06af90u + (r - 2) * 32u,
+                        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],p[14],p[15]);
+                    emit(text);
+                }
             }
         }
 #endif
@@ -167,7 +266,19 @@ void cv1k_review_report(void (*emit)(const char*))
                 salvia_cv1k_probe[8] * unit, (unsigned __int64)salvia_cv1k_probe[9],
                 salvia_cv1k_probe[10] * unit, (unsigned __int64)salvia_cv1k_probe[11]);
             emit(text);
-            // The blitter job is one worker_busy number; this splits it into
+            {
+                extern unsigned long long salvia_stamp_diag[6];
+                extern INT32 s_drc_ram_rc_init, s_drc_ram_rc_speedhack;
+                sprintf(text, "drc_stamp_chain shadow_hits=%I64u rmap=%I64u ok0=%I64u dirty=%I64u clean=%I64u contract=%I64u rc=%d/%d",
+                    (unsigned __int64)salvia_stamp_diag[0],
+                    (unsigned __int64)salvia_stamp_diag[1],
+                    (unsigned __int64)salvia_stamp_diag[2],
+                    (unsigned __int64)salvia_stamp_diag[3],
+                    (unsigned __int64)salvia_stamp_diag[4],
+                    (unsigned __int64)salvia_stamp_diag[5],
+                    (int)s_drc_ram_rc_init, (int)s_drc_ram_rc_speedhack);
+                emit(text);
+            }
             // the Xenos batches and the CPU replay of the small ones. The
             // remainder is command building and bookkeeping.
             sprintf(text, "blit_flush_ms window=%u gpu=%.3f gpu_batches=%I64u gpu_pixels=%I64u replay=%.3f replay_batches=%I64u replay_pixels=%I64u",
@@ -207,6 +318,8 @@ void cv1k_review_report(void (*emit)(const char*))
     cv1k_review_stalls.clear_window();
 #if SALVIA_FBNEO_DIAGNOSTICS
     cv1k_review_drops.clear_window();
+    boss_anchor_count = 0;
+    s_drop_detail_count = 0;
     s_startup_stall_count = 0;
 #endif
 #endif
@@ -564,6 +677,8 @@ static UINT8 __fastcall speedhack_read_byte(UINT32 offset)
 	return DrvMainRAM[offset];
 }
 
+INT32 s_drc_ram_rc_init = -1;
+INT32 s_drc_ram_rc_speedhack = -1;
 static void speedhack_set(UINT32 ram, UINT32 pc)
 {
 	hacky_idle_ram = ram;
@@ -575,6 +690,7 @@ static void speedhack_set(UINT32 ram, UINT32 pc)
 	Sh3SetReadLongHandler (1, speedhack_read_long);
 	Sh3SetDrcReadMirror(DrvMainRAM, 0x0c000000, hacky_idle_ram, 1);
 	Sh3SetDrcIdleWatch(&hacky_idle_ram, &hacky_idle_pc);
+	s_drc_ram_rc_speedhack = Sh3SetDrcRam(DrvMainRAM, 0x0c000000, 0x1000000, is_type_d ? 0x1000000 : 0x800000);
 }
 
 #if defined(_XBOX) || defined(SH3_PPC_DRC_TEST)
@@ -715,11 +831,15 @@ static INT32 DrvInit()
 	cv1k_review_stalls.clear_window();
 #if SALVIA_FBNEO_DIAGNOSTICS
 	cv1k_review_drops.clear_window();
+    FILE *imageFlag = fopen("game:\\salvia-boss-image-check.flag", "rb");
+    check_boss_pixels = imageFlag != NULL;
+    if (imageFlag) fclose(imageFlag);
+    boss_anchor_count = 0;
 	s_startup_stall_count = 0;
 #endif
 	LARGE_INTEGER reviewFrequency;
 	cv1k_review_slow_ticks = (SALVIA_FBNEO_DIAGNOSTICS && QueryPerformanceFrequency(&reviewFrequency) && reviewFrequency.QuadPart > 0)
-		? (SalviaReviewTick)reviewFrequency.QuadPart / 40 : 0; // strict >25 ms core samples
+		? (SalviaReviewTick)reviewFrequency.QuadPart / 59 : 0; // strict <59 FPS core samples
 	Sh3WorkReset();
 	sh3_aot_profile.clear();
 	salvia_cv1k_work_sample_frame = 0;
@@ -756,7 +876,7 @@ static INT32 DrvInit()
 	Sh3SetWritePortHandler(main_write_port);
 
 	init_speedhack(); // install the hacky speedhack handler
-	Sh3SetDrcRam(DrvMainRAM, 0x0c000000, 0x1000000, is_type_d ? 0x1000000 : 0x800000);
+	s_drc_ram_rc_init = Sh3SetDrcRam(DrvMainRAM, 0x0c000000, 0x1000000, is_type_d ? 0x1000000 : 0x800000);
 	// Frequent CV1000 polling: blitter busy and external register / ROM read.
 	// DRC servicing calls RL, preserving the device handler, burn and IRQ order.
 	Sh3SetDrcDeviceRead(0, 0x18000010, 0);
@@ -813,13 +933,30 @@ static INT32 DrvFrame()
 	salvia_cv1k_work_sample_frame = workSample ? 1u : 0u;
 #elif defined(_XBOX)
 	const bool reviewSample = SALVIA_FBNEO_DIAGNOSTICS && cv1k_review.begin();
-	const bool workSample = SALVIA_FBNEO_DIAGNOSTICS && salvia_review_work_sample(cv1k_review.rng, reviewSample) &&
-		(DrvDips[1] & 2) && !(DrvDips[3] & 0x10);
+	const bool workSample = false;
 	salvia_cv1k_work_sample_frame = workSample ? 1u : 0u;
 	const UINT32 compiledBefore = SALVIA_FBNEO_DIAGNOSTICS ? Sh3DrcCompileCount() : 0;
 #if SALVIA_FBNEO_DIAGNOSTICS
 	Sh3DrcResetCompileTicksFrame();
 	const UINT64 interpBefore = Sh3WorkGetInterpreterSteps();
+	const UINT64 cycBefore = (UINT64)Sh3TotalCycles();
+	const UINT64 column3Before = epic12_review_column3_pixels();
+	UINT64 stagBefore = 0, repBefore = 0, snapBefore = 0, onsBefore = 0, stagPxBefore = 0, stagCallsBefore = 0, bpxBefore[4] = {0};
+	epic12_gpu_get_blit_ticks(&stagBefore, &repBefore, &snapBefore, &onsBefore, &stagPxBefore, &stagCallsBefore, bpxBefore);
+	unsigned pcSamp[4] = {0, 0, 0, 0};
+#if SALVIA_CV1K_PROBE
+	const UINT64 dispatchBefore = salvia_cv1k_probe[5];
+	const UINT64 svcBefore = salvia_cv1k_probe[9];
+	const UINT64 tmrBefore = salvia_cv1k_probe[11];
+	const UINT64 blitBefore = salvia_cv1k_probe[3];
+	const SalviaReviewTick blitTicksBefore = (SalviaReviewTick)salvia_cv1k_probe[2];
+	const SalviaReviewTick wbusyTicksBefore = (SalviaReviewTick)salvia_cv1k_probe[0];
+	extern unsigned long long salvia_stamp_diag[6];
+	const UINT64 shitsBefore = salvia_stamp_diag[0];
+	const UINT64 rmapBefore = salvia_stamp_diag[1];
+	const UINT64 dirtyBefore = salvia_stamp_diag[3];
+	const UINT64 cleanBefore = salvia_stamp_diag[4];
+#endif
 #endif
 	SalviaReviewTick reviewMarks[5];
 	if (SALVIA_FBNEO_DIAGNOSTICS) reviewMarks[0] = salvia_review_clock();
@@ -891,7 +1028,49 @@ static INT32 DrvFrame()
 		bool force_early = ((DrvInputs[0] & 0x0c) != 0x0c);
 		if (!cv1k_boot_pending && (nCurrentFrame >= 30 || force_early)) {
 			s_cv1k_aot_done = true;
-			Sh3DrcPrecompile(0x0c000000, is_type_d ? 0x400000 : 0x200000, SH3_AOT_TRIGGER_BOOT);
+			static const Sh3AotSeed pork_cold_entries[] = {
+				{ 0x0c06a40a, 0x7220 },
+				{ 0x0c06fab6, 0xdc5f },
+				{ 0x0c06feae, 0x7301 },
+				{ 0x0c06ff26, 0x337c },
+				{ 0x0c072dd8, 0x410b },
+				{ 0x0c072f80, 0xd81a },
+				{ 0x0c077a00, 0xe01e },
+				{ 0x0c077a2a, 0x7204 },
+				{ 0x0c077a4e, 0x7204 },
+				{ 0x0c07f730, 0x6143 },
+				{ 0x0c080f42, 0x7878 },
+				{ 0x0c086d88, 0x387c },
+				{ 0x0c0870bc, 0x313c },
+				{ 0x0c0870fc, 0x376c },
+				{ 0x0c087108, 0x7314 },
+				{ 0x0c087e3e, 0x6283 },
+				{ 0x0c088002, 0x59e4 },
+				{ 0x0c0881de, 0x6283 },
+				{ 0x0c089330, 0xd757 },
+				{ 0x0c0dc3b0, 0xe66c },
+				{ 0x0c0dc3de, 0x5363 },
+				{ 0x0c0dc41e, 0x6300 },
+				{ 0x0c0dc432, 0xe76c },
+				{ 0x0c0dc436, 0xd619 },
+				{ 0x0c0dc470, 0xe66c },
+				{ 0x0c0dc4d0, 0x2f86 },
+				{ 0x0c0dc510, 0xd047 },
+				{ 0x0c0dc554, 0x6001 },
+				{ 0x0c0dc562, 0x6403 },
+				{ 0x0c0dc58c, 0x51e4 },
+				{ 0x0c0dc5a2, 0x301c },
+				{ 0x0c0dc5ac, 0x6102 },
+				{ 0x0c0dc5c2, 0x315c },
+				{ 0x0c0dc5da, 0x652d },
+				{ 0x0c0dc602, 0x6fe3 },
+				{ 0x0c0dc60a, 0x6cf6 },
+				{ 0x0c0dc660, 0x2fe6 },
+				{ 0x0c0dc680, 0xd503 },
+            };
+            const bool pork = !strcmp(BurnDrvGetTextA(DRV_NAME), "mmpork");
+            Sh3DrcPrecompile(0x0c000000, is_type_d ? 0x400000 : 0x200000, SH3_AOT_TRIGGER_BOOT,
+                pork_cold_entries, pork ? sizeof(pork_cold_entries) / sizeof(pork_cold_entries[0]) : 0);
 		}
 	}
 #endif
@@ -917,6 +1096,7 @@ static INT32 DrvFrame()
 #endif
 	{
 		for (INT32 i = 0; i < nInterleave; i++) {
+			if ((i & 63) == 0 && (i >> 6) < 4) pcSamp[i >> 6] = Sh3GetPC(0);
 			CPU_RUN(0, Sh3);
 		}
 	}
@@ -966,6 +1146,77 @@ static INT32 DrvFrame()
 	if (cv1k_review.frames > 60) {
 		cv1k_review_drops.record(reviewMarks, cv1k_review.frames, cv1k_review_slow_ticks,
 			compiledThisFrame, drawsThisFrame, uploadsThisFrame, workerWait);
+		const SalviaReviewTick elapsed = reviewMarks[4] - reviewMarks[0];
+		const unsigned frame = cv1k_review.frames;
+        if (frame == 13168) boss_anchor_count = 0;
+        if (((frame >= 13168 && frame < 13232) || (frame >= 256 && frame < 320)) && boss_anchor_count < 64) {
+            // A long run also crosses the local window. Reuse it for the actual Boss.
+            BossAnchor &a = boss_anchor[boss_anchor_count++];
+            UINT64 st, rep, snap, ons, px, calls, buckets[4];
+            epic12_gpu_get_blit_ticks(&st, &rep, &snap, &ons, &px, &calls, buckets);
+            a.frame = frame;
+            for (unsigned i = 0; i < 4; ++i) a.pc[i] = pcSamp[i];
+            a.calls = calls - stagCallsBefore;
+            a.pixels = px - stagPxBefore;
+            a.column3_pixels = epic12_review_column3_pixels() - column3Before;
+            a.ticks = st - stagBefore;
+            a.total = elapsed;
+            a.pixels_hashed = 0;
+            a.image_hash = check_boss_pixels ? epic12_review_frame_hash(&a.pixels_hashed) : 0;
+        }
+        if (elapsed > cv1k_review_slow_ticks) {
+			unsigned pos = 0;
+			while (pos < s_drop_detail_count && s_drop_details[pos].total >= elapsed) ++pos;
+			if (pos < 8) {
+				if (s_drop_detail_count < 8) ++s_drop_detail_count;
+				for (unsigned i = s_drop_detail_count - 1; i > pos; --i) s_drop_details[i] = s_drop_details[i - 1];
+				DropDetail &d = s_drop_details[pos];
+				d.frame = cv1k_review.frames;
+				d.total = elapsed;
+				d.cycles = (unsigned)((UINT64)Sh3TotalCycles() - cycBefore);
+				d.interp = (unsigned)(Sh3WorkGetInterpreterSteps() - interpBefore);
+				UINT64 stagAfter = 0, repAfter = 0, snapAfter = 0, onsAfter = 0, stagPxAfter = 0, stagCallsAfter = 0, bpxAfter[4] = {0};
+				epic12_gpu_get_blit_ticks(&stagAfter, &repAfter, &snapAfter, &onsAfter, &stagPxAfter, &stagCallsAfter, bpxAfter);
+				d.stag_ticks = stagAfter - stagBefore;
+				d.rep_ticks = repAfter - repBefore;
+				d.snap_ticks = snapAfter - snapBefore;
+				d.ons_ticks = onsAfter - onsBefore;
+				d.stag_px = stagPxAfter - stagPxBefore;
+				d.stag_calls = stagCallsAfter - stagCallsBefore;
+				for (int k = 0; k < 4; ++k) d.bpx[k] = bpxAfter[k] - bpxBefore[k];
+				for (int k = 0; k < 4; ++k) d.pc[k] = pcSamp[k];
+				if (d.frame == 63 && !s_frame1104_captured && DrvMainRAM) {
+					s_frame1104_captured = true;
+					const UINT16 *ram16 = (const UINT16*)(DrvMainRAM + 0x0dce00);
+					for (int k = 0; k < 64; ++k) s_frame1104_ops[k] = ram16[k ^ 1];
+				}
+				if (d.frame == 1817 && !s_frame287_captured && DrvMainRAM) {
+					s_frame287_captured = true;
+					// Capture hot loop at 0x0c088534 and secondary entry 0x0c06af90
+					// (frame 1817: dispatch=5059, cpu_io=17.6ms, compiled_blocks=3)
+					const UINT16 *ramA = (const UINT16*)(DrvMainRAM + 0x088534);
+					const UINT16 *ramB = (const UINT16*)(DrvMainRAM + 0x06af90);
+					for (int k = 0; k < 32; ++k) s_frame287_ops[k] = ramA[k];
+					for (int k = 0; k < 32; ++k) s_frame287_ops[32 + k] = ramB[k];
+				}
+#if SALVIA_CV1K_PROBE
+				extern unsigned long long salvia_stamp_diag[6];
+				d.dispatch = (unsigned)(salvia_cv1k_probe[5] - dispatchBefore);
+				d.shits = (unsigned)(salvia_stamp_diag[0] - shitsBefore);
+				d.rmap = (unsigned)(salvia_stamp_diag[1] - rmapBefore);
+				d.dirty = (unsigned)(salvia_stamp_diag[3] - dirtyBefore);
+				d.clean = (unsigned)(salvia_stamp_diag[4] - cleanBefore);
+				d.svc = (unsigned)(salvia_cv1k_probe[9] - svcBefore);
+				d.tmr = (unsigned)(salvia_cv1k_probe[11] - tmrBefore);
+				d.blit = (unsigned)(salvia_cv1k_probe[3] - blitBefore);
+				d.blit_ticks = (SalviaReviewTick)(salvia_cv1k_probe[2] - blitTicksBefore);
+				d.worker_busy_ticks = (SalviaReviewTick)(salvia_cv1k_probe[0] - wbusyTicksBefore);
+#else
+				d.dispatch = d.shits = d.rmap = d.dirty = d.clean = d.svc = d.tmr = d.blit = 0;
+				d.blit_ticks = d.worker_busy_ticks = 0;
+#endif
+			}
+		}
 	}
 	if (cv1k_review.frames <= 60 && (reviewMarks[4] - reviewMarks[0]) > (cv1k_review_slow_ticks * 2)) {
 		if (s_startup_stall_count < 32) {

@@ -59,6 +59,31 @@ static void salvia_review_frontend_report()
 
 static std::string g_benchmark_state;
 int g_benchmark_target_frames = 0;
+#ifdef _XBOX
+static int s_autoplay_target = 0;
+static int s_autoplay_frame = 0;
+static int s_capture_after_frame = 0;
+static bool s_autoplay_checked = false;
+static int16_t salvia_autoplay_mask()
+{
+	if (s_autoplay_target <= 0) return 0;
+	const int f = s_autoplay_frame;
+	int16_t m = 0;
+	if (f >= 600 && f <= 610) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
+	if (f >= 660 && f <= 670) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
+	if (f >= 900 && f <= 910) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
+	if (f >= 960 && f <= 970) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
+	if (f >= 1000) {
+		if ((f % 180) < 6) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
+		if ((f % 180) >= 8 && (f % 180) < 14) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
+		if ((f % 4) != 0) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_B);
+		if ((f % 32) < 16) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_Y);
+		if ((f % 360) < 6) m |= (int16_t)((1 << RETRO_DEVICE_ID_JOYPAD_A) | (1 << RETRO_DEVICE_ID_JOYPAD_X));
+		m |= (int16_t)(1 << (((f / 90) & 1) ? RETRO_DEVICE_ID_JOYPAD_LEFT : RETRO_DEVICE_ID_JOYPAD_RIGHT));
+	}
+	return m;
+}
+#endif
 
 // Puente entre los eventos SDL del frontend y el callback de teclado que
 // el core ha registrado via RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK. La
@@ -1558,9 +1583,15 @@ int16_t retro_input_state(unsigned port, unsigned device, unsigned index, unsign
 					}
 				}
 			}
+#ifdef _XBOX
+			if (port == 0 && s_autoplay_target > 0) mask |= salvia_autoplay_mask();
+#endif
 			return mask;
 		} else {
 			if (id < maxJoyTargets) {
+#ifdef _XBOX
+				if (port == 0 && s_autoplay_target > 0 && (salvia_autoplay_mask() & (1 << id))) return 1;
+#endif
 				if (!modifierPressed) {
 					if (!inputs->getCoreAny(port, id)) return 0;
 					// Disparo rapido: suprime la pulsacion durante medio ciclo
@@ -2344,6 +2375,9 @@ int launchGame(std::string rompath, bool tmpDelete){
 		 * apagar el que si esta encendido. */
 		gameMenu->sync->set_vsync_permitido(true);
 	}
+#ifdef _XBOX
+	gameMenu->sync->set_vsync_permitido(false);
+#endif
 
 	// Lista de partidas guardadas y SRAM solo si hay juego real cargado.
 	// En BIOS-only no aplica: el shell de la BIOS solo gestiona memory
@@ -2930,7 +2964,73 @@ static void __declspec(noinline) runGameLoop() {
 						s_bench_state_loaded = true;
 						loadStateFromPath(g_benchmark_state.c_str());
 					}
+#ifdef _XBOX
+					if (!s_autoplay_checked) {
+						s_autoplay_checked = true;
+						FILE *fap = fopen("game:\\autoplay.txt", "r");
+						if (!fap) {
+							std::string apPath = Constant::getAppDir() + "\\autoplay.txt";
+							fap = fopen(apPath.c_str(), "r");
+						}
+						if (fap) {
+							int t = 0;
+							if (fscanf(fap, "%d", &t) == 1 && t > 0) {
+								s_autoplay_target = t;
+#if SALVIA_FBNEO_DIAGNOSTICS
+								int start = 0;
+								if (fscanf(fap, "%d", &start) == 1) {
+									// State is the machine position after frame start. Replay
+									// the original input phase on the next update.
+									if (start == -12912 && t > 12912) {
+										s_capture_after_frame = 12912;
+									} else if (start > 0 && start < t &&
+									    loadStateFromPath("game:\\mmpork-replay-12912.state")) {
+										s_autoplay_frame = start;
+									} else {
+										s_autoplay_target = 0;
+										gameMenu->setEmuStatus(EMU_MENU_OVERLAY);
+										fclose(fap);
+										break;
+									}
+								}
+#endif
+							}
+							else s_autoplay_target = 12800;
+							fclose(fap);
+						}
+					}
+					if (s_autoplay_target > 0) {
+						++s_autoplay_frame;
+						if (s_autoplay_frame >= s_autoplay_target) {
+							s_autoplay_target = 0;
+							gameMenu->setEmuStatus(EMU_MENU_OVERLAY);
+							SDL_XBOX_FlushCoreGpuDiagnostics();
+							FILE *fdone = fopen("game:\\autoplay_done.txt", "w");
+							if (fdone) {
+								fprintf(fdone, "done frames=%d\n", s_autoplay_frame);
+								fclose(fdone);
+							}
+							break;
+						}
+					}
+#endif
 					updateGame();
+#if defined(_XBOX) && SALVIA_FBNEO_DIAGNOSTICS
+                    if (s_capture_after_frame && s_autoplay_frame == s_capture_after_frame) {
+                        s_capture_after_frame = 0;
+                        const std::string oldPath = romPaths.savestate;
+                        const int oldSlot = g_currentSlot;
+                        romPaths.savestate = "game:\\mmpork-replay-12912.state";
+                        g_currentSlot = 0;
+                        const bool saved = saveState();
+                        g_currentSlot = oldSlot;
+                        romPaths.savestate = oldPath;
+                        if (!saved) {
+                            s_autoplay_target = 0;
+                            gameMenu->setEmuStatus(EMU_MENU_OVERLAY);
+                        }
+                    }
+#endif
 					/* Despues de updateGame para quedar ENCIMA de los contadores de
 					 * FPS/memoria: el solape es un rect pequeno que sigue al raton y
 					 * los contadores se redibujan cada frame, asi que lo peor que

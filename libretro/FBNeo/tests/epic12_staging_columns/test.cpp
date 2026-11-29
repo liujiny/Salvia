@@ -1,3 +1,4 @@
+#define EPIC12_VRAM_STRIDE 8224
 #include "../../src/burn/devices/epic12_staging_columns.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +11,7 @@ static void command(uint16_t *p,int x,int y,int sx,int sy,int h) {
 }
 int main() {
  uint16_t ram[2048];Epic12StagingColumns g;
- const unsigned mask=sizeof(ram)-1,words=8192*512;
+ const unsigned mask=sizeof(ram)-1,words=EPIC12_VRAM_STRIDE*512;
  uint32_t *ref=(uint32_t*)malloc(words*4),*got=(uint32_t*)malloc(words*4);
  CHECK(ref && got);
  for(unsigned i=0;i<words;++i) ref[i]=random_word();
@@ -18,14 +19,16 @@ int main() {
  unsigned cases=0;
  for(int test=0;test<512;++test) {
   memset(ram,0,sizeof(ram));unsigned count=4+random_word()%125,h=8+random_word()%128,x=768+random_word()%128,y=1+random_word()%16;
-  unsigned next=x;
-  for(unsigned i=0;i<count;++i){command(ram+i*10,next,y,1536+(random_word()%64),random_word()%128,h);++next;}
+  unsigned cw=2+(test&1), next=x;
+  for(unsigned i=0;i<count;++i){command(ram+i*10,next,y,1536+(random_word()%64),random_word()%128,h);ram[i*10+6]=cw-1;next+=cw-1;}
   CHECK(epic12_staging_collect_columns(ram,mask,0,0,0,8191,4095,g)==count);
-  unsigned width=ram[(count-1)*10+4]-x+2;
-  for(unsigned row=y-1;row<=y+h;++row)for(unsigned col=x-1;col<=x+width;++col)ref[row*8192+col]=got[row*8192+col]=random_word();
-  for(unsigned i=0;i<count;++i)for(unsigned row=0;row<h;++row){unsigned src=(ram[i*10+3]+row)*8192+ram[i*10+2],dst=(y+row)*8192+ram[i*10+4];ref[dst]=ref[src];ref[dst+1]=ref[src+1];}
-  epic12_staging_draw_columns(got,y*8192+x,g);
-  for(unsigned row=y-1;row<=y+h;++row)for(unsigned col=x-1;col<=x+width;++col)CHECK(ref[row*8192+col]==got[row*8192+col]);
+  unsigned width=ram[(count-1)*10+4]-x+cw;
+  for(unsigned row=y-1;row<=y+h;++row)for(unsigned col=x-1;col<=x+width;++col)ref[row*EPIC12_VRAM_STRIDE+col]=got[row*EPIC12_VRAM_STRIDE+col]=random_word();
+  for(unsigned i=0;i<count;++i)for(unsigned row=0;row<h;++row){unsigned src=(ram[i*10+3]+row)*EPIC12_VRAM_STRIDE+ram[i*10+2],dst=(y+row)*EPIC12_VRAM_STRIDE+ram[i*10+4];for(unsigned k=0;k<cw;++k)ref[dst+k]=ref[src+k];}
+  // Execute the two slices in reverse order to check independence.
+  epic12_staging_draw_column_rows(got,y*EPIC12_VRAM_STRIDE+x,g,g.height/2,g.height);
+  epic12_staging_draw_column_rows(got,y*EPIC12_VRAM_STRIDE+x,g,0,g.height/2);
+  for(unsigned row=y-1;row<=y+h;++row)for(unsigned col=x-1;col<=x+width;++col)CHECK(ref[row*EPIC12_VRAM_STRIDE+col]==got[row*EPIC12_VRAM_STRIDE+col]);
   ++cases;
  }
  // Admission barriers: flags, tint, clipping, source/destination overlap,

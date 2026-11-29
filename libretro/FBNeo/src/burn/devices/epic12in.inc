@@ -118,10 +118,10 @@ static const void FUNCNAME(BLIT_PARAMS)
 	for (y = starty; y < dimy; y++)
 	{
 		//bmp = &bitmap->pix(dst_y_start + y, dst_x_start+startx);
-		bmp = m_bitmaps + (dst_y_start + y) * 0x2000 + (dst_x_start+startx);
+		bmp = m_bitmaps + (size_t)(dst_y_start + y) * EPIC12_VRAM_STRIDE + (dst_x_start+startx);
 
 		const int raw_sy = src_y + yf * y;
-		const int ysrc_index =  (src_y >= 4096 ? raw_sy : (raw_sy & 0x0fff)) * 0x2000;
+		const int ysrc_index =  (src_y >= 4096 ? raw_sy : (raw_sy & 0x0fff)) * EPIC12_VRAM_STRIDE;
 		gfx2 = gfx + ysrc_index;
 
 		#if FLIPX == 1

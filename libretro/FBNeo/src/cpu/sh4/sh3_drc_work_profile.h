@@ -101,6 +101,7 @@ struct Sh3DrcWorkProfile {
  // in hand (docs/optimization/2026-10-10-cv1k-link-gate.md). Every other entry
  // took the record path and refreshed the copy.
  Sh3WorkCount shadow_hits;
+ Sh3WorkCount stamp_shadow_ok0, stamp_shadow_rmap, stamp_shadow_dirty, stamp_shadow_clean;
  // How often the successor a copy predicted (its `next_pc`, which the prefetch
  // is aimed at) was not the one the block actually ran into. Diagnostic only:
  // a miss costs the fetch, never an answer.
@@ -118,4 +119,5 @@ struct Sh3DrcWorkProfile {
  void clear() { memset(this,0,sizeof(*this)); }
 };
 static Sh3DrcWorkProfile sh3_drc_work;
+unsigned long long salvia_stamp_diag[6];
 #endif

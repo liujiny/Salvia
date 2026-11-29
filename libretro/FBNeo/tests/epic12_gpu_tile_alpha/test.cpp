@@ -57,6 +57,22 @@ int main() {
     assert(*(unsigned*)(tile_test_atlas+reference(ax+x,ay+y,2048))==expectedPixel);
     assert(source[y*pitch+x]==expectedPixel);
    }
+   // Change a single 32x32 tile crossing the page midpoint, then restore it.
+   if (slot == 0 && pass == 2) {
+    for (unsigned bit=0; bit<16; ++bit) {
+     const unsigned bx=(bit&3)*32, by=(bit>>2)*32;
+     for(unsigned y=0;y<32;++y) for(unsigned x=0;x<32;++x) source[(by+y)*pitch+bx+x]^=0x200000ff;
+     unsigned long long previous=alpha_test_vector_loads;
+     assert(epic12_gpu_tile_alpha_page(tile_test_atlas,source,slot,alpha,pitch,1u<<bit));
+     assert(alpha_test_vector_loads-previous==256+5);
+     for(unsigned y=0;y<128;++y)for(unsigned x=0;x<128;++x)
+      assert(*(unsigned*)(tile_test_atlas+reference(x,y,2048))==source[y*pitch+x]);
+     epic12_alpha_vector_enabled=false;expected.build(source,pitch);epic12_alpha_vector_enabled=true;
+     assert(!memcmp(alpha.rows,expected.rows,sizeof(alpha.rows)) && !memcmp(alpha.groups,expected.groups,sizeof(alpha.groups)));
+     for(unsigned y=0;y<32;++y) for(unsigned x=0;x<32;++x) source[(by+y)*pitch+bx+x]^=0x200000ff;
+     assert(epic12_gpu_tile_alpha_page(tile_test_atlas,source,slot,alpha,pitch,1u<<bit));
+    }
+   }
    // Disabled and unaligned cases must return before any stores/cache changes.
    Epic12GpuAlphaPage saved=alpha;unsigned writes=tile_test_writes;
    assert(!epic12_gpu_tile_alpha_page(tile_test_atlas,source+1,slot,alpha,pitch));

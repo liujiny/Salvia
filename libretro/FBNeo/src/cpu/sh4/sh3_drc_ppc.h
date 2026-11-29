@@ -50,7 +50,7 @@
 // the fusion removes. This keeps the first few instructions, which is where
 // the saved entries are. 0 restores the pre-fusion behaviour.
 #ifndef SALVIA_CV1K_FUSE_CAP
-#define SALVIA_CV1K_FUSE_CAP 3
+#define SALVIA_CV1K_FUSE_CAP 8
 #endif
 
 // Number of block-table entries, four ways per set. The original 32768-entry
@@ -73,16 +73,16 @@
 
 namespace Sh3Ppc {
 enum { CACHE_BYTES = SH3_PPC_CACHE_BYTES, TABLE_SIZE = SH3_PPC_TABLE_SIZE, WAYS = 4, CACHE_SETS = TABLE_SIZE / WAYS,
-       CACHE_WORDS = CACHE_BYTES / 4, MAX_INSNS = 32, MAX_WORDS = 4096, HOST_REGS = 6 };
+       CACHE_WORDS = CACHE_BYTES / 4, MAX_INSNS = 32, MAX_WORDS = 4096 };
 // One sector, or the whole arena when a test override makes it smaller.
 enum { SECTOR_WORDS = (SH3_PPC_SECTOR_BYTES >= SH3_PPC_CACHE_BYTES) ? CACHE_WORDS : SH3_PPC_SECTOR_BYTES / 4,
        SECTOR_COUNT = (CACHE_WORDS + SECTOR_WORDS - 1) / SECTOR_WORDS };
-// Host general registers used by the generated code: r3 is the state pointer,
-// r4 keeps the registered RAM window base for the whole block, r5..r10 are the
-// cached guest register slots, r11/r12 and r0 are the address/immediate
-// scratch. Keeping the base in r4 costs one guest slot but removes the 32-bit
-// host-pointer materialisation from every translated memory access.
-enum { FIRST_SLOT = 5, RAM_BASE_REG = 4 };
+// Fixed resident registers: r3=&sh3_ppc_state (read-only), r4=ram_base, r5=code_stamp,
+// r6=return code (completed), r7=emit_tail pc, r8/r10=specials scratch,
+// r9=dynamic jump delay target PC, r11/r12/r0=scratch,
+// r14..r29=SH3 R0..R15, r30=SH3 SR, r31=icount.
+enum { TRAMPOLINE_WORDS = 96, RAM_BASE_REG = 4, STAMP_BASE_REG = 5, RET_REG = 6,
+       DYN_PC_REG = 9, GUEST_R0_REG = 14, GUEST_SR_REG = 30, ICOUNT_REG = 31 };
 enum { G_SR = 16, G_MACL, G_MACH, G_PR, G_GBR };
 #define SO(field) ((int)offsetof(Sh3PpcState, field))
 
@@ -133,15 +133,19 @@ struct Shadow {
  // read only to prefetch the copy that will answer it, so a stale value costs
  // one fetch and nothing else -- the prefetch is a hint, not a validity test.
  UINT32 next_pc;
+ UINT32 stamp_first;
+ UINT32 stamp_last;
+ UINT8 stamp_ok;
+ UINT8 stamp_pad[3];
 #if SALVIA_FBNEO_DIAGNOSTICS
  UINT32 slot;
  UINT32 gen;
 #endif
  UINT16 original[MAX_INSNS + 1];
 #if SALVIA_FBNEO_DIAGNOSTICS
- UINT8 pad[128 - 36 - (MAX_INSNS + 1) * 2];
+ UINT8 pad[128 - 48 - (MAX_INSNS + 1) * 2];
 #else
- UINT8 pad[128 - 28 - (MAX_INSNS + 1) * 2];
+ UINT8 pad[128 - 40 - (MAX_INSNS + 1) * 2];
 #endif
 };
 // The 32-bit record must be one console cache line; the host fixture builds
@@ -236,28 +240,19 @@ static unsigned s_sync_code_words = 0;
 // and the cheat path's write route. State loads, mapping changes and the
 // arena's sector reuse drop the records they affect and clear the table.
 #ifndef SALVIA_CV1K_STAMP_PROBE
-#define SALVIA_CV1K_STAMP_PROBE 0
+#define SALVIA_CV1K_STAMP_PROBE 1
 #endif
 #if SALVIA_CV1K_STAMP_PROBE
-// 23 index bits bound every value the masked rotate can produce, and cover the
-// largest window the driver can register (16 MiB = 2^18 lines) with room for
-// the folded addresses of writes that are not in the window at all.
-enum { STAMP_SHIFT = 6, STAMP_INDEX_BITS = 23, STAMP_LINES = 1u << STAMP_INDEX_BITS };
+enum { STAMP_SHIFT = 6, STAMP_INDEX_BITS = 18, STAMP_LINES = 1u << STAMP_INDEX_BITS };
 static UINT8 *code_stamp;
 #endif
-// Chain probe. A dispatcher chain validates every block as it enters it, so as
-// long as no guest store has run since the chain started, every block in the
-// chain is still valid and a successor could be entered without revalidating.
-// This flag is what a chain-scoped link would test: generated stores set it,
-// the dispatcher clears it once per chain call and counts how many entries ran
-// with it still clear. No stamps, no per-store index arithmetic: the address is
-// a literal because the object is static and lives as long as the process.
 #ifndef SALVIA_CV1K_CHAIN_PROBE
 #define SALVIA_CV1K_CHAIN_PROBE 0
 #endif
 #if SALVIA_CV1K_CHAIN_PROBE
 static UINT32 sh3_chain_dirty;
 #endif
+static UINT32 sh3_chain_allow;
 typedef char PointerAbiMustBe32Bits[(sizeof(void*) == 4) ? 1 : -1];
 static UINT32 *code;
 static unsigned used;
@@ -311,6 +306,118 @@ static void sync_code(UINT32 *begin, UINT32 *end)
 #endif
 }
 
+enum { MAX_LINK_SITES = 131072, LINK_TARGET_BUCKETS = 8192 };
+static unsigned link_target_head[LINK_TARGET_BUCKETS];
+static unsigned link_target_bucket(UINT32 pc) { return ((pc >> 1) ^ (pc >> 14)) & (LINK_TARGET_BUCKETS - 1); }
+struct LinkSite {
+ UINT32 *site;
+ UINT32 *slow_target;
+ UINT32  target_pc;
+ unsigned next_target; // Tombstones remain in their bucket until reset.
+ UINT8   src_sector;
+ UINT8   dst_sector; // 0xFF = unlinked
+};
+static LinkSite *link_sites;
+static unsigned  link_site_count;
+static int (*drc_enter)(Sh3PpcState*, int (*)(Sh3PpcState*));
+
+static void emit_trampoline()
+{
+ UINT32 *p = code;
+#define E(insn) (*p++ = (UINT32)(insn))
+#ifdef _XBOX
+ E(0x7c0802a6u);                                                  // mflr r0
+ E((62u<<26)|(1u<<21)|(1u<<16)|(((UINT32)(-240))&0xfffcu)|1u);    // stdu r1, -240(r1)
+ E((62u<<26)|(0u<<21)|(1u<<16)|232u);                             // std  r0, 232(r1)
+ for (int r = 14; r <= 31; ++r)
+  E((62u<<26)|((UINT32)r<<21)|(1u<<16)|(UINT32)(80 + (r - 14) * 8));
+#else
+ E(0x7c0802a6u);                                                  // mflr r0
+ E((37u<<26)|(1u<<21)|(1u<<16)|(((UINT32)(-96))&0xffffu));        // stwu r1, -96(r1)
+ E((36u<<26)|(0u<<21)|(1u<<16)|84u);                              // stw  r0, 84(r1)
+ for (int r = 14; r <= 31; ++r)
+  E((36u<<26)|((UINT32)r<<21)|(1u<<16)|(UINT32)(8 + (r - 14) * 4));
+#endif
+ E(0x7c8903a6u);                                                  // mtctr r4 (entry)
+ for (int g = 0; g < 16; ++g)
+  E((32u<<26)|((UINT32)(GUEST_R0_REG + g)<<21)|(3u<<16)|(UINT32)(SO(r) + g * 4));
+ E((32u<<26)|(GUEST_SR_REG<<21)|(3u<<16)|(UINT32)SO(sr));
+ E((32u<<26)|(ICOUNT_REG<<21)|(3u<<16)|(UINT32)SO(icount));
+ E((32u<<26)|(RAM_BASE_REG<<21)|(3u<<16)|(UINT32)SO(ram_base));
+ E((32u<<26)|(STAMP_BASE_REG<<21)|(3u<<16)|(UINT32)SO(code_stamp));
+ E(0x4e800421u);                                                  // bctrl (returns code in r6)
+ for (int g = 0; g < 16; ++g)
+  E((36u<<26)|((UINT32)(GUEST_R0_REG + g)<<21)|(3u<<16)|(UINT32)(SO(r) + g * 4));
+ E((36u<<26)|(GUEST_SR_REG<<21)|(3u<<16)|(UINT32)SO(sr));
+ E((36u<<26)|(ICOUNT_REG<<21)|(3u<<16)|(UINT32)SO(icount));
+ E(0x7c000378u | (RET_REG<<21) | (3u<<16) | (RET_REG<<11));       // mr r3, r6
+#ifdef _XBOX
+ for (int r = 14; r <= 31; ++r)
+  E((58u<<26)|((UINT32)r<<21)|(1u<<16)|(UINT32)(80 + (r - 14) * 8));
+ E((58u<<26)|(0u<<21)|(1u<<16)|232u);                             // ld   r0, 232(r1)
+ E((14u<<26)|(1u<<21)|(1u<<16)|240u);                             // addi r1, r1, 240
+#else
+ for (int r = 14; r <= 31; ++r)
+  E((32u<<26)|((UINT32)r<<21)|(1u<<16)|(UINT32)(8 + (r - 14) * 4));
+ E((32u<<26)|(0u<<21)|(1u<<16)|84u);                              // lwz  r0, 84(r1)
+ E((14u<<26)|(1u<<21)|(1u<<16)|96u);                              // addi r1, r1, 96
+#endif
+ E(0x7c0803a6u);                                                  // mtlr r0
+ E(0x4e800020u);                                                  // blr
+#undef E
+ sync_code(code, p);
+ drc_enter = (int (*)(Sh3PpcState*, int (*)(Sh3PpcState*)))code;
+ used = TRAMPOLINE_WORDS;
+}
+
+static inline void link_site_patch(unsigned lid, int (*entry)(Sh3PpcState*), UINT8 dst_sector)
+{
+ if (!link_sites || !lid || lid > link_site_count || !entry) return;
+ LinkSite &ls = link_sites[lid];
+ if (!ls.site) return;
+ INT32 rel = (INT32)((char*)entry - (char*)ls.site);
+ if (rel < -0x02000000 || rel >= 0x02000000) return;
+ UINT32 insn = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+ if (*ls.site != insn) {
+  *ls.site = insn;
+  ls.dst_sector = dst_sector;
+  sync_code(ls.site, ls.site + 1);
+ }
+}
+
+static inline void link_site_revert(LinkSite &ls)
+{
+ if (!ls.site || ls.dst_sector == 0xFF) return;
+ INT32 rel = (INT32)((char*)ls.slow_target - (char*)ls.site);
+ *ls.site = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+ ls.dst_sector = 0xFF;
+ sync_code(ls.site, ls.site + 1);
+}
+
+static void unlink_target_pc(UINT32 target_pc)
+{
+ if (!link_sites) return;
+ for (unsigned i = link_target_head[link_target_bucket(target_pc)]; i; i = link_sites[i].next_target) {
+  if (link_sites[i].site && link_sites[i].dst_sector != 0xFF && link_sites[i].target_pc == target_pc)
+   link_site_revert(link_sites[i]);
+ }
+}
+
+static bool op_may_guard(UINT16 op)
+{
+ UINT16 hi = op & 0xf000;
+ if (hi == 0x1000 || hi == 0x5000 || hi == 0x9000 || hi == 0xd000) return true;
+ if (hi == 0x2000 || hi == 0x6000) { int lo = op & 15; return lo <= 2 || (lo >= 4 && lo <= 6); }
+ if (hi == 0x0000) { int lo = op & 15; return (lo >= 4 && lo <= 6) || (lo >= 12 && lo <= 14); }
+ if (hi == 0x8000) { UINT16 h8 = op & 0xff00; return h8 == 0x8000 || h8 == 0x8100 || h8 == 0x8400 || h8 == 0x8500; }
+ if (hi == 0xc000) { int n = (op >> 8) & 15; return n <= 2 || (n >= 4 && n <= 6); }
+ if (hi == 0x4000) {
+  UINT16 lo8 = op & 0xff;
+  return lo8 == 0x02 || lo8 == 0x12 || lo8 == 0x22 || lo8 == 0x06 || lo8 == 0x16 || lo8 == 0x26 || lo8 == 0x13 || lo8 == 0x17;
+ }
+ return false;
+}
+
 static int reg_offset(int guest)
 {
  if (guest < 16) return SO(r) + guest * 4;
@@ -328,7 +435,13 @@ static int reg_offset(int guest)
 // slot at every guard exit. Exits run on under 1% of block entries, so
 // deferring the stores would only move them off the disassembled hot path,
 // not out of the block; measured static output drops by about a tenth.
-struct Slot { int guest, age; bool locked; };
+struct ColdLongBranch {
+ UINT32 *branch_to_cold;
+ UINT32 pc, bra_target;
+ int cycles;
+ bool has_mid;
+ UINT16 mid_op, slot_op;
+};
 struct BlockExit {
  UINT32 *branches[8];
  int count, cycles;
@@ -337,6 +450,13 @@ struct BlockExit {
  unsigned service_opcode;
 };
 struct CodeWriteCheck { UINT32 *compare; unsigned size; };
+struct SlowMemStub {
+ UINT32 *branch_to_stub, *branch_back;
+ UINT32 pc;
+ int cycles;
+ bool write, delay_slot;
+ unsigned device_opcode;
+};
 // Compile-time accounting of emitted words per phase. The emitter runs only on
 // compilation, so counting here costs nothing at frame time and is available on
 // both host and console. Averages per compiled block say where the generated
@@ -390,14 +510,16 @@ struct Compiler {
  UINT32 pc, source_begin, block_pc;
  int cat;
  unsigned long long cat_words[CAT_COUNT];
- Slot slots[HOST_REGS];
- int clock, cycles, exit_count, write_check_count;
+ int cycles, exit_count, write_check_count, slow_mem_count, cold_branch_count;
+ int special_guest[2], special_next;
  // Highest cycle cost any native path through this block reaches. An
  // out-of-line taken edge (below) can cost more than the fall-through that
  // follows it, and the dispatcher admits the block on its worst path.
  int max_taken;
  // A watched read may need separate general, service and mirror guards.
  BlockExit exits[MAX_INSNS*3];
+ SlowMemStub slow_mems[MAX_INSNS];
+ ColdLongBranch cold_branches[MAX_INSNS];
  CodeWriteCheck write_checks[MAX_INSNS];
  bool ended, folded_slot, in_delay_slot;
  // Fused fall-through budget: instructions still allowed to be absorbed after
@@ -414,24 +536,12 @@ struct Compiler {
  int tail_pc_jumps, tail_nopc_jumps;
 
  Compiler(UINT32 *dest, UINT32 address, const UINT16 *source)
-  : start(dest), out(dest), pc(address), block_pc(address), clock(0), cycles(0), exit_count(0), write_check_count(0), max_taken(0), ended(false), folded_slot(false), in_delay_slot(false), fuse_active(false), fuse_left(0), tail_pc_jumps(0), tail_nopc_jumps(0)
+  : start(dest), out(dest), pc(address), block_pc(address), cycles(0), exit_count(0), write_check_count(0), slow_mem_count(0), cold_branch_count(0), special_next(0), max_taken(0), ended(false), folded_slot(false), in_delay_slot(false), fuse_active(false), fuse_left(0), tail_pc_jumps(0), tail_nopc_jumps(0)
  {
   source_begin = (UINT32)(uintptr_t)source;
   cat = CAT_BODY;
   for (int i = 0; i < CAT_COUNT; i++) cat_words[i] = 0;
-  for (int i = 0; i < HOST_REGS; i++) {
-   slots[i].guest = -1; slots[i].age = 0;
-   slots[i].locked = false;
-  }
-  // Keep the registered RAM window base in r4 for the whole block. The
-  // window cannot move while generated code lives (registration, mapping and
-  // handler changes all revoke it), so this is a one-word prologue that
-  // replaces a two-word host-pointer materialisation per translated access.
-  if (ram_base_registered()) {
-   cat = CAT_MEMADDR;
-   load(RAM_BASE_REG, SO(ram_base));
-   cat = CAT_BODY;
-  }
+  special_guest[0] = special_guest[1] = -1;
  }
  void emit(UINT32 x) { *out++ = x; ++cat_words[cat]; }
  // Attribute every word emitted inside the scope to one phase.
@@ -473,57 +583,178 @@ struct Compiler {
  void patch(UINT32 *p) { *p |= ((UINT32)((char*)out - (char*)p) & ((*p >> 26) == 18 ? 0x03fffffc : 0xfffc)); }
  void constant(int off, UINT32 value) { imm(0, value); store(0, off); }
 
- void unlock() { for (int i = 0; i < HOST_REGS; i++) slots[i].locked = false; }
+ void unlock() { special_guest[0] = special_guest[1] = -1; special_next = 0; }
  int reg(int guest, bool read = true) {
-  int found = -1, oldest = 0x7fffffff;
-  for (int i = 0; i < HOST_REGS; i++) {
-   if (slots[i].guest == guest) { found = i; break; }
-   if (!slots[i].locked && (slots[i].guest < 0 || slots[i].age < oldest)) {
-    oldest = slots[i].guest < 0 ? -1 : slots[i].age; found = i;
+  if (guest < 16) return GUEST_R0_REG + guest;
+  if (guest == G_SR) return GUEST_SR_REG;
+  int slot = (special_guest[0] == guest) ? 0 : (special_guest[1] == guest ? 1 : (special_next++ & 1));
+  int host = slot ? 10 : 8;
+  special_guest[slot] = guest;
+  if (read) load(host, reg_offset(guest));
+  return host;
+ }
+ void dirty(int host) {
+  if (host == 8 || host == 10)
+   store(host, reg_offset(special_guest[host == 10 ? 1 : 0]));
+ }
+ void charge(int count) {
+  addi(ICOUNT_REG, ICOUNT_REG, -count);
+ }
+ void emit_direct_chain(UINT32 target, UINT32 exit_ppc, int cost, bool set_ea) {
+  CatGuard catScope(*this, cat == CAT_EXIT ? CAT_EXIT : CAT_COMPLETE);
+  addi(ICOUNT_REG, ICOUNT_REG, -cost);
+  cmpi(ICOUNT_REG, 0);
+  UINT32 *slow0 = branch(1, false);
+#if !defined(_XBOX)
+  load(0, SO(chain_allow)); cmpi(0, 0); UINT32 *slow_ca = branch(2, true);
+#endif
+#if SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
+  UINT32 phys = target & AM;
+  bool in_ram = sizeof(void*) == 4 && shadow && code_stamp && ram_base_registered() &&
+                ((phys & ~(ram_window.span - 1)) == ram_window.start);
+  bool is_rom = sizeof(void*) == 4 && shadow && !in_ram && (MemMapW[phys >> SH3_SHIFT] == NULL);
+  UINT32 *slow_st = NULL;
+  if (in_ram) {
+   UINT32 off0 = (((phys - ram_window.start) & ram_window.mask) >> STAMP_SHIFT) & (STAMP_LINES - 1);
+   UINT32 off1 = (off0 + 1) & (STAMP_LINES - 1);
+   if (off0 < 32767 && off1 == off0 + 1) {
+    emit(d(34, 0, STAMP_BASE_REG, (int)off0));
+    emit(d(34, 7, STAMP_BASE_REG, (int)off1));
+   } else if ((off0 & 0xffffu) != 0x7fffu && off1 == off0 + 1) {
+    INT16 ha = (INT16)((off0 + 0x8000u) >> 16);
+    INT16 lo = (INT16)(off0 & 0xffffu);
+    emit(d(15, 7, STAMP_BASE_REG, ha));
+    emit(d(34, 0, 7, lo));
+    emit(d(34, 7, 7, lo + 1));
+   } else {
+    imm(0, off0); imm(7, off1);
+    emit(x(0, STAMP_BASE_REG, 0, 87));
+    emit(x(7, STAMP_BASE_REG, 7, 87));
+   }
+   emit(x(0, 0, 7, 444) | 1);
+   slow_st = branch(2, false);
+  }
+  UINT32 *patch_site = NULL;
+  unsigned lid = 0;
+  if ((in_ram || is_rom) && link_sites && link_site_count + 1 < MAX_LINK_SITES) {
+   lid = ++link_site_count;
+   patch_site = jump();
+  }
+  UINT32 *slow_label = out;
+  patch(slow0);
+#if !defined(_XBOX)
+  patch(slow_ca);
+#endif
+  if (slow_st) patch(slow_st);
+  if (patch_site) {
+   LinkSite &ls = link_sites[lid];
+   ls.site = patch_site; ls.slow_target = slow_label; ls.target_pc = target;
+   ls.src_sector = (UINT8)((patch_site - code) / SECTOR_WORDS);
+   ls.dst_sector = 0xFF;
+   unsigned bucket = link_target_bucket(target);
+   ls.next_target = link_target_head[bucket];
+   link_target_head[bucket] = lid;
+   patch(patch_site);
+   const Shadow &sh = shadow[((target >> 1) ^ (target >> 11) ^ (target >> 21)) & (CACHE_SETS - 1)];
+   if (sh.pc == target && sh.entry && sh.stamp_ok &&
+       (!sh.check_read_map || MemMapR[(target & AM) >> SH3_SHIFT] == MemMapF[(target & AM) >> SH3_SHIFT])) {
+    INT32 rel = (INT32)((char*)sh.entry - (char*)patch_site);
+    if (rel >= -0x02000000 && rel < 0x02000000) {
+     *patch_site = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+     ls.dst_sector = sh.sector;
+    }
    }
   }
-  Slot &s = slots[found];
-  if (s.guest != guest) {
-   s.guest = guest;
-   if (read) load(found + FIRST_SLOT, reg_offset(guest));
-  }
-  s.age = ++clock; s.locked = true;
-  return found + FIRST_SLOT;
+#else
+  unsigned lid = 0;
+  patch(slow0);
+#if !defined(_XBOX)
+  patch(slow_ca);
+#endif
+#endif
+  imm(0, target); store(0, SO(pc));
+  if (set_ea) store(0, SO(ea));
+  if (exit_ppc != target) imm(0, exit_ppc);
+  store(0, SO(ppc));
+  imm(RET_REG, (int)(1u | (lid << 4)));
+  emit(0x4e800020);
  }
- // Called right after the value is produced in the slot register.
- void dirty(int host) { store(host, reg_offset(slots[host - FIRST_SLOT].guest)); }
- void charge(int count) {
-  load(11, SO(total)); addi(11, 11, count); store(11, SO(total));
-  load(11, SO(icount)); addi(11, 11, -count); store(11, SO(icount));
- }
- void finish(UINT32 next, int cost, int result, bool set_pc = true) {
+ void finish(UINT32 next, int cost, int result, bool set_pc = true, bool may_delay = false) {
   CatGuard catScope(*this, cat == CAT_EXIT ? CAT_EXIT : CAT_COMPLETE);
+  if (set_pc && result == 1 && !may_delay) {
+   emit_direct_chain(next, next, cost, false);
+   return;
+  }
+  if (!set_pc && result == 1 && may_delay) {
+   imm(0, next); store(0, SO(ppc));
+   addi(ICOUNT_REG, ICOUNT_REG, -cost);
+   imm(RET_REG, 1);
+   emit(0x4e800020);
+   return;
+  }
+  if (!set_pc) load(7, SO(pc));
   imm(0,next);
   imm(12,cost);
-  imm(5,result);
-  tail_jump(set_pc); // the shared tail stores pc/ppc, charges and returns
+  imm(RET_REG,result);
+  tail_jump(set_pc);
  }
  void tail_jump(bool set_pc) {
   UINT32 *p = jump();
   if (set_pc) tail_pc_jump[tail_pc_jumps++] = p;
   else tail_nopc_jump[tail_nopc_jumps++] = p;
  }
- // One per block, shared by every guard exit and by the block's completion.
- // Emitted last and reached only by an unconditional branch, so it never
- // falls through from the exit it follows.
  void emit_tail() {
   if (!tail_pc_jumps && !tail_nopc_jumps) return;
   CatGuard catScope(*this, CAT_EXIT);
   if (tail_pc_jumps) {
    for (int i = 0; i < tail_pc_jumps; i++) patch(tail_pc_jump[i]);
    store(0, SO(pc));
+   move(7, 0);
   }
   for (int i = 0; i < tail_nopc_jumps; i++) patch(tail_nopc_jump[i]);
   store(0, SO(ppc));
-  load(11, SO(total)); load(6, SO(icount));
-  add(11, 11, 12); sub(6, 6, 12);
-  store(11, SO(total)); store(6, SO(icount));
-  move(3, 5);
+  sub(ICOUNT_REG, ICOUNT_REG, 12);
+#if SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
+  if (sizeof(void*) == 4 && sizeof(Shadow) == 128 && shadow && code_stamp) {
+   cmpi(RET_REG, 1); UINT32 *nc0 = branch(2, false);
+   cmpi(ICOUNT_REG, 0); UINT32 *nc1 = branch(1, false);
+#if !defined(_XBOX)
+   load(0, SO(chain_allow)); cmpi(0, 0); UINT32 *nc3 = branch(2, true);
+#endif
+   load(11, SO(delay));
+   cmpi(11, 0); UINT32 *nc2 = branch(2, false);
+   rotate(0, 7, 31, 1, 31);
+   rotate(8, 7, 21, 11, 31);
+   rotate(9, 7, 11, 21, 31);
+   logic(0, 0, 8, 316);
+   logic(0, 0, 9, 316);
+   int set_bits = 0; for (unsigned s = CACHE_SETS; s > 1; s >>= 1) ++set_bits;
+   rotate(8, 0, 7, 25 - set_bits, 24);
+   imm(9, (UINT32)(uintptr_t)shadow);
+   add(8, 9, 8);
+   emit(d(32, 9, 8, (int)offsetof(Shadow, pc)));
+   emit(d(32, 11, 8, (int)offsetof(Shadow, entry)));
+   emit(d(34, 10, 8, (int)offsetof(Shadow, stamp_ok)));
+   cmp(9, 7); UINT32 *nc4 = branch(2, false);
+   cmpi(11, 0); UINT32 *nc5 = branch(2, true);
+   emit(0x7d6903a6); // mtctr r11
+   cmpi(10, 0); UINT32 *nc7 = branch(2, true);
+   cmpi(10, 2); UINT32 *imm_ok = branch(2, true);
+   emit(d(32, 10, 8, (int)offsetof(Shadow, stamp_first)));
+   emit(d(32, 12, 8, (int)offsetof(Shadow, stamp_last)));
+   emit(x(10, STAMP_BASE_REG, 10, 87));
+   emit(x(12, STAMP_BASE_REG, 12, 87));
+   logic(10, 10, 12, 444);
+   cmpi(10, 0); UINT32 *nc9 = branch(2, false);
+   patch(imm_ok);
+   emit(0x4e800420); // bctr
+   patch(nc0); patch(nc1); patch(nc2); patch(nc4);
+#if !defined(_XBOX)
+   patch(nc3);
+#endif
+   patch(nc5); patch(nc7); patch(nc9);
+  }
+#endif
   emit(0x4e800020); // blr
  }
  // Branch out of the straight-line fast path only when a guard fails.
@@ -550,27 +781,86 @@ struct Compiler {
   guard(2,false,opcode); // equality with the watched longword
  }
  void emit_exits() {
+  if (cold_branch_count) {
+   CatGuard catScope(*this, CAT_EXIT);
+   UINT32 saved_pc = pc; int saved_cycles = cycles; bool saved_delay = in_delay_slot;
+   for (int i = 0; i < cold_branch_count; ++i) {
+    ColdLongBranch &cb = cold_branches[i];
+    patch(cb.branch_to_cold);
+    int ccyc = cb.cycles + 1;
+    if (cb.has_mid) {
+     pc = cb.pc + 2; cycles = ccyc; in_delay_slot = false;
+     instruction(cb.mid_op);
+     ++ccyc;
+    }
+    if (op_may_guard(cb.slot_op)) {
+     imm(0, cb.bra_target); store(0, SO(pc)); store(0, SO(ea));
+    }
+    pc = cb.pc + (cb.has_mid ? 6 : 4);
+    cycles = ccyc; in_delay_slot = true;
+    instruction(cb.slot_op);
+    in_delay_slot = false;
+    ccyc += 3;
+    if (ccyc > max_taken) max_taken = ccyc;
+    emit_direct_chain(cb.bra_target, cb.bra_target, ccyc, true);
+   }
+   pc = saved_pc; cycles = saved_cycles; in_delay_slot = saved_delay;
+  }
+  if (slow_mem_count) {
+   CatGuard catScope(*this, CAT_MEMADDR);
+   UINT32 saved_pc = pc; int saved_cycles = cycles; bool saved_delay = in_delay_slot;
+   for (int i = 0; i < slow_mem_count; ++i) {
+    SlowMemStub &s = slow_mems[i];
+    patch(s.branch_to_stub);
+    pc = s.pc; cycles = s.cycles; in_delay_slot = s.delay_slot;
+    if (s.write) {
+     rotate(0, 11, 16, 16, 31);
+     cmpi(0, 0xe000, true);
+     UINT32 *not_p4 = branch(0, true);
+     cmpi(0, 0xf000, true);
+     guard(2, true, s.device_opcode);
+     UINT32 *is_cache_ram = jump();
+     patch(not_p4);
+     rotate(0, 11, 18, 17, 29);
+     UINT32 *done_offset = jump();
+     patch(is_cache_ram);
+     rotate(0, 11, 18, 14, 29);
+     patch(done_offset);
+     load(12, SO(write_map));
+     emit(x(12, 12, 0, 23));
+     cmpi(12, SH3_MAXHANDLER, true);
+     guard(0, false, s.device_opcode);
+     rotate(0, 11, 0, 16, 31);
+     add(12, 12, 0);
+    } else {
+     rotate(0, 11, 16, 16, 31);
+     cmpi(0, 0xe000, true);
+     guard(1, false, s.device_opcode);
+     rotate(0, 11, 18, 17, 29);
+     load(12, SO(read_map));
+     emit(x(12, 12, 0, 23));
+     cmpi(12, SH3_MAXHANDLER, true);
+     guard(0, false, s.device_opcode);
+     rotate(0, 11, 0, 16, 31);
+     add(12, 12, 0);
+    }
+    if (ram_base_registered()) sub(12, 12, RAM_BASE_REG);
+    emit(0x48000000 | (((int)(s.branch_back - out) * 4) & 0x03fffffc));
+   }
+   pc = saved_pc; cycles = saved_cycles; in_delay_slot = saved_delay;
+  }
   CatGuard catScope(*this, CAT_EXIT);
   for (int i = 0; i < exit_count; i++) {
    BlockExit &e = exits[i];
    for (int j = 0; j < e.count; j++) patch(e.branches[j]);
    if (e.conditional) {
-    // pc and ea carry the taken target, ppc keeps the fall-through address.
-    // ppc is the only value the shared tail can publish here, because pc and
-    // ea differ from it; r0 holds e.pc when the tail runs.
-    imm(0,e.target); store(0,SO(pc)); store(0,SO(ea));
-    imm(0,e.pc); store(0,SO(ppc));
-    imm(12,e.cycles); imm(5,1);
-    tail_jump(false);
+    emit_direct_chain(e.target, e.pc, e.cycles, true);
     continue;
    }
-   // The branch has already committed its target and PR. Publish the
-   // pending slot only on this slow path, so the interpreter executes it
-   // exactly once with the state it would see after interpreting the branch.
    if (e.delay_slot) constant(SO(delay),e.pc);
    else imm(0,e.pc);
    imm(12,e.cycles);
-   imm(5,e.service_opcode ? (int)(2u|(e.service_opcode<<2)) : 0);
+   imm(RET_REG,e.service_opcode ? (int)(2u|(e.service_opcode<<2)) : 0);
    tail_jump(!e.delay_slot);
   }
   emit_tail();
@@ -595,9 +885,10 @@ struct Compiler {
  }
  void compare_t(int bit, bool set) {
   emit(0x7c000026); // mfcr r0
-  rotate(0, 0, bit + 1, 31, 31);
-  if (!set) emit(d(26, 0, 0, 1)); // xori
-  set_t(-1);
+  int sr = reg(G_SR);
+  rotate(sr, 0, bit + 1, 31, 31, true);
+  if (!set) emit(d(26, sr, sr, 1));
+  dirty(sr);
  }
 
  // Effective guest address -> r11. Special base -1 = constant, -2 = G_GBR.
@@ -638,11 +929,9 @@ struct Compiler {
  // more often, never less. r0, r11 and r12 are all dead here: the effective
  // address is published and the pre/post update reloads the base it needs.
  void mark_store() {
-  sub(0, 12, RAM_BASE_REG);                                  // r0 = window offset
-  rotate(0, 0, 32 - STAMP_SHIFT, 32 - STAMP_INDEX_BITS, 31);  // r0 = line index
-  load(12, SO(code_stamp));
+  rotate(0, 12, 32 - STAMP_SHIFT, 32 - STAMP_INDEX_BITS, 31);  // r0 = line index
   imm(11, 1);
-  emit(x(11, 12, 0, 215));                                   // stbx r11,r12,r0
+  emit(x(11, STAMP_BASE_REG, 0, 215));                         // stbx r11,r5,r0
  }
 #endif
  bool memory(bool write, int size, int value, int base, int index, int disp,
@@ -652,8 +941,9 @@ struct Compiler {
   const unsigned device_opcode=service_opcode;
   bool constant_ram=ram.base && base==-1 &&
    ((absolute&AM)&~(ram.span-1))==ram.start;
-  bool direct=constant_ram || (ram.base && base!=-1 &&
-   ((block_pc&AM)&~(ram.span-1))==ram.start);
+  bool source_in_ram=ram.base &&
+   ((block_pc&AM)&~(ram.span-1))==ram.start;
+  bool direct=constant_ram || (ram.base && base!=-1);
   // A constant PC-relative operand needs no runtime address translation.
   // Keep real memory reads: literal data can change without changing code.
   if (constant_ram && ((absolute&(size-1)) ||
@@ -664,23 +954,13 @@ struct Compiler {
   // their normal snapshots and flushes even when read is false.
   bool address_value=value==base || value==index || (base==-2 && value==G_GBR);
   int data = reg(value,write || address_value);
+  const bool use_indexed = direct && ram_base_registered();
   if (constant_ram) {
-   // A compile-time-bound RAM operand needs no runtime translation at all.
-   ram_address(12,((absolute&AM)-ram.start)&ram.mask);
+   UINT32 off = ((absolute&AM)-ram.start)&ram.mask;
+   if (use_indexed) imm(12, off);
+   else ram_address(12, off);
   } else if (direct) {
    address(base,index,disp,absolute);
-   // Match every external alias accepted by the interpreter, including
-   // the uncached acxxxxxx addresses used heavily by CV1000. Internal
-   // addresses >= e0000000 must never alias ordinary RAM. Word compares
-   // and rotates also discard Xenon's upper 32 general-register bits.
-   //
-   // Bits 29..31 of the effective address are its area select and bits 0..1
-   // its alignment. Rotating left by three places both fields next to each
-   // other, so one five-bit (three-bit + 2-byte alignment) or four-bit
-   // (three-bit + halfword alignment) extract is "<= 6" exactly when the
-   // address is outside the internal area and aligned. That folds the
-   // alignment guard into the area guard, saving a rotate, a compare and a
-   // branch on every translated word and long access.
    if (size > 1) {
     rotate(0,11,3,size==2?28:27,31);
     cmpi(0,6,true); guard(1,false,device_opcode);
@@ -689,56 +969,18 @@ struct Compiler {
    }
    rotate(0,11,32-ram.span_bits,ram.span_bits+3,31);
    cmpi(0,ram.start>>ram.span_bits,true);
-   if (write) {
-    UINT32 *not_direct_ram = branch(2, false);
-    const unsigned extract_bits=(ram.backing_bits && ram.backing_bits<ram.span_bits)?ram.backing_bits:ram.span_bits;
-    rotate(12,11,0,32-extract_bits,31);
-    ram_bias(12);
-    UINT32 *done_direct = jump();
-    patch(not_direct_ram);
-    rotate(0, 11, 16, 16, 31); // r0 = (r11 >> 16) & 0xffff
-    cmpi(0, 0xe000, true);
-    UINT32 *not_p4 = branch(0, true); // if r0 < 0xe000, P0..P3
-    cmpi(0, 0xf000, true);
-    guard(2, true, device_opcode); // if not DrvCacheRAM, guard trips
-    UINT32 *is_cache_ram = jump();
-    patch(not_p4);
-    rotate(0, 11, 18, 17, 29); // ((address & AM) >> 16) * sizeof(pointer)
-    UINT32 *done_offset = jump();
-    patch(is_cache_ram);
-    rotate(0, 11, 18, 14, 29); // (address >> 16) * sizeof(pointer) for 0xf000
-    patch(done_offset);
-    load(12, SO(write_map));
-    emit(x(12, 12, 0, 23)); // lwzx map entry
-    cmpi(12, SH3_MAXHANDLER, true);
-    guard(0, false, device_opcode);
-    rotate(0, 11, 0, 16, 31);
-    add(12, 12, 0);
-    patch(done_direct);
-   } else {
-    UINT32 *not_direct_ram = branch(2, false);
-    const unsigned extract_bits=(ram.backing_bits && ram.backing_bits<ram.span_bits)?ram.backing_bits:ram.span_bits;
-    rotate(12,11,0,32-extract_bits,31);
-    if(size==4 && ram.watch!=0xffffffffu) {
-     UINT32 watch_off=(ram.watch-ram.start)&((1u<<extract_bits)-1);
-     if(watch_off<=0xffff) { cmpi(12,(int)watch_off,true); guard(2,false,service_opcode); }
-     else { imm(0,watch_off); cmp(12,0); guard_watch(service_opcode); }
-    }
-    ram_bias(12);
-    UINT32 *done_direct = jump();
-    patch(not_direct_ram);
-    rotate(0, 11, 16, 16, 31); // r0 = (r11 >> 16) & 0xffff
-    cmpi(0, 0xe000, true);
-    guard(1, false, device_opcode); // if r0 >= 0xe000 on read, guard trips
-    rotate(0, 11, 18, 17, 29); // ((address & AM) >> 16) * sizeof(pointer)
-    load(12, SO(read_map));
-    emit(x(12, 12, 0, 23)); // lwzx map entry
-    cmpi(12, SH3_MAXHANDLER, true);
-    guard(0, false, device_opcode);
-    rotate(0, 11, 0, 16, 31);
-    add(12, 12, 0);
-    patch(done_direct);
+   SlowMemStub &sm = slow_mems[slow_mem_count++];
+   sm.branch_to_stub = branch(2, false);
+   const unsigned extract_bits=(ram.backing_bits && ram.backing_bits<ram.span_bits)?ram.backing_bits:ram.span_bits;
+   rotate(12,11,0,32-extract_bits,31);
+   if(!write && size==4 && ram.watch!=0xffffffffu) {
+    UINT32 watch_off=(ram.watch-ram.start)&((1u<<extract_bits)-1);
+    if(watch_off<=0xffff) { cmpi(12,(int)watch_off,true); guard(2,false,service_opcode); }
+    else { imm(0,watch_off); cmp(12,0); guard_watch(service_opcode); }
    }
+   if (!use_indexed) ram_bias(12);
+   sm.branch_back = out;
+   sm.pc = pc; sm.cycles = cycles; sm.write = write; sm.delay_slot = in_delay_slot; sm.device_opcode = device_opcode;
   } else {
    address(base, index, disp, absolute);
    // All address arithmetic is explicitly reduced to 32 bits for Xenon.
@@ -773,55 +1015,37 @@ struct Compiler {
    rotate(11, 11, 0, 16, 31);
    add(12, 12, 11);
   }
-  if (write) {
-   // Code and ordinary data often share a page. Guard only stores that
-   // overlap this block's validated instruction bytes, through any alias.
-   // Aligned store widths also catch a longword straddling the first/last
-   // instruction. The final source length is patched after decoding.
-   // Keep the original direct-RAM effective address in r11 until every
-   // guard has succeeded. r0 is scratch and is not a cached guest register.
-   // r0 = store address - the block's own first byte, without rebuilding the
-   // 32-bit source pointer when it is ram_window.base plus a small offset.
+  if (write && (source_in_ram || MemMapW[(block_pc&AM)>>SH3_SHIFT]!=NULL)) {
    UINT32 src=source_begin&~((UINT32)size-1);
-   UINT32 src_off=src-(UINT32)(uintptr_t)ram.base;
-   if(ram_base_registered() && src_off<=32767) addi(0,RAM_BASE_REG,(int)src_off);
-   else imm(0,src);
-   sub(0,12,0);
+   if (use_indexed) {
+    UINT32 src_off=src-(UINT32)(uintptr_t)ram.base;
+    if((INT32)src_off>=-32767 && (INT32)src_off<=32767) addi(0,12,-(int)src_off);
+    else { imm(0,src_off); sub(0,12,0); }
+   } else {
+    imm(0,src); sub(0,12,0);
+   }
    CodeWriteCheck &w=write_checks[write_check_count++];
    w.compare=out; w.size=size;
    cmpi(0,0,true); guard(0,false);
   }
   {
   CatGuard accessScope(*this, CAT_MEMACCESS);
+#if !defined(_XBOX) || defined(SH3_PPC_DRC_TEST)
   if (ea) {
-   // The direct path still has the complete guest alias in r11. Generic
-   // translation masks it, and constant operands have not initialized it.
    if(!direct || constant_ram)address(base,index,disp,absolute);
    store(11, SO(ea));
   }
-  if (write) {
-   emit(d(size == 1 ? 38 : size == 2 ? 44 : 36, data, 12, 0));
-#if SALVIA_CV1K_STAMP_PROBE
-   // Stamp the guest line just written. Only when the driver registered its RAM
-   // window: that registration is what makes the window offset this uses a
-   // guest line number, and the dispatcher checks the same condition before it
-   // trusts a clean stamp.
-   if (ram_base_registered()) mark_store();
 #endif
-#if SALVIA_CV1K_CHAIN_PROBE
-   // Tell the dispatcher this chain executed a store. Four words per store,
-   // and only r0/r12 are touched, which the earlier bisect showed is safe.
-   if (ram_base_registered()) {
-    imm(0, 1);
-    imm(12, (UINT32)(uintptr_t)&sh3_chain_dirty);
-    emit(d(38, 0, 12, 0)); // stb r0,0(r12)
-   }
+  if (write) {
+   if (use_indexed) emit(x(data, RAM_BASE_REG, 12, size == 1 ? 215 : size == 2 ? 407 : 151));
+   else emit(d(size == 1 ? 38 : size == 2 ? 44 : 36, data, 12, 0));
+#if SALVIA_CV1K_STAMP_PROBE
+   if (use_indexed) mark_store();
 #endif
   }
   else {
-   // Every SH3 word load sign-extends, and lha is exactly that load, so the
-   // halfword case needs one instruction instead of lhz plus extsh.
-   if (size == 2) emit(d(42, data, 12, 0));
+   if (use_indexed) emit(x(data, RAM_BASE_REG, 12, size == 1 ? 87 : size == 2 ? 343 : 23));
+   else if (size == 2) emit(d(42, data, 12, 0));
    else emit(d(size == 1 ? 34 : 32, data, 12, 0));
    if (size == 1) emit(x(data, data, 0, 954));
    dirty(data);
@@ -926,6 +1150,22 @@ struct Compiler {
    case 0x6009: a=reg(m); dst=reg(n,false); rotate(dst,a,16,0,31); dirty(dst); return true;
    case 0x3004: { // DIV1: use word comparisons, never Xenon's 64-bit CA flag.
     a=reg(n); b=reg(m); int sr=reg(G_SR);
+#ifdef _XBOX
+    // Branchless, mfcr-free DIV1 using Xenon's 64-bit GPR bit 32 as carry/!borrow.
+    rotate(11,a,1,31,31); rotate(12,sr,24,31,31); logic(11,11,12,316);
+    emit(d(26,11,11,1)); // r11 = new_q ^ old_q ^ 1
+    rotate(0,sr,0,31,31); rotate(a,a,1,0,30); logic(a,a,0,444); // Rn = (Rn << 1) | T
+    rotate(0,sr,23,31,31); // r0 = M
+    logic(12,12,0,316); emit(d(26,12,12,1)); // r12 = sub_flag (1 if old_q == M, 0 if !=)
+    emit(x(0,12,0,104)); // neg r0, r12 (inv_mask: -1 for SUB, 0 for ADD)
+    logic(0,b,0,316); rotate(0,0,0,0,31); // r0 = (u32)(Rm ^ inv_mask)
+    add(0,0,12); add(a,a,0); // 64-bit sum; bit 32 is !borrow (SUB) or carry (ADD)
+    emit((30u<<26)|((UINT32)a<<21)|(0u<<16)|(0u<<11)|(63u<<5)|(1u<<1)); // rldicl r0, a, 32, 63
+    logic(11,11,0,316); // Q_final = new_q ^ old_q ^ 1 ^ bit32
+    rotate(0,sr,23,31,31); logic(0,0,11,316); emit(d(26,0,0,1)); // T_final = (Q_final == M)
+    rotate(sr,11,8,23,23,true); rotate(sr,0,0,31,31,true);
+    dirty(a); dirty(sr); return true;
+#else
     rotate(12,sr,24,31,31); rotate(0,sr,23,31,31); logic(12,12,0,316);
     cmpi(12,0); // old Q xor M selects addition vs subtraction
     rotate(11,a,1,31,31); // previous sign of Rn
@@ -940,6 +1180,7 @@ struct Compiler {
     rotate(0,sr,23,31,31); logic(0,0,11,316); rotate(sr,0,8,23,23,true); // Q
     emit(d(26,11,0,1)); rotate(sr,0,0,31,31,true); // T = Q == M
     dirty(a); dirty(sr); return true;
+#endif
    }
    case 0x2007: { // DIV0S
     a=reg(n); b=reg(m); int sr=reg(G_SR);
@@ -1032,9 +1273,21 @@ struct Compiler {
    case 0x0012: // STC G_GBR,Rn
     a=reg(G_GBR); dst=reg(n,false); move(dst,a); dirty(dst); return true;
    case 0x401e: a=reg(n); dst=reg(G_GBR,false); move(dst,a); dirty(dst); return true;
-   case 0x4010: a=reg(n); addi(a,a,-1); dirty(a); cmpi(a,0); compare_t(2,true); return true;
-   case 0x4011: case 0x4015:
-    a=reg(n); cmpi(a,0); compare_t((op&255)==0x11?0:1,(op&255)==0x15); return true;
+   case 0x4010: {
+    a=reg(n); addi(a,a,-1); dirty(a);
+    // cntlzw is 32 only for zero. Copy its bit 5 into SR.T.
+    emit(x(a,0,0,26));
+    int sr=reg(G_SR); rotate(sr,0,27,31,31,true); dirty(sr);
+    return true;
+   }
+   case 0x4011: {
+    a=reg(n); int sr=reg(G_SR);
+    // CMP/PZ is the complement of the sign bit.
+    rotate(sr,a,1,31,31,true); emit(d(26,sr,sr,1)); dirty(sr);
+    return true;
+   }
+   case 0x4015:
+    a=reg(n); cmpi(a,0); compare_t(1,true); return true;
    case 0x4008: case 0x4018: case 0x4028: case 0x4009: case 0x4019: case 0x4029:
     a=reg(n); { int count=(op&0xf0)==0?2:(op&0xf0)==0x10?8:16;
      if (lo==8) rotate(a,a,count,0,31-count); else rotate(a,a,32-count,count,31);
@@ -1085,27 +1338,26 @@ struct Compiler {
   return ok;
  }
 
- void finish_delay(bool loop) {
+ void finish_delay(bool loop, bool pc_in_r7=false) {
   CatGuard catScope(*this, cat == CAT_EXIT ? CAT_EXIT : CAT_COMPLETE);
   if (!loop) {
    // A completed slot leaves PC at the target and PPC at that same value.
-   // This is the shared tail's no-pc entry with the block pc as its value,
-   // which is what load(0,SO(pc)) produced inline before.
-   load(0,SO(pc));
+   // r7 passes PC into emit_tail() without an SO(pc) store-reload LHS.
+   if (!pc_in_r7) load(7,SO(pc));
+   move(0,7);
    imm(12,cycles);
-   imm(5,1);
+   imm(RET_REG,1);
    tail_jump(false);
    return;
   }
   charge(cycles);
-  // charge() leaves the remaining budget in r11 for the loop-back test.
-  cmpi(11,cycles);
+  cmpi(ICOUNT_REG,cycles);
   UINT32 *done=branch(0,true);
   emit(0x48000000 | ((UINT32)((char*)start-(char*)out)&0x03fffffc));
   patch(done);
   // A completed slot leaves PC at the target, and PPC at that same value.
   load(0,SO(pc)); store(0,SO(ppc));
-  imm(3,1); emit(0x4e800020);
+  imm(RET_REG,1); emit(0x4e800020);
  }
 
  bool control(UINT16 op, int slot) {
@@ -1140,19 +1392,19 @@ struct Compiler {
     // the interpreter exactly as before.
     UINT32 *not_taken=jump();
     patch(taken);
-    constant(SO(pc),target); constant(SO(ea),target);
     {
-     // The out-of-line path is entered with the register file as it stands at
-     // the branch, but compiling it drives the slot cache in ways the skipped
-     // fall-through must not inherit. Keep the branch-time cache for the
-     // continuation and publish the cost of the worst path.
-     Slot saved[HOST_REGS]; memcpy(saved,slots,sizeof(slots)); const int saved_clock=clock;
      const int branch_cycles=cycles;
      cycles=branch_cycles+2;
-     if (delay_instruction(slot)) finish_delay(false);
-     else { constant(SO(delay),pc+2); finish(pc+2,cycles,1,false); }
+     const bool slot_guard = (slot >= 0) && op_may_guard((UINT16)slot);
+     if (slot_guard) { constant(SO(pc),target); constant(SO(ea),target); }
+     if (delay_instruction(slot)) {
+      if (slot_guard) emit_direct_chain(target, target, cycles, false);
+      else emit_direct_chain(target, target, cycles, true);
+     } else {
+      if (!slot_guard) { constant(SO(pc),target); constant(SO(ea),target); }
+      constant(SO(delay),pc+2); finish(pc+2,cycles,1,false,true);
+     }
      if(cycles>max_taken) max_taken=cycles;
-     memcpy(slots,saved,sizeof(slots)); clock=saved_clock;
      cycles=branch_cycles+1;
     }
     patch(not_taken);
@@ -1161,8 +1413,12 @@ struct Compiler {
     fuse_active=true; fuse_left=SALVIA_CV1K_FUSE_CAP;
     return true;
    }
-   bool loop=target==block_pc && (!delayed || slot==0x0009);
-   folded_slot=loop && delayed;
+   bool slot_loop_ok = (slot == 0x0009) ||
+       (slot >= 0 && !op_may_guard((UINT16)slot) &&
+        (delay_slot_eligible((UINT16)slot) || (slot & 0xf00f) == 0x3006 ||
+         (slot & 0xf00f) == 0x3000 || (slot & 0xf0ff) == 0x4015 || (slot & 0xf0ff) == 0x4011));
+   bool loop=target==block_pc && (!delayed || slot_loop_ok);
+   folded_slot=loop && delayed && slot==0x0009;
    finish(pc+(folded_slot?4:2),cycles+(folded_slot?2:1),1);
    patch(taken);
    if(loop) {
@@ -1171,17 +1427,17 @@ struct Compiler {
     // Stay in generated code for short loops instead of redispatching every
     // few SH3 instructions. A NOP delay slot can be folded without changing
     // the interpreter's PC-relative or interrupt semantics.
-    int cost=cycles+3;
+    if (delayed && slot != 0x0009) folded_slot = delay_instruction(slot);
+    int cost=cycles+(delayed && slot != 0x0009 ? 2 : 3);
     CatGuard catScope(*this, CAT_COMPLETE);
     constant(SO(ea),target); charge(cost);
-    // charge leaves the remaining budget in r11.
-    cmpi(11,cost);
+    cmpi(ICOUNT_REG,cost);
     UINT32 *done=branch(0,true);
     emit(0x48000000 | ((UINT32)((char*)start-(char*)out)&0x03fffffc));
     patch(done);
     constant(SO(pc),target);
     constant(SO(ppc),delayed?target:pc+2);
-    imm(3,1); emit(0x4e800020);
+    imm(RET_REG,1); emit(0x4e800020);
     cycles=cost;
    } else {
     constant(SO(pc),target); constant(SO(ea),target);
@@ -1203,15 +1459,29 @@ struct Compiler {
    if ((op&0xffff)==0xaffe) return false;
    unlock();
    bool call=(op&0xf000)==0xb000||(op&0xf0ff)==0x0003||(op&0xf0ff)==0x400b;
-   if (relative) { INT32 disp=(INT32)(op&0xfff); if(disp&0x800)disp-=0x1000; imm(12,pc+4+disp*2); }
-   else if (op==0x000b) { int pr=reg(G_PR); move(12,pr); }
-   else { int a=reg(n); if(regrel) { imm(12,pc+4); add(12,12,a); } else move(12,a); }
-   store(12,SO(pc)); if(!regrel)store(12,SO(ea));
+   if (relative) {
+    INT32 disp=(INT32)(op&0xfff); if(disp&0x800)disp-=0x1000;
+    UINT32 target = pc+4+disp*2;
+    const bool slot_guard = (slot >= 0) && op_may_guard((UINT16)slot);
+    if (slot_guard) { constant(SO(pc),target); constant(SO(ea),target); }
+    if (call) { int pr=reg(G_PR,false); imm(pr,pc+4); dirty(pr); }
+    cycles += 2;
+    folded_slot = delay_instruction(slot);
+    if (folded_slot) emit_direct_chain(target, target, cycles, !slot_guard);
+    else {
+     if (!slot_guard) { constant(SO(pc),target); constant(SO(ea),target); }
+     constant(SO(delay),pc+2); finish(pc+2,cycles,1,false,true);
+    }
+    ended=true; return true;
+   }
+   if (op==0x000b) { int pr=reg(G_PR); move(7,pr); }
+   else { int a=reg(n); if(regrel) { imm(7,pc+4); add(7,7,a); } else move(7,a); }
+   store(7,SO(pc)); if(!regrel)store(7,SO(ea));
    if(call) { int pr=reg(G_PR,false); imm(pr,pc+4); dirty(pr); }
    cycles+=((op&0xf0ff)==0x402b)?1:2;
    folded_slot=delay_instruction(slot);
-   if (folded_slot) finish_delay(false);
-   else { constant(SO(delay),pc+2); finish(pc+2,cycles,1,false); }
+   if (folded_slot) finish_delay(false, true);
+   else { constant(SO(delay),pc+2); finish(pc+2,cycles,1,false,true); }
    ended=true; return true;
   }
   return false;
@@ -1237,13 +1507,14 @@ static bool allocate()
 #if SALVIA_CV1K_STAMP_PROBE
  code_stamp=(UINT8*)calloc(STAMP_LINES,1);
 #endif
+ link_sites=(LinkSite*)calloc(MAX_LINK_SITES,sizeof(LinkSite));
 #ifdef _XBOX
  code=xbox_code;
 #else
  code=(UINT32*)mmap(NULL,CACHE_BYTES,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
  if(code==MAP_FAILED)code=NULL;
 #endif
- if(!blocks || !lookup || !slot_sector || !slot_stores || !code
+ if(!blocks || !lookup || !slot_sector || !slot_stores || !code || !link_sites
 #if SALVIA_FBNEO_DIAGNOSTICS
     || !slot_aot_state || !slot_gen
 #endif
@@ -1267,12 +1538,15 @@ static bool allocate()
 #if SALVIA_CV1K_STAMP_PROBE
   free(code_stamp); code_stamp=NULL;
 #endif
+  free(link_sites); link_sites=NULL; link_site_count=0;
 #ifndef _XBOX
   if(code)munmap(code,CACHE_BYTES);
 #endif
   code=NULL; failed=true; return false;
  }
- used=0;
+ link_site_count = 0;
+ memset(link_target_head, 0, sizeof(link_target_head));
+ emit_trampoline();
  sh3_ppc_state.read_map=MemMapR;
  sh3_ppc_state.write_map=MemMapW;
 #if SALVIA_CV1K_STAMP_PROBE
@@ -1303,10 +1577,24 @@ static void stamp_mark(UINT32 addr)
 static void arena_reuse_sector(unsigned sector)
 {
  if(!slot_sector || !blocks || !lookup) return;
+ if (link_sites) {
+  for (unsigned i = 1; i <= link_site_count; ++i) {
+   if (!link_sites[i].site) continue;
+   if (link_sites[i].src_sector == (UINT8)sector) {
+    link_sites[i].site = NULL; link_sites[i].dst_sector = 0xFF;
+   } else if (link_sites[i].dst_sector == (UINT8)sector) {
+    link_site_revert(link_sites[i]);
+   }
+  }
+ }
  // Handing this sector out again is the only way generated code is freed, so
  // every shadow record that named code in it stops answering from here.
 #if SALVIA_CV1K_SHADOW
  if(sector < (unsigned)SECTOR_COUNT) ++sector_epoch[sector];
+ if(shadow) {
+  for(unsigned i=0;i<CACHE_SETS;++i)
+   if(shadow[i].sector==sector) shadow[i].entry=0;
+ }
 #endif
  unsigned cleared=0;
  for(unsigned i=0;i<TABLE_SIZE;i++) {
@@ -1403,7 +1691,7 @@ static void compile(Block &block, UINT32 pc, const UINT16 *source)
  if(used-base+MAX_WORDS>limit) {
   sector=(sector+1)%SECTOR_COUNT;
   arena_reuse_sector(sector);
-  used=sector*SECTOR_WORDS;
+  used = (sector == 0) ? TRAMPOLINE_WORDS : (sector * SECTOR_WORDS);
  }
  Compiler c(code+used,pc,source);
  int available=(int)((4096-((uintptr_t)source&4095))/2);
@@ -1417,7 +1705,7 @@ static void compile(Block &block, UINT32 pc, const UINT16 *source)
   // this PC. Everything past the cap is compiled once as its own block instead
   // of being duplicated into every predecessor.
   if(c.fuse_active && c.fuse_left==0) { sh3_block_end_reason=END_WINDOW; break; }
-  if(c.exit_count>MAX_INSNS*3-3 || c.write_check_count>=MAX_INSNS-1 || c.out-c.start+c.exit_count*32>MAX_WORDS-256) { sh3_block_end_reason=END_WINDOW; break; } // reserve the largest instruction and exit
+  if(c.exit_count>MAX_INSNS*3-3 || c.write_check_count>=MAX_INSNS-1 || c.slow_mem_count>=MAX_INSNS-1 || c.cold_branch_count>=MAX_INSNS-1 || c.out-c.start+c.exit_count*36+c.slow_mem_count*16+c.cold_branch_count*40>MAX_WORDS-256) { sh3_block_end_reason=END_WINDOW; break; } // reserve the largest instruction and exit
   UINT16 op=source[count];
   if((op&0xf0ff)==0x4010) {
    // DT reads the following opcode for the existing busy-loop hack. Do not
@@ -1438,6 +1726,97 @@ static void compile(Block &block, UINT32 pc, const UINT16 *source)
    validate=count+2; check_read=true;
   }
   c.pc=pc+count*2;
+  // Long-branch idiom: BT/BF +1..+2 skipping [0..1 insn] + BRA target + delay slot.
+  // Keep the hot taken fallthrough in the current block; emit the cold BRA path
+  // out-of-line in emit_exits().
+  if (((op & 0xfd00) == 0x8900) && ((INT8)op == 1 || (INT8)op == 2)) {
+   int disp = (INT8)op;
+   int bra_idx = count + disp;
+   if (bra_idx + 1 < available && c.cold_branch_count < MAX_INSNS &&
+       c.exit_count + 8 < MAX_INSNS * 3 && c.write_check_count + disp + 2 < MAX_INSNS) {
+    UINT16 bra_op = source[bra_idx], slot_op = source[bra_idx + 1];
+    bool mid_ok = (disp == 1) || ((source[count + 1] & 0xf000) != 0xa000 &&
+        (source[count + 1] & 0xf000) != 0xb000 && (source[count + 1] & 0xf800) != 0x8800 &&
+        (source[count + 1] & 0xf0ff) != 0x4010 && (source[count + 1] & 0xff00) != 0xc300 &&
+        source[count + 1] != 0x000b && source[count + 1] != 0x002b && source[count + 1] != 0x001b &&
+        (source[count + 1] & 0xf0ff) != 0x0003 && (source[count + 1] & 0xf0ff) != 0x0023 &&
+        (source[count + 1] & 0xf0ff) != 0x400b && (source[count + 1] & 0xf0ff) != 0x402b);
+    bool slot_ok = ((slot_op & 0xf000) != 0x9000 && (slot_op & 0xf000) != 0xd000 &&
+        (slot_op & 0xff00) != 0xc700 && (slot_op & 0xf000) != 0xa000 &&
+        (slot_op & 0xf000) != 0xb000 && (slot_op & 0xf800) != 0x8800 &&
+        (slot_op & 0xf0ff) != 0x4010 && (slot_op & 0xff00) != 0xc300 &&
+        slot_op != 0x000b && slot_op != 0x002b && slot_op != 0x001b &&
+        (slot_op & 0xf0ff) != 0x0003 && (slot_op & 0xf0ff) != 0x0023 &&
+        (slot_op & 0xf0ff) != 0x400b && (slot_op & 0xf0ff) != 0x402b);
+    if (mid_ok && slot_ok && (bra_op & 0xf000) == 0xa000 && bra_op != 0xaffe) {
+     UINT32 bra_pc = pc + bra_idx * 2;
+     INT32 bdisp = (INT32)(bra_op & 0xfff); if (bdisp & 0x800) bdisp -= 0x1000;
+     c.unlock();
+     c.emit(Compiler::d(28, GUEST_SR_REG, 0, 1));
+     bool on_t = (op & 0x200) == 0;
+     ColdLongBranch &cb = c.cold_branches[c.cold_branch_count++];
+     cb.branch_to_cold = c.branch(2, on_t);
+     cb.pc = c.pc; cb.bra_target = bra_pc + 4 + bdisp * 2;
+     cb.cycles = c.cycles; cb.has_mid = (disp == 2);
+     cb.mid_op = (disp == 2) ? source[count + 1] : 0; cb.slot_op = slot_op;
+#if !defined(_XBOX) || defined(SH3_PPC_DRC_TEST)
+     c.constant(SO(ea), pc + (count + 2 + disp) * 2);
+#endif
+     c.cycles += 3;
+     if (c.cycles > c.max_taken) c.max_taken = c.cycles;
+     count += disp + 1;
+     continue;
+    }
+   }
+  }
+  if (((op & 0xfd00) == 0x8900) && (INT8)op >= 0 && (INT8)op <= 16) {
+   int disp = (INT8)op;
+   if (count + 2 + disp < available &&
+       c.exit_count + 12 < MAX_INSNS * 3 &&
+       c.write_check_count + disp + 2 < MAX_INSNS) {
+    bool safe = true;
+    for (int k = 0; k <= disp; ++k) {
+     UINT16 s = source[count + 1 + k];
+     UINT16 hi = s & 0xf000;
+     if (hi == 0xa000 || hi == 0xb000 || (s & 0xf800) == 0x8800 ||
+         (s & 0xf0ff) == 0x4010 || (s & 0xff00) == 0xc300 ||
+         s == 0x000b || s == 0x002b || s == 0x001b ||
+         (s & 0xf0ff) == 0x0003 || (s & 0xf0ff) == 0x0023 ||
+         (s & 0xf0ff) == 0x400b || (s & 0xf0ff) == 0x402b) {
+      safe = false; break;
+     }
+    }
+    if (safe) {
+     UINT32 *saved_out = c.out;
+     int saved_cycles = c.cycles, saved_exits = c.exit_count, saved_wc = c.write_check_count, saved_sm = c.slow_mem_count, saved_max = c.max_taken;
+     c.unlock();
+     int sr = c.reg(G_SR);
+     c.emit(Compiler::d(28, sr, 0, 1));
+     bool on_t = (op & 0x200) == 0;
+     UINT32 *taken = c.branch(2, !on_t);
+     int branch_cycles = c.cycles;
+     bool ok = true;
+     for (int k = 0; k <= disp; ++k) {
+      c.pc = pc + (count + 1 + k) * 2;
+      if (!c.instruction(source[count + 1 + k])) { ok = false; break; }
+      c.cycles++;
+     }
+     if (ok) {
+      c.cycles++;
+      int diff = 3 - (c.cycles - branch_cycles);
+      if (branch_cycles + 3 > c.max_taken) c.max_taken = branch_cycles + 3;
+      UINT32 *done = c.jump();
+      c.patch(taken);
+      if (diff != 0) c.charge(diff);
+      c.patch(done);
+      count += disp + 1;
+      continue;
+     }
+     c.out = saved_out; c.cycles = saved_cycles; c.exit_count = saved_exits; c.write_check_count = saved_wc; c.slow_mem_count = saved_sm; c.max_taken = saved_max;
+     c.pc = pc + count * 2;
+    }
+   }
+  }
   if(c.control(op,count+1<available ? source[count+1] : -1)) {
    if(c.ended) {
     // Bucket the branch that ended the block. Branch targets that are
@@ -1460,6 +1839,42 @@ static void compile(Block &block, UINT32 pc, const UINT16 *source)
    }
    continue;
   }
+#ifdef _XBOX
+  if ((op & 0xf00f) == 0x3004 && count + 1 < available && (source[count + 1] & 0xf0ff) == 0x4024) {
+   int n = (op >> 8) & 15, m = (op >> 4) & 15, qn = (source[count + 1] >> 8) & 15;
+   if (n != qn && m != qn) {
+    int a = c.reg(n), b = c.reg(m), q = c.reg(qn), sr = c.reg(G_SR);
+    c.rotate(10, sr, 23, 31, 31); // M
+    c.rotate(12, sr, 24, 31, 31); // old_q
+    c.rotate(0, sr, 0, 31, 31);   // T_in
+    int end_k = count;
+    UINT16 rot_op = source[count + 1];
+    while (end_k + 1 < available && source[end_k] == op && source[end_k + 1] == rot_op) {
+     c.rotate(11, a, 1, 31, 31);
+     c.rotate(a, a, 1, 0, 30); c.logic(a, a, 0, 444);
+     c.logic(11, 11, 12, 316);
+     c.logic(12, 12, 10, 316); c.emit(Compiler::d(26, 12, 12, 1));
+     c.emit(Compiler::x(0, 12, 0, 104));
+     c.logic(0, b, 0, 316); c.rotate(0, 0, 0, 0, 31);
+     c.add(0, 0, 12); c.add(a, a, 0);
+     c.emit((30u<<26)|((UINT32)a<<21)|(0u<<16)|(0u<<11)|(63u<<5)|(1u<<1));
+     c.logic(11, 11, 0, 316);
+     c.logic(0, 10, 11, 316);
+     c.emit(Compiler::d(26, 11, 12, 1));
+     c.rotate(11, q, 1, 31, 31);
+     c.rotate(q, q, 1, 0, 30);
+     c.logic(q, q, 0, 444);
+     c.move(0, 11);
+     c.cycles += 2;
+     end_k += 2;
+    }
+    c.rotate(sr, 12, 8, 23, 23, true);
+    c.rotate(sr, 0, 0, 31, 31, true);
+    count = end_k - 1;
+    continue;
+   }
+  }
+#endif
   if(!c.instruction(op)) { sh3_block_end_reason=END_UNSUPPORTED; break; }
   c.cycles++;
   if(c.fuse_active && c.fuse_left>0) --c.fuse_left;
@@ -1644,7 +2059,9 @@ static void sh3_drc_reset()
  memset(&Sh3Ppc::lp_rec_line[0],0,sizeof(Sh3Ppc::lp_rec_line));
  memset(&Sh3Ppc::lp_src_line[0],0,sizeof(Sh3Ppc::lp_src_line));
 #endif
- Sh3Ppc::used=0;
+ Sh3Ppc::used = Sh3Ppc::code ? Sh3Ppc::TRAMPOLINE_WORDS : 0;
+ Sh3Ppc::link_site_count = 0;
+ memset(Sh3Ppc::link_target_head, 0, sizeof(Sh3Ppc::link_target_head));
 }
 static void sh3_drc_exit()
 {
@@ -1663,6 +2080,8 @@ static void sh3_drc_exit()
  free(Sh3Ppc::code_stamp); Sh3Ppc::code_stamp=NULL;
  sh3_ppc_state.code_stamp=NULL;
 #endif
+ free(Sh3Ppc::link_sites); Sh3Ppc::link_sites=NULL; Sh3Ppc::link_site_count=0;
+ Sh3Ppc::drc_enter=NULL;
 #ifndef _XBOX
  if(Sh3Ppc::code)munmap(Sh3Ppc::code,Sh3Ppc::CACHE_BYTES);
 #endif
@@ -1740,7 +2159,7 @@ struct Sh3PrecompileQueue {
 	}
 };
 
-void Sh3DrcPrecompile(UINT32 start_pc, UINT32 size, INT32 trigger)
+void Sh3DrcPrecompile(UINT32 start_pc, UINT32 size, INT32 trigger, const Sh3AotSeed *seeds, unsigned seed_count)
 {
 	if (!sh3_drc_enabled || (!Sh3Ppc::blocks && !Sh3Ppc::allocate()) || !Sh3Ppc::lookup || size < 2) return;
 
@@ -1800,11 +2219,30 @@ void Sh3DrcPrecompile(UINT32 start_pc, UINT32 size, INT32 trigger)
 	q.push(start_pc + 0x100);
 	q.push(start_pc + 0x400);
 	q.push(start_pc + 0x600);
+	// Specific hot entry outside BFS scan window (frame 965 logic stall)
+	if (start_pc == 0x0c000000) {
+		q.push(0x0c07f50a);
+	}
 #if SALVIA_FBNEO_DIAGNOSTICS
-	seed_fixed = 4;
+	seed_fixed = (start_pc == 0x0c000000) ? 5 : 4;
 #endif
 
-	UINT32 phys_start = start_pc & AM;
+   // A driver may prioritise observed cold entries without increasing the traversal budget.
+    for (unsigned i = 0; i < seed_count; ++i) {
+        const UINT32 pc = seeds[i].pc;
+        if (q.is_visited(pc)) continue;
+        const UINT32 phys = pc & AM;
+        const UINT8 *page = MemMapF[phys >> SH3_SHIFT];
+        if (!page || (uintptr_t)page < SH3_MAXHANDLER) continue;
+        const UINT16 *word = (const UINT16 *)(page + (phys & SH3_PAGEM));
+        if (*word != seeds[i].opcode) continue;
+        q.push(pc);
+#if SALVIA_FBNEO_DIAGNOSTICS
+        ++seed_fixed;
+#endif
+    }
+
+    UINT32 phys_start = start_pc & AM;
 	const UINT8 *base_page = MemMapF[phys_start >> SH3_SHIFT];
 	const UINT16 *words = NULL;
 	UINT32 scan_words = 0;
@@ -1884,7 +2322,7 @@ void Sh3DrcPrecompile(UINT32 start_pc, UINT32 size, INT32 trigger)
 #if SALVIA_FBNEO_DIAGNOSTICS
 		++popped;
 #endif
-		if (++legacy_budget >= 16384) {
+		if (++legacy_budget >= 24576) {
 #if SALVIA_FBNEO_DIAGNOSTICS
 			exit_reason = SH3_AOT_EXIT_BUDGET_REACHED;
 #endif
@@ -1937,7 +2375,6 @@ void Sh3DrcPrecompile(UINT32 start_pc, UINT32 size, INT32 trigger)
 		set.tag[way] = pc;
 
 		if (b.entry) {
-			++legacy_budget;
 			precompiled_count++;
 #if SALVIA_FBNEO_DIAGNOSTICS
 			++compile_success;
@@ -1957,6 +2394,22 @@ void Sh3DrcPrecompile(UINT32 start_pc, UINT32 size, INT32 trigger)
 				dst.gen = Sh3Ppc::slot_gen ? Sh3Ppc::slot_gen[dst.slot] : 0;
 #endif
 				memcpy(dst.original, b.original, (unsigned)b.words * 2);
+				dst.stamp_ok = 0;
+#if SALVIA_CV1K_STAMP_PROBE
+				if (Sh3Ppc::code_stamp && Sh3Ppc::ram_window.base && sh3_ppc_state.ram_base == Sh3Ppc::ram_window.base && b.words) {
+					const UINT32 off = (UINT32)((uintptr_t)(const UINT8*)b.source - (uintptr_t)Sh3Ppc::ram_window.base);
+					const UINT32 end = off + (UINT32)b.words * 2 - 1;
+					if (off <= Sh3Ppc::ram_window.mask && end <= Sh3Ppc::ram_window.mask) {
+						dst.stamp_first = off >> Sh3Ppc::STAMP_SHIFT;
+						dst.stamp_last = end >> Sh3Ppc::STAMP_SHIFT;
+						dst.stamp_ok = 1;
+						for (UINT32 l = dst.stamp_first; l <= dst.stamp_last; ++l)
+							Sh3Ppc::code_stamp[l & ((UINT32)Sh3Ppc::STAMP_LINES - 1)] = 0;
+					}
+				} else if (MemMapW[(b.pc & AM) >> SH3_SHIFT] == NULL) {
+					dst.stamp_ok = 2;
+				}
+#endif
 			}
 #endif
 			for (unsigned i = 0; i < b.words; ++i) {
@@ -2008,6 +2461,21 @@ void Sh3DrcPrecompile(UINT32 start_pc, UINT32 size, INT32 trigger)
 	free(visited);
 
 	if (precompiled_count > 0) {
+		if (Sh3Ppc::link_sites && Sh3Ppc::shadow) {
+			for (unsigned i = 1; i <= Sh3Ppc::link_site_count; ++i) {
+				Sh3Ppc::LinkSite &ls = Sh3Ppc::link_sites[i];
+				if (!ls.site || ls.dst_sector != 0xFF) continue;
+				const Sh3Ppc::Shadow &sh = Sh3Ppc::shadow[((ls.target_pc >> 1) ^ (ls.target_pc >> 11) ^ (ls.target_pc >> 21)) & (Sh3Ppc::CACHE_SETS - 1)];
+				if (sh.pc == ls.target_pc && sh.entry && sh.stamp_ok &&
+				    (!sh.check_read_map || MemMapR[(ls.target_pc & AM) >> SH3_SHIFT] == MemMapF[(ls.target_pc & AM) >> SH3_SHIFT])) {
+					INT32 rel = (INT32)((char*)sh.entry - (char*)ls.site);
+					if (rel >= -0x02000000 && rel < 0x02000000) {
+						*ls.site = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+						ls.dst_sector = sh.sector;
+					}
+				}
+			}
+		}
 		Sh3Ppc::sync_code(Sh3Ppc::code + used_before, Sh3Ppc::code + Sh3Ppc::used);
 	}
 

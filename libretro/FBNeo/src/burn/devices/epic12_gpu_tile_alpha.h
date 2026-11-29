@@ -72,7 +72,7 @@ static void epic12_gpu_tile_alpha_block(unsigned char* destination,const uint32_
 
 // False means no writes occurred; the caller can use its existing two passes.
 static bool epic12_gpu_tile_alpha_page(void* atlasTiled,const uint32_t* source,int slot,
- Epic12GpuAlphaPage& alpha,int pitch=8192)
+ Epic12GpuAlphaPage& alpha,int pitch=8192,unsigned blockMask=0xffff)
 {
  if(!epic12_tile_alpha_enabled || !epic12_alpha_vector_enabled ||
     ((size_t)source&15) || (pitch&3))return false;
@@ -84,6 +84,7 @@ static bool epic12_gpu_tile_alpha_page(void* atlasTiled,const uint32_t* source,i
   int y = by * 32;
   const uint32_t *srcRow = source + y * pitch;
   for(int bx=0;bx<4;++bx) {
+   if (!(blockMask & (1u << (4*by+bx)))) continue;
    int x = bx * 32;
    unsigned offset = slotOffsets[(by << 2) | bx];
    epic12_gpu_tile_alpha_block((unsigned char*)atlasTiled+offset,srcRow+x,

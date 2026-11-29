@@ -13,7 +13,7 @@
 // gate measurement), 2 lets a clean pair of stamps skip that comparison. Only
 // the diagnostics image turns it on; the release value is the default here.
 #ifndef SALVIA_CV1K_STAMP_PROBE
-#define SALVIA_CV1K_STAMP_PROBE 0
+#define SALVIA_CV1K_STAMP_PROBE 1
 #endif
 #if SALVIA_CV1K_STAMP_PROBE < 0 || SALVIA_CV1K_STAMP_PROBE > 2
 #error SALVIA_CV1K_STAMP_PROBE must be 0, 1 or 2

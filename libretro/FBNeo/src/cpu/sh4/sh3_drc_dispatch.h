@@ -174,7 +174,10 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
  unsigned lp_prev_slot=0, lp_prev_index=0;
  bool lp_prev_valid=false;
 #endif
+ unsigned pending_link = 0;
  do {
+  bool entry_check_read_map = false;
+  UINT8 entry_stamp_ok = 0, entry_sector = 0;
 #if SALVIA_CV1K_PROBE
   // Three spans per sampled entry: the pre-entry work (fetch, lookup,
   // validation, any recompile), the generated block call, and the post-entry
@@ -217,9 +220,30 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
      ) copy=&cand;
   }
   if(copy) {
-   if(Count) ++sh3_drc_work.shadow_hits;
+   if(Count) {
+    ++sh3_drc_work.shadow_hits;
+    if(copy->check_read_map) { ++sh3_drc_work.stamp_shadow_rmap; ++salvia_stamp_diag[1]; }
+    else if(!copy->stamp_ok) { ++sh3_drc_work.stamp_shadow_ok0; ++salvia_stamp_diag[2]; }
+#if SALVIA_CV1K_STAMP_PROBE
+    else if(!sh3_stamp_clean(source, copy->words)) { ++sh3_drc_work.stamp_shadow_dirty; ++salvia_stamp_diag[3]; }
+    else { ++sh3_drc_work.stamp_shadow_clean; ++salvia_stamp_diag[4]; }
+    salvia_stamp_diag[5] = (Sh3Ppc::code_stamp ? 1ULL : 0ULL) |
+     (Sh3Ppc::ram_window.base ? 2ULL : 0ULL) |
+     (sh3_ppc_state.ram_base == Sh3Ppc::ram_window.base ? 4ULL : 0ULL);
+#endif
+    ++salvia_stamp_diag[0];
+   }
+#if SALVIA_CV1K_STAMP_PROBE
+   if(copy->stamp_ok && code_stamp) {
+    for(unsigned l = copy->stamp_first; l <= copy->stamp_last; ++l)
+     code_stamp[l & (STAMP_LINES - 1)] = 0;
+   }
+#endif
    entry=copy->entry; cycles=copy->cycles; words=copy->words;
    reason=copy->reason; stores=copy->stores;
+   entry_check_read_map = copy->check_read_map != 0;
+   entry_stamp_ok = copy->stamp_ok;
+   entry_sector = copy->sector;
 #if SALVIA_FBNEO_DIAGNOSTICS
    exec_slot=copy->slot;
 #endif
@@ -390,6 +414,10 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
 #endif
   }
   if(rebuild) {
+   if (b.entry) {
+    if (b.pc != pc) unlink_target_pc(b.pc);
+    unlink_target_pc(pc);
+   }
    compile(b,pc,source);
    arena_note_slot(index*WAYS+way,b);
    if(Count) ++sh3_drc_work.rebuilds;
@@ -414,13 +442,54 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
    dst.gen=slot_gen?slot_gen[dst.slot]:0;
 #endif
    memcpy(dst.original,b.original,(unsigned)b.words*2);
+   dst.stamp_ok = 0;
+#if SALVIA_CV1K_STAMP_PROBE
+   {
+    unsigned f=0, l=0;
+    if(sh3_stamp_lines(b.source, b.words, f, l)) {
+     dst.stamp_first = f; dst.stamp_last = l; dst.stamp_ok = 1;
+     sh3_stamp_clear(b.source, b.words);
+    } else if(MemMapW[(b.pc & AM) >> SH3_SHIFT] == NULL) {
+     dst.stamp_ok = 2;
+    }
+   }
+#endif
   }
 #endif
+  entry_check_read_map = b.check_read_map;
+  entry_stamp_ok = (shadow && b.entry) ? shadow[index].stamp_ok : 0;
+  entry_sector = b.entry ? (UINT8)arena_sector_of(b.entry) : 0;
   }
   if(!entry) {
    if(Count) { ++sh3_drc_work.exit_no_entry; sh3_drc_work.fallback.last_origin=SH3_FB_NO_ENTRY; }
    return false;
   }
+  if (pending_link) {
+   if (link_sites && pending_link <= link_site_count) {
+    LinkSite &ls = link_sites[pending_link];
+    if (ls.site && ls.target_pc == pc) {
+     if (entry_stamp_ok && (!entry_check_read_map || sh3_drc_check_read_map(phys, page))) {
+      link_site_patch(pending_link, entry, entry_sector);
+#if SALVIA_FBNEO_DIAGNOSTICS
+      ++salvia_stamp_diag[1];
+#endif
+     } else {
+      link_site_revert(ls);
+#if SALVIA_FBNEO_DIAGNOSTICS
+      if (entry_check_read_map) ++salvia_stamp_diag[4];
+      else ++salvia_stamp_diag[5];
+#endif
+     }
+    }
+#if SALVIA_FBNEO_DIAGNOSTICS
+    else ++salvia_stamp_diag[3];
+#endif
+   }
+   pending_link = 0;
+  }
+#if SALVIA_FBNEO_DIAGNOSTICS
+  salvia_stamp_diag[0] = (unsigned long long)link_site_count;
+#endif
 #if SALVIA_FBNEO_DIAGNOSTICS
   if (slot_aot_state) {
    const bool gen_match = copy ? (slot_gen && copy->slot < TABLE_SIZE && slot_gen[copy->slot] == copy->gen) : true;
@@ -494,7 +563,17 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
 #if SALVIA_CV1K_SHADOW
   if(shadow) sh3_shadow_touch(shadow[index].next_pc);
 #endif
-  const int completed=entry(&sh3_ppc_state);
+  sh3_chain_allow = (Chained && !Count) ? 1u : 0u;
+  sh3_ppc_state.chain_allow = sh3_chain_allow;
+  const INT32 ic_entry=m_sh4_icount;
+  const int completed=drc_enter(&sh3_ppc_state, entry);
+  if (Chained && !Count && (completed & 3) == 1) pending_link = (unsigned)completed >> 4;
+#if SALVIA_FBNEO_DIAGNOSTICS
+  if ((completed & 3) == 1 && ((unsigned)completed >> 4)) ++salvia_stamp_diag[2];
+#endif
+  sh3_ppc_state.total+=(UINT32)(ic_entry-m_sh4_icount);
+  sh3_chain_allow = 0u;
+  sh3_ppc_state.chain_allow = 0u;
 #if SALVIA_CV1K_SHADOW
   if(shadow) {
    // The pc the next entry resolves is this pc's observed successor, and the

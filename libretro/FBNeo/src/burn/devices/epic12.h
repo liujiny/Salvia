@@ -1,11 +1,20 @@
 /* emulation of Altera Cyclone EPIC12 FPGA programmed as a blitter */
 
+#ifndef EPIC12_VRAM_STRIDE
+#ifdef _XBOX
+#define EPIC12_VRAM_STRIDE 8224
+#else
+#define EPIC12_VRAM_STRIDE 8192
+#endif
+#endif
+
 void epic12_init(INT32 ram_size, UINT16 *ram, UINT8 *dippy);
 void epic12_exit();
 #ifdef _XBOX
 const char *epic12_gpu_take_message(); // polled on the frontend emulation thread
 void cv1k_review_report(void (*emit)(const char*)); // main-thread pause snapshot only
 void epic12_gpu_get_frame_telemetry(unsigned *draws, unsigned *uploads);
+void epic12_gpu_get_blit_ticks(UINT64 *stag, UINT64 *rep, UINT64 *snap, UINT64 *ons, UINT64 *stag_px, UINT64 *stag_calls, UINT64 *bpx);
 #endif
 void epic12_reset();
 void epic12_scan(INT32 nAction, INT32 *pnMin);

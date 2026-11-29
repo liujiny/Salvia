@@ -15,8 +15,15 @@ Redistributions may not be sold, nor may they be used in a commercial product or
 #include "salvia_cv1k_blit_paths.h"
 #include <math.h> // floor()
 
-#if SALVIA_CV1K_PROBE
+#if defined(_XBOX)
 #include <xtl.h>
+static bool m_bitmaps_phys = false;
+#endif
+
+#if SALVIA_CV1K_PROBE
+#if !defined(_XBOX)
+#include <xtl.h>
+#endif
 extern "C" {
 unsigned long long salvia_cv1k_probe[40];
 #if !defined(_XBOX) && !defined(__powerpc__) && !defined(__ppc__) && !defined(__PPC__)
@@ -337,7 +344,13 @@ static void run_blitter_cb()
 #if SALVIA_CV1K_PROBE
 	unsigned long long jobStart = salvia_cv1k_tick();
 #endif
+#ifdef _XBOX
+	epic12_stag_helper_begin_frame();
+#endif
 	gfx_exec();
+#ifdef _XBOX
+	epic12_stag_helper_end_frame();
+#endif
 #if SALVIA_CV1K_PROBE
 	unsigned long long jobEnd = salvia_cv1k_tick();
 	if (jobStart && jobEnd) { salvia_cv1k_probe[0] += jobEnd - jobStart; ++salvia_cv1k_probe[1]; }
@@ -351,7 +364,17 @@ void epic12_exit()
 	epic12_gpu_exit();
 #endif
 
+#if defined(_XBOX)
+	if (m_bitmaps_phys) {
+		XPhysicalFree(m_bitmaps);
+		m_bitmaps = NULL;
+		m_bitmaps_phys = false;
+	} else {
+		BurnFree(m_bitmaps);
+	}
+#else
 	BurnFree(m_bitmaps);
+#endif
 	BurnFree(m_ram16_copy);
 
 	if (pal16) {
@@ -372,7 +395,22 @@ void epic12_init(INT32 ram_size, UINT16 *ram, UINT8 *dippy)
 	dips = dippy;
 
 	m_gfx_size = 0x2000 * 0x1000;
-	m_bitmaps = (UINT32*)BurnMalloc (0x2000 * 4352 * sizeof(UINT32));
+	{
+		const size_t vram_bytes = (size_t)EPIC12_VRAM_STRIDE * 4352 * sizeof(UINT32);
+#if defined(_XBOX)
+		m_bitmaps = (UINT32*)XPhysicalAlloc(vram_bytes, MAXULONG_PTR, 128, PAGE_READWRITE | MEM_16MB_PAGES);
+		if (!m_bitmaps) m_bitmaps = (UINT32*)XPhysicalAlloc(vram_bytes, MAXULONG_PTR, 128, PAGE_READWRITE | MEM_LARGE_PAGES);
+		if (m_bitmaps) {
+			memset(m_bitmaps, 0, vram_bytes);
+			m_bitmaps_phys = true;
+		} else {
+			m_bitmaps = (UINT32*)BurnMalloc(vram_bytes);
+			m_bitmaps_phys = false;
+		}
+#else
+		m_bitmaps = (UINT32*)BurnMalloc(vram_bytes);
+#endif
+	}
 
 	m_clip.set(0, 0x2000-1, 0, 0x1000-1);
 
@@ -597,7 +635,7 @@ static void gfx_upload(UINT32 *addr)
 	epic12_gpu_cpu_write(dst_x_start, dst_y_start, dimx, dimy, EPIC12_GPU_FLUSH_CPU_UPLOAD);
 #endif
 
-	UINT32 *dst_row = m_bitmaps + dst_y_start * 0x2000 + dst_x_start;
+	UINT32 *dst_row = m_bitmaps + (size_t)dst_y_start * EPIC12_VRAM_STRIDE + dst_x_start;
 
 	if (src_pixels)
 	{
@@ -609,7 +647,7 @@ static void gfx_upload(UINT32 *addr)
 				const UINT32 pendat = *src_pixels++;
 				*dst++ = ((pendat & 0x8000) << 14) | ((pendat & 0x7c00) << 9) | ((pendat & 0x03e0) << 6) | ((pendat & 0x001f) << 3);
 			}
-			dst_row += 0x2000;
+			dst_row += EPIC12_VRAM_STRIDE;
 		}
 	}
 	else
@@ -622,7 +660,7 @@ static void gfx_upload(UINT32 *addr)
 				const UINT16 pendat = READ_NEXT_WORD(addr);
 				*dst++ = ((pendat & 0x8000) << 14) | ((pendat & 0x7c00) << 9) | ((pendat & 0x03e0) << 6) | ((pendat & 0x001f) << 3);
 			}
-			dst_row += 0x2000;
+			dst_row += EPIC12_VRAM_STRIDE;
 		}
 	}
 }
@@ -1236,6 +1274,24 @@ void epic12_wait_blitterthread()
 }
 
 #ifdef _XBOX
+// Correctness replay only. Hash exactly the packed surface produced by epic12_draw_screen.
+#if SALVIA_FBNEO_DIAGNOSTICS
+UINT64 epic12_review_column3_pixels() { return epic12_gpu_diag_column3_pixels; }
+UINT64 epic12_review_frame_hash(unsigned *pixel_count)
+{
+    *pixel_count = 0;
+    if (!pBurnDraw || nBurnBpp != 4 || nScreenWidth <= 0 || nScreenHeight <= 0) return 0;
+    const UINT32 *pixels = (const UINT32*)pBurnDraw;
+    const unsigned count = (unsigned)nScreenWidth * nScreenHeight;
+    UINT64 hash = 14695981039346656037ULL;
+    for (unsigned i=0; i<count; ++i) {
+        hash ^= pixels[i];
+        hash *= 1099511628211ULL;
+    }
+    *pixel_count = count;
+    return hash;
+}
+#endif
 void epic12_gpu_get_frame_telemetry(unsigned *draws, unsigned *uploads)
 {
 #if SALVIA_FBNEO_DIAGNOSTICS
@@ -1248,6 +1304,32 @@ void epic12_gpu_get_frame_telemetry(unsigned *draws, unsigned *uploads)
 #else
 	if (draws) *draws = 0;
 	if (uploads) *uploads = 0;
+#endif
+}
+void epic12_gpu_get_blit_ticks(UINT64 *stag, UINT64 *rep, UINT64 *snap, UINT64 *ons, UINT64 *stag_px, UINT64 *stag_calls, UINT64 *bpx)
+{
+#if SALVIA_FBNEO_DIAGNOSTICS
+	if (stag) *stag = epic12_diag_ticks_stag_ident;
+	if (rep) *rep = epic12_diag_ticks_stag_replay;
+	if (snap) *snap = epic12_diag_ticks_snap_copy;
+	if (ons) *ons = epic12_diag_ticks_onscreen_submit;
+	if (stag_px) {
+		UINT64 px = 0;
+		for (int i = 0; i < 8; ++i) px += epic12_diag_stag_bucket_px[i];
+		*stag_px = px;
+	}
+	if (stag_calls) *stag_calls = epic12_gpu_diag_submit_staging_ident;
+	if (bpx) {
+		for (int i = 0; i < 4; ++i) bpx[i] = epic12_diag_stag_bucket_px[i];
+	}
+#else
+	if (stag) *stag = 0;
+	if (rep) *rep = 0;
+	if (snap) *snap = 0;
+	if (ons) *ons = 0;
+	if (stag_px) *stag_px = 0;
+	if (stag_calls) *stag_calls = 0;
+	if (bpx) for (int i = 0; i < 4; ++i) bpx[i] = 0;
 #endif
 }
 #endif
@@ -1365,7 +1447,7 @@ static void epic12_draw_screen16_24bpp()
 
 	for (INT32 y = 0; y < nScreenHeight; y++)
 	{
-		UINT32 *s0 = &src[((y - scrolly) & heightmask) * 0x2000];
+		UINT32 *s0 = &src[(size_t)((y - scrolly) & heightmask) * EPIC12_VRAM_STRIDE];
 		INT32 sx;
 
 		switch (nBurnBpp) {
@@ -1418,9 +1500,23 @@ void epic12_draw_screen(UINT8 &recalc_palette)
 	const INT32 heightmask = 0x1000 - 1;
 	const INT32 widthmask  = 0x2000 - 1;
 
+#ifdef _XBOX
+    // The visible rectangle usually fits within the logical VRAM surface.
+    // Resolve wrapping once and copy pitched rows without masking each pixel.
+    const unsigned firstX = (unsigned)m_gfx_scroll_x & widthmask;
+    const unsigned firstY = (unsigned)m_gfx_scroll_y & heightmask;
+    if ((unsigned)nScreenWidth <= 8192u - firstX && (unsigned)nScreenHeight <= 4096u - firstY &&
+        !(firstX & 3u)) {
+        const size_t rowBytes = (size_t)nScreenWidth * sizeof(UINT32);
+        epic12_gpu_copy_rows(dst, rowBytes, src + (size_t)firstY * EPIC12_VRAM_STRIDE + firstX,
+            EPIC12_VRAM_STRIDE * sizeof(UINT32), rowBytes, nScreenHeight);
+        return;
+    }
+#endif
+
 	for (INT32 y = 0; y < nScreenHeight; y++)
 	{
-		UINT32 *s0 = &src[((y - scrolly) & heightmask) * 0x2000];
+		UINT32 *s0 = &src[(size_t)((y - scrolly) & heightmask) * EPIC12_VRAM_STRIDE];
 		UINT32 *d0 = dst + (y * nScreenWidth);
 		INT32 sx;
 		for (INT32 x = 0; x < nScreenWidth; x+=16)
@@ -1542,7 +1638,29 @@ void epic12_scan(INT32 nAction, INT32 *pnMin)
 	SCAN_VAR(m_blit_idle_op_bytes);
 
 	if (~nAction & ACB_RUNAHEAD) {
+#if EPIC12_VRAM_STRIDE == 8192
 		ScanVar(m_bitmaps, m_gfx_size * 4, "epic12 vram");
+#elif defined(_XBOX) && defined(__LIBRETRO__)
+		// The libretro serializer concatenates areas. Stream only the guest
+		// pixels of each padded row, preserving the packed save-state layout.
+		for (int y = 0; y < 0x1000; ++y)
+			ScanVar(m_bitmaps + (size_t)y * EPIC12_VRAM_STRIDE,
+				8192 * sizeof(UINT32), "epic12 vram");
+#else
+		UINT32 *tmp = (UINT32*)BurnMalloc((size_t)m_gfx_size * sizeof(UINT32));
+		if (tmp) {
+			if (nAction & ACB_READ) {
+				for (int y = 0; y < 0x1000; ++y)
+					memcpy(tmp + (size_t)y * 8192, m_bitmaps + (size_t)y * EPIC12_VRAM_STRIDE, 8192 * sizeof(UINT32));
+			}
+			ScanVar(tmp, m_gfx_size * 4, "epic12 vram");
+			if (nAction & ACB_WRITE) {
+				for (int y = 0; y < 0x1000; ++y)
+					memcpy(m_bitmaps + (size_t)y * EPIC12_VRAM_STRIDE, tmp + (size_t)y * 8192, 8192 * sizeof(UINT32));
+			}
+			BurnFree(tmp);
+		}
+#endif
 	}
 	thready.scan();
 #if defined(_XBOX) || defined(EPIC12_GPU_TEST)

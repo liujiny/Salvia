@@ -53,7 +53,7 @@ static UINT64 epic12_xenos_state_redundant, epic12_xenos_state_changes;
 // batch position in every frame. Lock/readback waits include prior GPU work;
 // these are not GPU timestamp queries or an estimate of the game's FPS.
 struct Epic12GpuTiming { LARGE_INTEGER stamp[8]; };
-static UINT64 epic12_xenos_ticks[7], epic12_xenos_peak_ticks;
+static UINT64 epic12_xenos_ticks[7], epic12_xenos_peak_ticks, epic12_xenos_peak_detail[7];
 static unsigned epic12_xenos_samples, epic12_xenos_last_report;
 struct Epic12GpuTimingBucket {
  UINT64 ticks[7], peak;
@@ -66,10 +66,7 @@ static unsigned epic12_xenos_present_sequence, epic12_xenos_present_mode;
 static bool epic12_xenos_present_known;
 static bool epic12_xenos_sample_batch()
 {
- if (!SALVIA_FBNEO_DIAGNOSTICS) return false;
- unsigned x=epic12_xenos_sample_rng;
- x^=x<<13; x^=x>>17; x^=x<<5; epic12_xenos_sample_rng=x;
- return !(x&63);
+ return SALVIA_FBNEO_DIAGNOSTICS != 0;
 }
 
 // The worker only publishes an integer. Libretro consumes it on the emulation
@@ -316,6 +313,28 @@ static void epic12_xenos_report()
 			epic12_gpu_diag_stag_samples[s][7] & 0xff);
 		epic12_xenos_log(message);
 	}
+	for (int s = 0; s < epic12_gpu_diag_stag_replay_count; ++s) {
+		sprintf(message, "diag_stag_replay %d: dst=(%d,%d,%d,%d) src=(%d,%d) sm=%d dm=%d sa=%d tr=%d da=%d",
+			s, epic12_gpu_diag_stag_replay_samples[s][0], epic12_gpu_diag_stag_replay_samples[s][1],
+			epic12_gpu_diag_stag_replay_samples[s][2], epic12_gpu_diag_stag_replay_samples[s][3],
+			epic12_gpu_diag_stag_replay_samples[s][4], epic12_gpu_diag_stag_replay_samples[s][5],
+			(epic12_gpu_diag_stag_replay_samples[s][6] >> 12) & 7,
+			(epic12_gpu_diag_stag_replay_samples[s][6] >> 8) & 7,
+			(epic12_gpu_diag_stag_replay_samples[s][6] >> 2) & 31,
+			epic12_gpu_diag_stag_replay_samples[s][6] & 1,
+			(epic12_gpu_diag_stag_replay_samples[s][7] >> 16) & 31);
+		epic12_xenos_log(message);
+	}
+	sprintf(message, "diag_stag_buckets opq=(%u/%I64u,%u/%I64u,%u/%I64u,%u/%I64u) tr=(%u/%I64u,%u/%I64u,%u/%I64u) flip=%u/%I64u",
+		epic12_diag_stag_bucket_calls[0], (unsigned __int64)epic12_diag_stag_bucket_px[0],
+		epic12_diag_stag_bucket_calls[1], (unsigned __int64)epic12_diag_stag_bucket_px[1],
+		epic12_diag_stag_bucket_calls[2], (unsigned __int64)epic12_diag_stag_bucket_px[2],
+		epic12_diag_stag_bucket_calls[3], (unsigned __int64)epic12_diag_stag_bucket_px[3],
+		epic12_diag_stag_bucket_calls[4], (unsigned __int64)epic12_diag_stag_bucket_px[4],
+		epic12_diag_stag_bucket_calls[5], (unsigned __int64)epic12_diag_stag_bucket_px[5],
+		epic12_diag_stag_bucket_calls[6], (unsigned __int64)epic12_diag_stag_bucket_px[6],
+		epic12_diag_stag_bucket_calls[7], (unsigned __int64)epic12_diag_stag_bucket_px[7]);
+	epic12_xenos_log(message);
 	sprintf(message, "diag_dep true=%u false=%u (%.1f%% false) c1=%u c2_4=%u c5_16=%u c17_64=%u c_gt64=%u",
 		epic12_gpu_diag_dep_true, epic12_gpu_diag_dep_false,
 		(epic12_gpu_diag_dep_true + epic12_gpu_diag_dep_false) ?
@@ -406,6 +425,16 @@ static void epic12_xenos_report()
 			epic12_xenos_samples,epic12_xenos_ticks[0]*ms,(epic12_xenos_ticks[1]+epic12_xenos_ticks[3])*ms,
 			epic12_xenos_ticks[2]*ms,epic12_xenos_ticks[4]*ms,epic12_xenos_ticks[5]*ms,epic12_xenos_ticks[6]*ms,
 			(double)epic12_xenos_peak_ticks*1000.0/(double)frequency.QuadPart);
+		epic12_xenos_log(message);
+		double pms=1000.0/(double)frequency.QuadPart;
+		sprintf(message,"peak_batch_cpu_ms lock=%.3f source_upload=%.3f plan=%.3f input_upload=%.3f submit=%.3f readback_wait=%.3f untile_mask=%.3f total=%.3f",
+			epic12_xenos_peak_detail[0]*pms,epic12_xenos_peak_detail[1]*pms,epic12_xenos_peak_detail[2]*pms,
+			epic12_xenos_peak_detail[3]*pms,epic12_xenos_peak_detail[4]*pms,epic12_xenos_peak_detail[5]*pms,
+			epic12_xenos_peak_detail[6]*pms,(double)epic12_xenos_peak_ticks*pms);
+		epic12_xenos_log(message);
+		sprintf(message,"blit_exec_detail stag_ident_ms=%.3f stag_replay_ms=%.3f snap_copy_ms=%.3f onscreen_submit_ms=%.3f",
+			epic12_diag_ticks_stag_ident*pms,epic12_diag_ticks_stag_replay*pms,
+			epic12_diag_ticks_snap_copy*pms,epic12_diag_ticks_onscreen_submit*pms);
 		epic12_xenos_log(message);
 	}
 	if (thready.diag_wait_samples && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
@@ -499,6 +528,7 @@ static void epic12_xenos_release()
 
 static void epic12_gpu_exit()
 {
+	epic12_gpu_free_snap_pages();
 	SDL_XBOX_SetCoreGpuDiagnostics(NULL);
 	SDL_XBOX_SetCoreGpuAsync(0);
 	epic12_xenos_report();
@@ -645,7 +675,7 @@ static bool epic12_xenos_create()
 	epic12_xenos_fast_transfer=epic12_gpu_untile_selftest();
 	epic12_xenos_log(epic12_xenos_fast_transfer?
 		"fused VMX transfer self-test passed":"fused transfer unavailable; using SDK transfer");
-	epic12_xenos_alpha_trim=true; epic12_xenos_snapshot_reuse=true; epic12_xenos_reorder=false;
+	epic12_xenos_alpha_trim=true; epic12_xenos_snapshot_reuse=true; epic12_xenos_reorder=true;
 	bool alphaVector=epic12_gpu_alpha_vector_selftest();
 	epic12_xenos_log(alphaVector?"VMX alpha mask self-test passed":"VMX alpha mask unavailable; using scalar masks");
 	epic12_xenos_tiled=epic12_gpu_tile_selftest();
@@ -703,6 +733,7 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 	epic12_xenos_last_error[0] = '\0';
 	D3DDevice *d=epic12_xenos_device;
 	bool needed[EPIC12_VRAM_PAGES]={false};
+	unsigned short compactMask[128]={0};
 	int slots[EPIC12_VRAM_PAGES];
 	int pages=0;
 	for (int i=0;i<count;++i) {
@@ -714,7 +745,15 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 					char msg[128]; sprintf(msg, "fail: p oob %d cmd %d (%d,%d,%d,%d)", p, i, c.sx, c.sy, c.w, c.h);
 					epic12_xenos_log(msg); return false;
 				}
-				if (!needed[p]) {
+				if (p >= 2048 && p < 2176) {
+                    const int left = c.sx > x*128 ? (c.sx-x*128)/32 : 0;
+                    const int right = (c.sx+c.w-1)/128 == x ? ((c.sx+c.w-1)&127)/32 : 3;
+                    const int top = c.sy > y*128 ? (c.sy-y*128)/32 : 0;
+                    const int bottom = (c.sy+c.h-1)/128 == y ? ((c.sy+c.h-1)&127)/32 : 3;
+                    const unsigned rowMask = ((2u << (right-left))-1) << left;
+                    for (int by=top; by<=bottom; ++by) compactMask[p-2048] |= rowMask << (4*by);
+                }
+                if (!needed[p]) {
 					needed[p]=true;
 					if (++pages>(int)epic12_gpu_batch_page_capacity()) {
 						char msg[128]; sprintf(msg, "fail: pages > %d", (int)epic12_gpu_batch_page_capacity());
@@ -725,40 +764,43 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 	}
 	epic12_xenos_cache_hits+=epic12_xenos_cache.begin_batch(needed,slots);
 	D3DLOCKED_RECT lr;
-	bool locked=false;
+	Epic12UploadPageJob upload_jobs[128];
+	int upload_count = 0;
 	for (int p=0;p<EPIC12_VRAM_PAGES;++p) if (needed[p] && slots[p]<0) {
 		int next=epic12_xenos_cache.allocate(p);
 		if(next<0) {
-			if(locked) epic12_xenos_atlas->UnlockRect(0);
 			char msg[128]; sprintf(msg, "fail: alloc slot for p=%d", p);
 			epic12_xenos_log(msg); return false;
 		}
-		if (!locked) {
-			if (FAILED(epic12_xenos_atlas->LockRect(0,&lr,NULL,0))) {
-				epic12_xenos_log("fail: atlas lock"); return false;
-			}
-			locked=true;
-		}
 		int sx=(p&63)*128, sy=(p>>6)*128;
-		int ax=(next&15)*128, ay=(next>>4)*128;
-		const UINT32 *source=vram+sy*8192+sx;
-		if(epic12_xenos_tiled) {
-			if(!epic12_xenos_alpha_trim || !epic12_gpu_tile_alpha_page(lr.pBits,source,next,epic12_xenos_alpha[next])) {
-				epic12_gpu_tile_page(lr.pBits,source,next);
-				if(epic12_xenos_alpha_trim) epic12_xenos_alpha[next].build(source,8192);
-			}
-		} else {
-			epic12_gpu_copy_rows((BYTE*)lr.pBits + (size_t)ay * lr.Pitch + (size_t)ax * 4,
-				(size_t)lr.Pitch, source, 8192 * sizeof(UINT32), 128 * sizeof(UINT32), 128);
-			if(epic12_xenos_alpha_trim) epic12_xenos_alpha[next].build(source,8192);
-		}
+		const bool use_compact = (p >= 2048 && (p - 2048) < 128 && epic12_snap_page_compact[p - 2048] && epic12_snap_pages);
+		upload_jobs[upload_count].block_mask = use_compact ? compactMask[p-2048] : 0xffff;
+        upload_jobs[upload_count].slot = next;
+		upload_jobs[upload_count].source = use_compact
+			? (epic12_snap_pages + (size_t)(p - 2048) * 16384)
+			: (vram + (size_t)sy * EPIC12_VRAM_STRIDE + sx);
+		upload_jobs[upload_count].src_stride = use_compact ? 128 : EPIC12_VRAM_STRIDE;
+		++upload_count;
 		slots[p]=next; ++epic12_xenos_upload_pages;
 #if SALVIA_FBNEO_DIAGNOSTICS
 		if (p >= 2048) ++epic12_diag_upload_snap;
 		else ++epic12_diag_upload_vram;
 #endif
 	}
-	if (locked) epic12_xenos_atlas->UnlockRect(0);
+	if (upload_count > 0) {
+		if (FAILED(epic12_xenos_atlas->LockRect(0,&lr,NULL,0))) {
+			epic12_xenos_log("fail: atlas lock"); return false;
+		}
+		epic12_helper_dispatch_uploads(upload_jobs, upload_count, lr.pBits, lr.Pitch,
+			epic12_xenos_tiled, epic12_xenos_alpha_trim);
+		epic12_xenos_atlas->UnlockRect(0);
+        // This batch retains its slot mapping. A partially filled slot must miss on the next lookup.
+        for (int j=0; j<upload_count; ++j) if (upload_jobs[j].block_mask != 0xffff) {
+            const int page = epic12_xenos_cache.pages[upload_jobs[j].slot];
+            const int px = (page & 63)*128, py = (page >> 6)*128;
+            epic12_xenos_cache.invalidate(px,py,px+127,py+127);
+        }
+	}
 	if(timing) QueryPerformanceCounter(&timing->stamp[2]);
 	rectangle bounds=originalBounds;
 	if(epic12_xenos_alpha_trim) {
@@ -790,8 +832,8 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 	// cannot know where the next one is; epic12_gpu_region.h does, and fetches
 	// it ahead while it copies this one.
 	epic12_gpu_copy_rows(lr.pBits,(size_t)lr.Pitch,
-		vram+(size_t)bounds.min_y*8192+(size_t)bounds.min_x,
-		8192*sizeof(UINT32),(size_t)width*sizeof(UINT32),(size_t)height);
+		vram+(size_t)bounds.min_y*EPIC12_VRAM_STRIDE+(size_t)bounds.min_x,
+		EPIC12_VRAM_STRIDE*sizeof(UINT32),(size_t)width*sizeof(UINT32),(size_t)height);
 	epic12_xenos_input->UnlockRect(0);
 	epic12_xenos_input_pixels+=width*height;
 	if(timing) QueryPerformanceCounter(&timing->stamp[4]);
@@ -1031,9 +1073,9 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 		epic12_gpu_untile_mask(lr.pBits,vram,bounds.min_x,bounds.min_y,width,height);
 	} else {
 		XGUntileTextureLevel(512,512,0,XGGetGpuFormat(D3DFMT_A8R8G8B8),0,
-			vram,8192*4,&destPoint,lr.pBits,&sourceRect);
+			vram,EPIC12_VRAM_STRIDE*4,&destPoint,lr.pBits,&sourceRect);
 		for (int y=0;y<height;++y) {
-			UINT32 *out=vram+(bounds.min_y+y)*8192+bounds.min_x;
+			UINT32 *out=vram+(size_t)(bounds.min_y+y)*EPIC12_VRAM_STRIDE+bounds.min_x;
 			// ONE+ONE blending clamps at 255. Masking recovers EPIC12's clamp
 			// at 31*8 exactly, also after repeated additive saturation.
 			for (int x=0;x<width;++x) out[x]&=0x20f8f8f8;
@@ -1047,7 +1089,7 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 
 static bool epic12_xenos_selftest()
 {
-	UINT32 *scratch=(UINT32*)calloc(128*8192,sizeof(UINT32));
+	UINT32 *scratch=(UINT32*)calloc(128*EPIC12_VRAM_STRIDE,sizeof(UINT32));
 	UINT32 result[64*64];
 	if (!scratch) return false;
 	// Exercise the final atlas row, including slots 254/255 on the large
@@ -1056,7 +1098,7 @@ static bool epic12_xenos_selftest()
 	epic12_xenos_cache.clear(); epic12_xenos_cache.begin_batch(needed,slots);
 	for(int i=0;i<epic12_xenos_cache.capacity-2;++i) epic12_xenos_cache.allocate(128+i);
 	for(int y=0;y<128;++y) for(int x=0;x<256;++x)
-		scratch[y*8192+x]=((x+y)&1?0x20000000:0)|((x&31)<<19)|((y&31)<<11)|(((x+y)&31)<<3);
+		scratch[y*EPIC12_VRAM_STRIDE+x]=((x+y)&1?0x20000000:0)|((x&31)<<19)|((y&31)<<11)|(((x+y)&31)<<3);
 	Epic12GpuCommand commands[224];
 	memset(commands, 0, sizeof(commands));
 	for(int i=0;i<32;++i) {
@@ -1088,7 +1130,7 @@ static bool epic12_xenos_selftest()
 	// opaque draws that must retain transparent-looking pixels. Page 2 is
 	// outside the original two sources and also exercises cache replacement.
 	for(int y=85;y<100;++y) for(int x=327;x<342;++x) if((x+y)%3)
-		scratch[y*8192+x]=0x20000000|((x&31)<<19)|((y&31)<<11)|(((x+y)&31)<<3);
+		scratch[y*EPIC12_VRAM_STRIDE+x]=0x20000000|((x&31)<<19)|((y&31)<<11)|(((x+y)&31)<<3);
 	for(int i=192;i<208;++i) {
 		Epic12GpuCommand &c=commands[i]; c=commands[i-192];
 		c.sx=i<200?256:320; c.sy=80; c.w=c.h=32;
@@ -1107,14 +1149,14 @@ static bool epic12_xenos_selftest()
 	bool ok=epic12_xenos_run(scratch,commands,224,bounds);
 	if(ok) {
 		for(int y=0;y<64;++y) for(int x=0;x<64;++x) {
-			result[y*64+x]=scratch[y*8192+x];
-			scratch[y*8192+x]=((x+y)&1?0x20000000:0)|((x&31)<<19)|((y&31)<<11)|(((x+y)&31)<<3);
+			result[y*64+x]=scratch[y*EPIC12_VRAM_STRIDE+x];
+			scratch[y*EPIC12_VRAM_STRIDE+x]=((x+y)&1?0x20000000:0)|((x&31)<<19)|((y&31)<<11)|(((x+y)&31)<<3);
 		}
 		UINT32 *saved=m_bitmaps; UINT64 delay=epic12_device_blit_delay; m_bitmaps=scratch;
 		for(int i=0;i<224;++i) epic12_gpu_replay(commands[i]);
 		m_bitmaps=saved; epic12_device_blit_delay=delay;
 		for(int y=0;y<64 && ok;++y) for(int x=0;x<64;++x) {
-			UINT32 g = result[y*64+x], c = scratch[y*8192+x];
+			UINT32 g = result[y*64+x], c = scratch[y*EPIC12_VRAM_STRIDE+x];
 			if (g != c) {
 				int da = abs((int)((g >> 24) & 0xff) - (int)((c >> 24) & 0xff));
 				int dr = abs((int)((g >> 16) & 0xff) - (int)((c >> 16) & 0xff));
@@ -1231,7 +1273,10 @@ static bool epic12_gpu_render(const Epic12GpuCommand *cmd,int count,const rectan
 					++epic12_xenos_samples; ++bucket.samples;
 					for(int i=0;i<7;++i) epic12_xenos_ticks[i]+=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
 					UINT64 total=timing->stamp[7].QuadPart-timing->stamp[0].QuadPart;
-					if(total>epic12_xenos_peak_ticks) epic12_xenos_peak_ticks=total;
+					if(total>epic12_xenos_peak_ticks) {
+						epic12_xenos_peak_ticks=total;
+						for(int i=0;i<7;++i) epic12_xenos_peak_detail[i]=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
+					}
                     for(int i=0;i<7;++i) bucket.ticks[i]+=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
                     if(total>bucket.peak) bucket.peak=total;
 				}

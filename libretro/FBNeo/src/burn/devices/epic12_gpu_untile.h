@@ -72,7 +72,7 @@ static void epic12_gpu_untile_prefetch(const unsigned char *source,int width,int
 // is written, including when min_x or the cached allocation is not 16-byte
 // aligned. Four-byte destination alignment is required.
 static void epic12_gpu_untile_mask(const void *tiled,unsigned int *vram,
-	int min_x,int min_y,int width,int height,int dstPitchWords=8192)
+	int min_x,int min_y,int width,int height,int dstPitchWords=EPIC12_VRAM_STRIDE)
 {
 	if(width<=0 || height<=0) return;
 	epic12_gpu_untile_init();
