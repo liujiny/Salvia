@@ -5092,6 +5092,7 @@
     <ClCompile Include="..\..\src\burn\drv\snes\cpu.cpp" />
     <ClCompile Include="..\..\src\burn\drv\snes\cpu_sa1.cpp" />
     <ClCompile Include="..\..\src\burn\drv\snes\cx4.cpp" />
+    <ClCompile Include="..\..\src\burn\drv\snes\st018.cpp" />
     <ClCompile Include="..\..\src\burn\drv\snes\dma.cpp" />
     <ClCompile Include="..\..\src\burn\drv\snes\dsp.cpp" />
     <ClCompile Include="..\..\src\burn\drv\snes\d_snes.cpp" />

@@ -1632,21 +1632,6 @@ static DRIVER_INIT( kov )
  	pgm_kov_decrypt();
 }
 
-static DRIVER_INIT( kovsh )
-{
-	pgm_basic_init();
-	pgm_asic28_state_init();
-
-	install_mem_read16_handler(0, 0x500000, 0x500003, ASIC28_r16);
-	install_mem_write16_handler(0, 0x500000, 0x500003, ASIC28_w16);
-
-	/* 0x4f0000 - ? is actually ram shared with the protection device,
-	  the protection device provides the region code */
-	install_mem_read16_handler(0, 0x4f0000, 0x4fffff, sango_protram_r);
-
- 	pgm_kovsh_decrypt();
-}
-
 static DRIVER_INIT( djlzz )
 {
 	pgm_basic_init();
