@@ -3065,7 +3065,7 @@ int launchGame(std::string rompath, bool tmpDelete){
 }
 
 static std::string g_benchmark_state;
-static int g_benchmark_target_frames = 0;
+int g_benchmark_target_frames = 0;
 
 bool loadGameAtStart(int argc, char *argv[]){
 	LOG_DEBUG("argc: %d\n", argc);
