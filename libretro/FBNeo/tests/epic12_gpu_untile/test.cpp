@@ -33,6 +33,7 @@ static void __storeunalignedvector(__vector4 value,void *p)
 	++partialStores;
 }
 #define EPIC12_GPU_UNTILE_VECTOR_TEST
+#define EPIC12_VRAM_STRIDE 8224
 #include "../../src/burn/devices/epic12_gpu_untile.h"
 
 // Independent full-surface reference, in bytes. This keeps macro addressing
@@ -102,9 +103,9 @@ int main()
 	// Exercise the real VRAM pitch, clipping near its right boundary, and
 	// nonzero row origins without allocating the complete 128MB VRAM image.
 	for(int a=0;a<4;++a) {
-		run(512,512,a,1,8192,0);
-		run(511,33,8192-511-a,3,8192,a);
-		run(1,1,8191,31,8192,a);
+		run(512,512,a,1,EPIC12_VRAM_STRIDE,0);
+		run(511,33,8192-511-a,3,EPIC12_VRAM_STRIDE,a);
+		run(1,1,8191,31,EPIC12_VRAM_STRIDE,a);
 	}
 	const unsigned endianProbe=1;
 	printf("PASS: %u rectangles; %llu exact pixels; %lu aligned / %lu unaligned vector stores; %s-endian\n",
