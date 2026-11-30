@@ -25,6 +25,27 @@
 #include "mdec.h"
 #include "cdrom.h"
 #include "gpu.h"
+#include <libretro.h>
+
+/* [2026-11-04] Dragon Quest IV (el menu del titulo sale un instante cada
+ * varios segundos; con v1.0.7 iba).  Escrituras a CHCR con la DMA todavia en
+ * vuelo: desde el 22-08 (alineado con upstream) NO relanzan la transferencia.
+ * Se registran las primeras 8 (diagnostico).  La DMA 2 lanzada asi se
+ * arranca al terminar la que corria: gpuDmaComplete en gpu.c. */
+#if PCSXR_DIAG_INSTRUMENTATION
+extern void pcsxr_log(enum retro_log_level level, const char *format, ...);
+static unsigned s_dma_busy_writes = 0;
+static void dma_note_busy_write(int n, u32 old, u32 value)
+{
+	if (s_dma_busy_writes < 8u)
+		pcsxr_log(RETRO_LOG_INFO, "[DMA%d] CHCR escrito en vuelo: %08X -> %08X cyc=%u pc=%08X (%u)\n", n,
+			(unsigned)old, (unsigned)value, (unsigned)psxRegs.cycle, (unsigned)psxRegs.pc, s_dma_busy_writes);
+	s_dma_busy_writes++;
+}
+#define DMA_NOTE_BUSY(n, o, v) dma_note_busy_write((n), (o), (v))
+#else
+#define DMA_NOTE_BUSY(n, o, v) ((void)0)
+#endif
 
 #define _RF(type, func) \
 	static type _##func##(u32 add) {	\
@@ -67,6 +88,7 @@
 	static void DmaExec_2##n##(u32 add, u32 value) { \
 		u32 old = SWAPu32(HW_DMA##n##_CHCR_2); \
 		value = (value & (msk)) | (orv); \
+		if (old & 0x01000000u) DMA_NOTE_BUSY((n), old, value); \
 		if (value == old) return; \
 		HW_DMA##n##_CHCR_2 = SWAPu32(value); \
 		if (((value ^ old) & 0x01000000u) && (value & 0x01000000u) && \
@@ -160,8 +182,18 @@ static void DmaIcr(u32 add, u32 value) {
 //	u32 tmp = (~value) & SWAPu32(HW_DMA_ICR);
 //	HW_DMA_ICR = SWAPu32(((tmp ^ value) & 0xffffff) ^ tmp);}
 //else{
-	u32 tmp = (~value) & SWAPu32(HW_DMA_ICR_2);
-	HW_DMA_ICR_2 = SWAPu32(((tmp ^ value) & 0xffffff) ^ tmp);//}//teste
+	/* [2026-11-11] psxHwWriteDmaIcr32 de pcsx_rearmed: los bits 24..30 se
+	 * borran escribiendo 1, y el bit 31 (IRQ enviada) se recalcula: si con
+	 * el permiso global sigue habiendo flags (o hay error de bus), queda a 1
+	 * y, si no lo estaba, sale la IRQ de DMA. */
+	u32 tmp = value & 0x00ff803fu;
+	tmp |= (SWAPu32(HW_DMA_ICR_2) & ~value) & 0x7f000000u;
+	if (((tmp & HW_DMA_ICR_GLOBAL_ENABLE) && (tmp & 0x7f000000u)) || (tmp & HW_DMA_ICR_BUS_ERROR)) {
+		if (!(SWAPu32(HW_DMA_ICR_2) & HW_DMA_ICR_IRQ_SENT))
+			psxHu32ref_2(0x1070) |= SWAPu32(8);
+		tmp |= HW_DMA_ICR_IRQ_SENT;
+	}
+	HW_DMA_ICR_2 = SWAPu32(tmp);
 }
 
 /**

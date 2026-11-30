@@ -127,6 +127,7 @@ struct GXD3DTevKey
     u8 atlas;                   /* GXD3D_SetLodAtlas, solo con LOD_FRACTION;
                                   * 2 = el de RESPALDO mientras el de atlas se
                                   * compila (ver TEV_ASYNC) */
+    u8 alfaAleat;                /* GXD3D_SetAlfaAleatoria */
 };
 
 struct GXD3DShaderEntry
@@ -748,6 +749,7 @@ static void gxd3d_build_key(GXD3DTevKey *k)
     k->rtz        = g_gxTev.rtz;
     k->decN64     = g_gxTev.decN64;
     k->nieblaZ    = g_gxTev.nieblaZ;
+    k->alfaAleat  = g_gxTev.alfaAleat;
     /* El atlas solo cambia el codigo de los shaders que leen LOD_FRACTION: en
      * los demas no entra en la clave, para no duplicarlos. */
     if (s_atlasOn)
@@ -1082,6 +1084,8 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
         for (e = 0; e < 4; e++)
             if (k->st[i].cin[e] == (u8)GXD3D_CC_RUIDO || k->st[i].ain[e] == (u8)GXD3D_CA_RUIDO)
                 usaRuido = 1;
+        if (k->alfaAleat)
+            usaRuido = 1;   /* GXD3D_SetAlfaAleatoria: el mismo hash y la misma constante */
         for (e = 0; e < 4; e++)
             if (k->st[i].cin[e] == (u8)GXD3D_CC_LODFRAC || k->st[i].ain[e] == (u8)GXD3D_CA_LODFRAC)
                 usaLod = 1;
@@ -1245,13 +1249,16 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
      * y :67), con snoise() = hash13 de (semilla, pixel del N64)
      * (glsl_CombinerProgramBuilderCommon.cpp:1011-1019).  Su `gl_FragCoord /
      * uScreenScale` es aqui `vpos * (1/esc)`. */
+    /* `ruidoU` = el mismo hash sin escalar, uniforme en [0,1): el umbral de
+     * GXD3D_SetAlfaAleatoria. */
     if (usaRuido)
-        EMIT("  float ruido;\n"
+        EMIT("  float ruido, ruidoU;\n"
              "  {\n"
              "    float2 rc = floor(vpos * uRuido.yz);\n"
              "    float3 p3 = frac(float3(uRuido.x, rc.x, rc.y) * 0.1031);\n"
              "    p3 += dot(p3, p3.zyx + 31.32);\n"
-             "    ruido = 0.5 + 0.5 * frac((p3.x + p3.y) * p3.z);\n"
+             "    ruidoU = frac((p3.x + p3.y) * p3.z);\n"
+             "    ruido = 0.5 + 0.5 * ruidoU;\n"
              "  }\n");
 
     /* [Xbox360] ★ LOD_FRACTION COMO GLideN64: la funcion mipmap() de
@@ -1499,7 +1506,14 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
      * ★ `clip()` mata el early-Z de Xenos, que es justo lo que GX pedia con
      * GX_SetZCompLoc(GX_FALSE).  O sea que el comportamiento sale por
      * construccion y no hace falta un render state equivalente. */
-    if (!(k->acComp0 == GX_ALWAYS && k->acComp1 == GX_ALWAYS))
+    /* [Xbox360] [Top Gear Rally, el polvo de las ruedas] GXD3D_SetAlfaAleatoria:
+     * en vez de la prueba de GX_SetAlphaCompare, la del RDP con umbral
+     * aleatorio (angrylion blender.c alpha_compare con dither_alpha_en:
+     * threshold = irand & 0xff, pasa si alfa >= threshold): el pixel queda con
+     * probabilidad (alfa*255 + 1) / 256, uno por pixel del N64 y frame. */
+    if (k->alfaAleat)
+        EMIT("  clip( floor(saturate(outc.a) * 255.0 + 0.5) - floor(ruidoU * 256.0) + 0.5 );\n");
+    else if (!(k->acComp0 == GX_ALWAYS && k->acComp1 == GX_ALWAYS))
     {
         const char *join;
         tev_cmp(k->acComp0, "outc.a", "uAcRef.x", cmp0, sizeof(cmp0));
@@ -1680,9 +1694,18 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
      * 24_8 + OOGR).  La curva (ARGB = color de niebla y TLUT >> 8) la sube y
      * la liga gx_d3d9.cpp, un texel por indice.  Sustituye a todo lo de
      * arriba: es el color del pixel, como el shader de GLideN64. */
+    /* [Windows, 2026-10-26] EL CANAL DE LA COPIA DE Z.  En la Xbox la copia es
+     * una D24S8 resuelta y la Z sale en `.g` (ver la nota de arriba).  En PC es
+     * una R32F con la Z en `.r` (gx_d3d9.cpp, gxd3d_pc_z_pasa; los canales que
+     * faltan se leen como 1).  Mismo valor, de 0 a 1. */
+#if defined(_XBOX)
+#define GXD3D_ZC ".g"
+#else
+#define GXD3D_ZC ".r"
+#endif
     if (k->nieblaZ)
         EMIT("  {\n"
-             "    float zNz = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy).g;\n"
+             "    float zNz = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy)" GXD3D_ZC ";\n"
              "    float iZ = clamp(floor((zNz - uNieblaZPar.x) * uNieblaZPar.y), 0.0, 261632.0);\n"
              "    float eNz = step(131072.0, iZ) + step(196608.0, iZ) + step(229376.0, iZ)\n"
              "              + step(245760.0, iZ) + step(253952.0, iZ) + step(258048.0, iZ)\n"
@@ -1726,7 +1749,7 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
             EMIT("  float zDec = saturate(uZTex.x);\n");
         else
             EMIT("  float zDec = saturate(IN.pos.z / IN.pos.w);\n");
-        EMIT("  float zBufDec = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy).g;\n"
+        EMIT("  float zBufDec = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy)" GXD3D_ZC ";\n"
              "  float dzDec = max(4.0 * fwidth(zDec), 4.0 / 16777215.0);\n"
              "  clip((zDec + dzDec >= zBufDec && zDec - dzDec <= zBufDec &&\n"
              "        zBufDec < 1.0 - 4.0 / 16777215.0) ? 1.0 : -1.0);\n");
@@ -1740,7 +1763,7 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
                 EMIT("  float zPropia = saturate(uZTex.x);\n");
             else
                 EMIT("  float zPropia = saturate(IN.pos.z / IN.pos.w);\n");
-            EMIT("  float zCopia = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy).g;\n"
+            EMIT("  float zCopia = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy)" GXD3D_ZC ";\n"
                  "  clip((zPropia < zCopia) ? 1.0 : -1.0);\n");
         }
         /* ★ [Mario Golf] Modo 3: la COPIA de un Z guardado al Z, pixel a pixel
@@ -1754,13 +1777,13 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
          * con uDepthTex = copia del Z actual y el color = el Z del fondo: el
          * Z guardado vuelve solo donde el actual vale 0. */
         if (k->rtz == 4)
-            EMIT("  clip((tex2D(uZActual, (floor(vpos) + 0.5) * uZCopiaInv.xy).g > 0.0) ? -1.0 : 1.0);\n"
+            EMIT("  clip((tex2D(uZActual, (floor(vpos) + 0.5) * uZCopiaInv.xy)" GXD3D_ZC " > 0.0) ? -1.0 : 1.0);\n"
                  "  o.c = outc;\n"
-                 "  o.d = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy).g;\n"
+                 "  o.d = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy)" GXD3D_ZC ";\n"
                  "  return o;\n}\n");
         else if (k->rtz == 3)
             EMIT("  o.c = outc;\n"
-                 "  o.d = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy).g;\n"
+                 "  o.d = tex2D(uZCopia, (floor(vpos) + 0.5) * uZCopiaInv.xy)" GXD3D_ZC ";\n"
                  "  return o;\n}\n");
         /* ★ [Resident Evil 2] Modo 5: la profundidad es la PALABRA DE Z DEL N64
          * del texel (GLideN64 5e51b386: textura de Z con el texel crudo,
@@ -1796,7 +1819,15 @@ static IDirect3DPixelShader9 *gxd3d_generate(const GXD3DTevKey *k, char **soloTe
          * (`cpos` ya va mapeada al rango del viewport en el vertex shader),
          * sujeta a [0,1] por pixel, como GL_DEPTH_CLAMP.  El Z-texture de
          * arriba manda si los dos estan puestos: es una profundidad fija. */
+    {
+        /* [Windows] `clip(IN.pos.x)`: el plano lejano del modo 2 (w - z, ver
+         * el vertex shader en gx_d3d9.cpp); en el modo 1 vale w > 0 y no
+         * descarta.  Solo en PC: la Xbox no usa el modo 2. */
+#if !defined(_XBOX)
+        EMIT("  clip(IN.pos.x);\n");
+#endif
         EMIT("  o.c = outc;\n  o.d = saturate(IN.pos.z / IN.pos.w);\n  return o;\n}\n");
+    }
     else
         EMIT("  return outc;\n}\n");
 
@@ -2497,6 +2528,14 @@ void GXD3D_SetBlenderNiebla(u8 on, GXColor fog)
         g_gxTev.blFogColor = fog;
         s_constDirty = 1;
     }
+}
+
+void GXD3D_SetAlfaAleatoria(u8 on)
+{
+    on = on ? 1 : 0;
+    if (g_gxTev.alfaAleat == on) return;
+    g_gxTev.alfaAleat = on;
+    s_dirty = 1;     /* solo la clave; el ruido ya viaja en uRuido */
 }
 
 void GXD3D_SetNieblaInversa(u8 on)

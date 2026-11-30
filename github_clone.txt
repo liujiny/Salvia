@@ -29,13 +29,16 @@ git subtree add --prefix=libretro/prboom https://github.com/libretro/libretro-pr
 git subtree add --prefix=libretro/cannonball https://github.com/libretro/cannonball master --squash
 git subtree add --prefix=libretro/uae https://github.com/libretro/libretro-uae master --squash
 git subtree add --prefix=libretro/uae2021 https://github.com/libretro/libretro-uae 2.6.1 --squash
+git subtree add --prefix=libretro/blueMSX https://github.com/libretro/blueMSX-libretro master --squash
+git subtree add --prefix=libretro/mgba https://github.com/libretro/mgba master --squash
+git subtree add --prefix=libretro/stella2014 https://github.com/libretro/stella2014-libretro master --squash
+git subtree add --prefix=libretro/scummvm https://github.com/libretro/scummvm master --squash
 
 ###########################################################################################################
 # External libraries
 ###########################################################################################################
 
 git subtree add --prefix=libs/rcheevos https://github.com/RetroAchievements/rcheevos.git master --squash
-git subtree add --prefix=libs/mbedtls https://github.com/Mbed-TLS/mbedtls.git mbedtls-2.6.0 --squash
 git subtree add --prefix=libs/curl-7.50.1 https://github.com/curl/curl.git curl-7_50_1 --squash
 
 ###########################################################################################################
@@ -69,7 +72,10 @@ git subtree pull --prefix=libretro/prboom https://github.com/libretro/libretro-p
 git subtree pull --prefix=libretro/cannonball https://github.com/libretro/cannonball master --squash
 git subtree pull --prefix=libretro/uae https://github.com/libretro/libretro-uae master --squash
 git subtree pull --prefix=libretro/uae2021 https://github.com/libretro/libretro-uae 2.6.1 --squash
-
+git subtree pull --prefix=libretro/blueMSX https://github.com/libretro/blueMSX-libretro master --squash
+git subtree pull --prefix=libretro/mgba https://github.com/libretro/mgba master --squash
+git subtree pull --prefix=libretro/stella2014 https://github.com/libretro/stella2014-libretro master --squash
+git subtree pull --prefix=libretro/scummvm https://github.com/libretro/scummvm master --squash
 
 ###########################################################################################################
 # Merging conflicts

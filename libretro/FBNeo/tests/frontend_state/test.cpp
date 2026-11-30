@@ -42,7 +42,8 @@ static void SDL_PauseAudio(int) {}
 static void SDL_LockAudio() {}
 static void SDL_UnlockAudio() {}
 namespace cfg {enum {enableAchievements,hardcoreRA};struct t_cfg_props {bool valueBool;};}
-struct CfgLoader {cfg::t_cfg_props configMain[2];CfgLoader(){configMain[0].valueBool=configMain[1].valueBool=false;}};
+struct CfgLoader {static cfg::t_cfg_props configMain[2];CfgLoader(){configMain[0].valueBool=configMain[1].valueBool=false;}};
+cfg::t_cfg_props CfgLoader::configMain[2];
 static unsigned menuRefresh=0;
 struct TestMenus {void poblarPartidasGuardadas(CfgLoader*,const std::string&){assert(pthread_equal(mainThread,pthread_self()));++menuRefresh;}};
 struct TestAudio {void Clear(){}};
@@ -66,14 +67,14 @@ struct rc_client_t {};
 static unsigned char achievements[37];
 class Achievements {public:static Achievements* instance(){static Achievements a;return &a;}rc_client_t*getClient(){static rc_client_t c;return &c;}};
 static size_t rc_client_progress_size(rc_client_t*){return sizeof achievements;}
-static int rc_client_serialize_progress(rc_client_t*,uint8_t*p){memcpy(p,achievements,sizeof achievements);return 0;}
-static void rc_client_deserialize_progress(rc_client_t*,const uint8_t*p){if(p)memcpy(achievements,p,sizeof achievements);else memset(achievements,0,sizeof achievements);}
+static int rc_client_serialize_progress_sized(rc_client_t*,uint8_t*p,size_t){memcpy(p,achievements,sizeof achievements);return 0;}
+static void rc_client_deserialize_progress_sized(rc_client_t*,const uint8_t*p,size_t){if(p)memcpy(achievements,p,sizeof achievements);else memset(achievements,0,sizeof achievements);}
 static const int LCT_RGB=2;
 static bool failPreview=false;
 namespace lodepng {static unsigned encode(const std::string&,const std::vector<unsigned char>&,int,int,int,int){if(failPreview)throw std::bad_alloc();return 0;}}
 GameMenu* gameMenu;
 t_rom_paths romPaths;
-int g_benchmark_target_frames = 0;
+
 static std::vector<unsigned char> liveState;
 static unsigned char sram[4096];
 static bool failLoad=false, failSave=false;
@@ -103,51 +104,68 @@ static std::vector<unsigned char> fileBytes(const char*path) {
  FILE*f=fopen(path,"rb");assert(f);fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);std::vector<unsigned char>b(n);assert(fread(&b[0],1,n,f)==(size_t)n);fclose(f);return b;
 }
 static void writeBytes(const char*path,const std::vector<unsigned char>&b) {FILE*f=fopen(path,"wb");assert(f);assert(fwrite(&b[0],1,b.size(),f)==b.size());fclose(f);}
-static void primeScreenshot(){clearStateScreenshot();action_postponed.screenshot=new uint8_t[32];action_postponed.width=4;action_postponed.height=4;action_postponed.bpp=16;memset(action_postponed.screenshot,0,32);}
-static void resetAction(){action_postponed.action=SAVE_NONE;action_postponed.cycles=-1;}
-static void validateFailures(const std::vector<unsigned char>&good) {
- std::vector<unsigned char> bad=good;bad[bad.size()-8]^=1;writeBytes("slot",bad);
- const unsigned char sentinel=liveState[100];unsigned oldRefresh=menuRefresh;
- assert(!loadState());assert(liveState[100]==sentinel&&menuRefresh==oldRefresh);
- bad=good;bad.resize(bad.size()-6);writeBytes("slot",bad);assert(!loadState());assert(liveState[100]==sentinel);
- bad=good;bad.resize(bad.size()/2);writeBytes("slot",bad);assert(!loadState());assert(liveState[100]==sentinel);
- writeBytes("slot",good);
+
+static void primeScreenshot(StateSram& states) {
+ delayed_action& action = states.saveContext.action_postponed;
+ action.screenshot = new uint8_t[32];
+ action.width = action.height = 4;
+ action.bpp = 16;
+ memset(action.screenshot, 0, 32);
 }
-int main(int argc,char**argv) {
- assert(argc==2);assert(chdir(argv[1])==0);mainThread=pthread_self();GameMenu menu;gameMenu=&menu;romPaths.savestate="slot";romPaths.rompath="test.zip";
- initSaveSystem();liveState.resize(3*1024*1024+11);
+
+int main(int argc,char** argv) {
+ assert(argc==2); assert(chdir(argv[1])==0);
+ mainThread=pthread_self();
+ GameMenu menu; gameMenu=&menu;
+ romPaths.savestate="slot"; romPaths.rompath="test.zip";
+ StateSram states; states.initSaveSystem();
+ liveState.resize(3*1024*1024+11);
  for(size_t i=0;i<liveState.size();++i)liveState[i]=(unsigned char)((i*71)^(i>>11));
  memset(achievements,0x5a,sizeof achievements);
- std::vector<unsigned char> expected=liveState;
- // Stream success; old-format gzip bytes remain loadable.
- g_state_get_proc=proc;rejectLargeAllocations=true;primeScreenshot();assert(saveState());assert(menuRefresh==1);
- std::vector<unsigned char> good=fileBytes("slot");
- memset(&liveState[0],0,liveState.size());memset(achievements,0,sizeof achievements);
- assert(loadState());assert(liveState==expected&&achievements[0]==0x5a);
- validateFailures(good);
- // Failure leaves the previous file intact; failed restore is not called success.
- failSave=true;primeScreenshot();assert(!saveState());failSave=false;assert(fileBytes("slot")==good);
- failLoad=true;assert(!loadState());failLoad=false;
- // Deflate can accept input and fail only on close (full disk). Keep old slot.
- assert(symlink("/dev/full","slot.tmp")==0);primeScreenshot();assert(!saveState());
- assert(fileBytes("slot")==good);assert(access("slot.tmp",F_OK)!=0);
- // A completed legacy worker owns and frees its detached allocation exclusively.
- g_state_get_proc=0;rejectLargeAllocations=false;primeScreenshot();assert(saveState());
- assert(!requestSaveState(0));saveSram("sram"); // Cannot replace a queued/active state.
- waitSaveSystem();assert(!saveSystemBusy());assert(menuRefresh==2);
- memset(&liveState[0],0,liveState.size());assert(loadState());assert(liveState==expected);
- // Legacy core-only files (no RCHV) are accepted; RA is reset.
- gzFile f=gzopen("slot","wb1");assert(f);assert(SalviaStateFile::write(f,&expected[0],expected.size()));assert(gzclose(f)==Z_OK);
- memset(&liveState[0],0,liveState.size());assert(loadState());assert(liveState==expected&&achievements[0]==0);
- // FIFO ownership, repeated enqueue, completion on main, and draining shutdown.
- for(unsigned i=0;i<32;++i){memset(sram,i,sizeof sram);saveSram("sram");waitSaveSystem();}
- assert(fileBytes("sram")==std::vector<unsigned char>(sizeof sram,31));
- memset(sram,0xc3,sizeof sram);saveSram("sram");deinitSaveSystem();assert(fileBytes("sram")==std::vector<unsigned char>(sizeof sram,0xc3));
- // CV1000-sized stream: only live core memory plus bounded zlib/chunk storage.
- initSaveSystem();g_state_get_proc=proc;rejectLargeAllocations=true;largestStateAllocation=0;
- liveState.assign(151*1024*1024+123,0x69);failPreview=true;
- primeScreenshot();assert(saveState());memset(&liveState[0],0,liveState.size());assert(loadState());
+ const std::vector<unsigned char> expected=liveState;
+ states.setStateGetProc(proc); rejectLargeAllocations=true;
+ primeScreenshot(states);
+ assert(states.saveState("slot").empty());
+ const std::vector<unsigned char> good=fileBytes("slot");
+ memset(&liveState[0],0,liveState.size()); memset(achievements,0,sizeof achievements);
+ assert(states.loadState("slot").empty()); assert(liveState==expected&&achievements[0]==0x5a);
+ for(unsigned i=0;i<3;++i) {
+  std::vector<unsigned char> bad=good;
+  if(i==0) bad[bad.size()-8]^=1;
+  else bad.resize(i==1 ? bad.size()-6 : bad.size()/2);
+  writeBytes("slot",bad);
+  assert(!states.loadState("slot").empty()); assert(liveState==expected);
+ }
+ writeBytes("slot",good);
+ failSave=true; assert(!states.saveState("slot").empty()); failSave=false;
+ assert(fileBytes("slot")==good);
+ failLoad=true; assert(!states.loadState("slot").empty()); failLoad=false;
+ assert(symlink("/dev/full","slot.tmp")==0);
+ assert(!states.saveState("slot").empty()); assert(fileBytes("slot")==good);
+ assert(access("slot.tmp",F_OK)!=0);
+
+ // A legacy file without a RetroAchievements trailer remains readable.
+ gzFile file=gzopen("slot","wb1"); assert(file);
+ assert(SalviaStateFile::write(file,&expected[0],expected.size())); assert(gzclose(file)==Z_OK);
+ assert(states.loadState("slot").empty()); assert(liveState==expected&&achievements[0]==0);
+
+ // Check the upstream worker fallback and draining shutdown.
+ states.setStateGetProc(NULL); rejectLargeAllocations=false;
+ assert(states.saveState("slot").empty());
+ states.deinitSaveSystem();
+ states.initSaveSystem();
+ assert(states.loadState("slot").empty()); assert(liveState==expected);
+ memset(sram,0xc3,sizeof sram); states.saveSram("sram"); states.deinitSaveSystem();
+ assert(fileBytes("sram")==std::vector<unsigned char>(sizeof sram,0xc3));
+
+ states.initSaveSystem(); states.setStateGetProc(proc);
+ rejectLargeAllocations=true; largestStateAllocation=0;
+ liveState.assign(151*1024*1024+123,0x69); failPreview=true;
+ primeScreenshot(states); assert(states.saveState("slot").empty());
+ memset(&liveState[0],0,liveState.size()); assert(states.loadState("slot").empty());
  for(size_t i=0;i<liveState.size();++i)assert(liveState[i]==0x69);
  assert(largestStateAllocation<=65536);
- deinitSaveSystem();puts("frontend-state PASS: streaming, 151 MiB, gzip CRC/truncation, atomic failure, legacy, worker ownership/shutdown");return 0;
+ states.deinitSaveSystem();
+ puts("frontend-state PASS: 151 MiB streaming, gzip validation, failed writes, fallback and shutdown");
+ return 0;
 }

@@ -25,6 +25,7 @@
 #include "mdec.h"
 #include "gpu.h"
 #include "gte.h"
+#include "pgxp.h"
 #include "sio.h"
 #include "psxdma.h"
 #include "spu.h"  /* spuDelayedIrq, spuUpdate (cycle-driven SPU events) */
@@ -634,12 +635,14 @@ void psxReset() {
 //}
 
 	memset(&psxRegs, 0, sizeof(psxRegs));
+	PGXP_Reset();   /* [PGXP] la sombra de la RAM y de los registros, a cero */
 
 	psxRegs.pc = 0xbfc00000; // Start in bootstrap
 	psxRegs.next_interupt = 0;
 
 	psxRegs.CP0.r[12] = 0x10900000; // COP0 enabled | BEV = 1 | TS = 1
 	psxRegs.CP0.r[15] = 0x00000002; // PRevID = Revision ID, same as R3000A
+	psxMemSyncIsolation();   /* [2026-11-11] sin cache aislada tras el reset */
 
 	psxHwReset();
 //if(use_vm){

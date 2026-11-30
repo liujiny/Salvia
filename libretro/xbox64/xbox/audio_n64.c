@@ -225,20 +225,28 @@ void aiDacrateChanged(int SystemType)
 	}
 }
 
+/* [Top Gear Rally, 2026-10-29] El AI ya NO llama a aiLenChanged: entrega
+ * los trozos de cada DMA a medida que suenan, con xbox64_audio_empujar (ver
+ * la nota de ai_fifo_addr0 en memory.c).  Esto queda por si algun camino
+ * del plugin lo usa: el bloque entero, como antes. */
 void aiLenChanged(void)
 {
-	const unsigned char *origen;
-	unsigned bytes, frames, i;
+	if (!s_info.AI_DRAM_ADDR_REG || !s_info.AI_LEN_REG)
+		return;
+	xbox64_audio_empujar(*s_info.AI_DRAM_ADDR_REG, *s_info.AI_LEN_REG);
+}
 
-	if (!audioEnabled || !s_info.RDRAM ||
-	    !s_info.AI_DRAM_ADDR_REG || !s_info.AI_LEN_REG)
+void xbox64_audio_empujar(unsigned addr, unsigned bytes)
+{
+	const unsigned char *origen;
+	unsigned frames, i;
+
+	if (!audioEnabled || !s_info.RDRAM)
 		return;
 
 	/* gc_audio/audio.c:125-126.  La mascara de 24 bits es la que usa la
 	 * referencia; el registro trae una direccion fisica de RDRAM. */
-	origen = (const unsigned char *)s_info.RDRAM +
-	         (*s_info.AI_DRAM_ADDR_REG & 0xFFFFFF);
-	bytes  = *s_info.AI_LEN_REG;
+	origen = (const unsigned char *)s_info.RDRAM + (addr & 0xFFFFFF);
 
 	frames = bytes / 4u;                 /* 4 bytes = un frame estereo */
 	if (frames == 0)
@@ -268,7 +276,21 @@ void aiLenChanged(void)
 		if (trozo > frames - i)
 			trozo = frames - i;
 
+#ifdef _BIG_ENDIAN
 		memcpy(&s_anillo[ini * 2u], origen + i * 4u, trozo * 4u);
+#else
+		/* [Windows, 2026-10-26] En little-endian la RDRAM esta en palabras del
+		 * anfitrion: cada frame es el VALOR (L << 16) | R, que en memoria queda
+		 * R, L.  Se rota cada palabra para dejar L, R como espera libretro
+		 * (lo mismo que hace audio-sdl de mupen64plus).  Misma cuenta de bytes. */
+		{
+			const unsigned int *w = (const unsigned int *)(origen + i * 4u);
+			unsigned int *d = (unsigned int *)&s_anillo[ini * 2u];
+			unsigned k;
+			for (k = 0; k < trozo; k++)
+				d[k] = (w[k] << 16) | (w[k] >> 16);
+		}
+#endif
 		i += trozo;
 	}
 

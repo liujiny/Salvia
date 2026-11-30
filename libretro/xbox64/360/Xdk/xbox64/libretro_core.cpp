@@ -73,6 +73,7 @@ extern "C" {
 
 /* El informe del perfilador de glN64.  Trae su propio `extern "C"`. */
 #include "../../../xenon/gln64_prof.h"
+#include "../../../xenon/gln64_hacks.h"   /* [2026-10-30] la categoria "GL" de las opciones */
 /* ★ EXPLICITO, aunque `gln64_prof.h` ya lo arrastre: este fichero prueba
  * `#if XBOX64_SONDAS`, y una macro sin definir vale 0 en un `#if` SIN error y
  * SIN aviso.  O sea que si un dia cambia la cadena de includes, las sondas se
@@ -466,11 +467,15 @@ static unsigned tb_a_us_frame(unsigned long long tb, unsigned frames)
     static LONGLONG frec = 0;
     if (frec == 0)
     {
+#if defined(_XBOX)
         LARGE_INTEGER f;
         if (QueryPerformanceFrequency(&f) && f.QuadPart)
             frec = f.QuadPart;
         else
             frec = 49875000;      /* respaldo: timebase del Xenon */
+#else
+        frec = XBOX64_TB_HZ;      /* [Windows] __mftb a la del Xenon (ppcintrinsics.h) */
+#endif
     }
     if (frames == 0)
         frames = 1;
@@ -840,10 +845,14 @@ static void resumen_por_segundo(void)
              * asi: los OSThread de libultra con su cola, quien la apunta, la
              * tabla de eventos, los ultimos DMA del PI y las ultimas tareas del
              * RSP.  Ver xbox64_hilos_volcado (xbox/plataforma.c).  Nacio con
-             * Resident Evil 2 (logs 10-14). */
+             * Resident Evil 2 (logs 10-14).
+             * [Bottom of the 9th, 2026-10-26] "Sin listas" = 2 o menos por
+             * segundo: su pantalla "LEAGUE A VS" va a 1 lista/s durante ~20 s
+             * con el emulador al 39 por ciento y el audio sano, y con 0 exacto
+             * no saltaba nunca. */
             {
                 static unsigned s_hlConGfx = 0, s_hlSinGfx = 0;
-                if (xbox64_rsp_gfx_n != 0)
+                if (xbox64_rsp_gfx_n > 2)
                 {
                     s_hlConGfx = 1;
                     s_hlSinGfx = 0;
@@ -1096,7 +1105,7 @@ void retro_get_system_info(struct retro_system_info *info)
      * espacio en el sistema de ficheros de la consola es pedir un fallo
      * que aparecera al guardar un estado, lejos de aqui. */
     info->library_name     = "xbox64";
-    info->library_version  = "0.1-fase1";
+    info->library_version  = "1.0.0";
     info->valid_extensions = "n64|v64|z64|bin|u1|ndd";
     /* ★★ LA ROM LA RESERVA Y LA LEE EL FRONTEND.
      *
@@ -1273,6 +1282,13 @@ static const struct retro_input_descriptor s_desc[] = {
 #define OPT_SAI     "xbox64_2xsai"
 #define OPT_CORE    "xbox64_cpu"
 #define OPT_PAK     "xbox64_pak"
+/* [2026-10-27] Zona muerta del stick izquierdo, en tanto por ciento, como la
+ * astick-deadzone de mupen64plus-next (mismos valores, 15 por defecto).  Ver
+ * "LA ZONA MUERTA DEL STICK" en xbox/input_n64.c.  Se aplica en caliente. */
+#define OPT_ZONA    "xbox64_astick_deadzone"
+/* [2026-10-27] Curva de respuesta del stick izquierdo (lineal por defecto).
+ * Ver "LA CURVA DE RESPUESTA" en xbox/input_n64.c.  Se aplica en caliente. */
+#define OPT_CURVA   "xbox64_astick_curva"
 #define OPT_AUDIO   "xbox64_audio"
 #define OPT_CPO     "xbox64_cpu_speed"
 /* ★ El renderizado con hilo, al estilo de mupen64plus-libretro-nx.  Desde la
@@ -1361,11 +1377,19 @@ static const struct retro_core_option_v2_category s_opts_cats_en[] = {
     { "video",       "Video",
       "Graphics plugin, framebuffer and texture filtering." },
     { "sistema",     "System",
-      "Emulated CPU, controller, sound and per-game patches." },
+      "Emulated CPU, sound and per-game patches." },
+    { "control",     "Controller",
+      "Controller accessory and analog stick response." },
     { "rendimiento", "Performance",
       "Graphics thread and parallel display list." },
     { "diagnostico", "Diagnostics",
       "Tools to hunt down bugs; not gameplay modes." },
+    /* [2026-10-30] Una opcion por arreglo por juego de glN64; se rellenan en
+     * `construye_opciones` desde xenon/gln64_hacks.h. */
+    { "gl",          "GL (per-game fixes)",
+      "glN64 per-game fixes. Auto: what the game is set to. Enabled/Disabled: "
+      "forced, for unidentified games or to remove a fix. Only with glN64; "
+      "applied immediately." },
     { NULL, NULL, NULL }
 };
 
@@ -1373,11 +1397,17 @@ static const struct retro_core_option_v2_category s_opts_cats_es[] = {
     { "video",       "V" ES_i "deo",
       "Plugin gr" ES_a "fico, framebuffer y filtrado de texturas." },
     { "sistema",     "Sistema",
-      "CPU emulada, mando, sonido y parches por juego." },
+      "CPU emulada, sonido y parches por juego." },
+    { "control",     "Control",
+      "Accesorio del mando y respuesta del stick anal" ES_o "gico." },
     { "rendimiento", "Rendimiento",
       "Hilo gr" ES_a "fico y lista gr" ES_a "fica en paralelo." },
     { "diagnostico", "Diagn" ES_o "stico",
       "Herramientas para cazar fallos; no son modos de juego." },
+    { "gl",          "GL (arreglos por juego)",
+      "Arreglos por juego de glN64. Auto: lo que tenga puesto el juego. "
+      "Activado/Desactivado: forzado, para juegos no identificados o para "
+      "quitar un arreglo. Solo con glN64; se aplica al momento." },
     { NULL, NULL, NULL }
 };
 
@@ -1436,12 +1466,39 @@ static const struct retro_core_option_v2_definition s_opts_v2_en[] = {
         "but then there is nowhere to save on the Controller Pak (only one "
         "fits in the console). "
         "None behaves like a bare controller. Applied immediately.",
-        NULL, "sistema",
+        NULL, "control",
         /* ★ "rumble pak" AL FINAL: Salvia guarda el INDICE del valor, y
          * meterlo en medio cambiaria lo que significa un "ninguno" guardado. */
         { { "controller pak", "Controller Pak" }, { "ninguno", "None" },
           { "rumble pak", "Rumble Pak" }, { NULL, NULL } },
         "controller pak"
+    },
+    {
+        OPT_ZONA, "Analog deadzone (percent)", NULL,
+        "Size of the non responsive area around the left stick, as in "
+        "mupen64plus-next. The rest of the travel is rescaled, so slow "
+        "movements are still possible. Applied immediately.",
+        NULL, "control",
+        /* Salvia guarda el INDICE: valores nuevos, siempre al final.  Sin
+         * el signo de tanto por ciento en las etiquetas (ver la nota de los
+         * logs con ese caracter). */
+        { { "0", "0" }, { "5", "5" }, { "10", "10" }, { "15", "15" },
+          { "20", "20" }, { "25", "25" }, { "30", "30" }, { NULL, NULL } },
+        "15"
+    },
+    {
+        OPT_CURVA, "Analog response curve", NULL,
+        "How the left stick travel turns into movement in the game. Linear "
+        "is the usual one. The soft ones leave more control at the start of "
+        "the travel and keep the top speed for the last part, for games "
+        "where a small push already goes too fast. All of them reach the "
+        "maximum with the stick fully pushed. Applied immediately.",
+        NULL, "control",
+        /* Salvia guarda el INDICE: valores nuevos, siempre al final. */
+        { { "lineal", "Linear" }, { "suave", "Soft start" },
+          { "mas suave", "Softer start" }, { "muy suave", "Very soft start" },
+          { NULL, NULL } },
+        "lineal"
     },
     {
         OPT_AUDIO, "Sound", NULL,
@@ -1544,6 +1601,9 @@ static const struct retro_core_option_v2_definition s_opts_v2_en[] = {
           { "etapa3", "Stage 3" }, { "etapa4", "Stage 4" }, { "etapa5", "Stage 5" },
           { "niebla", "Fog" }, { "prof", "Depth" }, { "sinz", "No Z" },
           { "volcado", "Dump" }, { "lle", "LLE" }, { "texalfa", "Texture alpha" },
+#if !defined(_XBOX)
+          { "verz", "Depth buffer (PC)" },
+#endif
           { NULL, NULL } },
         "desactivado"
     },
@@ -1608,10 +1668,36 @@ static const struct retro_core_option_v2_definition s_opts_v2_es[] = {
         "entonces no hay d" ES_o "nde guardar en el Controller Pak (en la "
         "consola solo cabe uno). "
         "Ninguno responde como un mando sin nada. Se aplica al momento.",
-        NULL, "sistema",
+        NULL, "control",
         { { "controller pak", "Controller Pak" }, { "ninguno", "Ninguno" },
           { "rumble pak", "Rumble Pak" }, { NULL, NULL } },
         "controller pak"
+    },
+    {
+        OPT_ZONA, "Zona muerta del anal" ES_o "gico (por ciento)", NULL,
+        "Tama" ES_n "o de la zona sin respuesta alrededor del stick izquierdo, "
+        "como en mupen64plus-next. El resto del recorrido se reescala, as" ES_i
+        " que los movimientos lentos siguen siendo posibles. Se aplica al "
+        "momento.",
+        NULL, "control",
+        { { "0", "0" }, { "5", "5" }, { "10", "10" }, { "15", "15" },
+          { "20", "20" }, { "25", "25" }, { "30", "30" }, { NULL, NULL } },
+        "15"
+    },
+    {
+        OPT_CURVA, "Curva de respuesta del anal" ES_o "gico", NULL,
+        "C" ES_o "mo se convierte el recorrido del stick izquierdo en "
+        "movimiento en el juego. Lineal es la de siempre. Las suaves dejan m" ES_a "s "
+        "control al principio del recorrido y guardan la velocidad m" ES_a "xima "
+        "para el final, para los juegos en los que con poco ya se va "
+        "demasiado r" ES_a "pido. Todas llegan al m" ES_a "ximo con el stick a "
+        "fondo. Se aplica al momento.",
+        NULL, "control",
+        { { "lineal", "Lineal" }, { "suave", "Suave al inicio" },
+          { "mas suave", "M" ES_a "s suave al inicio" },
+          { "muy suave", "Muy suave al inicio" },
+          { NULL, NULL } },
+        "lineal"
     },
     {
         OPT_AUDIO, "Sonido", NULL,
@@ -1717,20 +1803,35 @@ static const struct retro_core_option_v2_definition s_opts_v2_es[] = {
           { "etapa3", "Etapa 3" }, { "etapa4", "Etapa 4" }, { "etapa5", "Etapa 5" },
           { "niebla", "Niebla" }, { "prof", "Profundidad" }, { "sinz", "Sin Z" },
           { "volcado", "Volcado" }, { "lle", "LLE" }, { "texalfa", "Alfa de textura" },
+#if !defined(_XBOX)
+          { "verz", "Buffer de Z (PC)" },
+#endif
           { NULL, NULL } },
         "desactivado"
     },
     { NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL }
 };
 
-static const struct retro_core_options_v2 s_opts_v2_en_tabla = {
+/* [2026-10-30] ★ LAS TABLAS QUE SE PUBLICAN: las de arriba MAS una opcion por
+ * arreglo por juego de glN64 (categoria "gl"), que salen de la tabla de
+ * xenon/gln64_config.cpp (ver xenon/gln64_hacks.h) en vez de escribirse aqui
+ * dos veces a mano.  Las rellena `construye_opciones`, una vez, antes de
+ * publicar.  Tres valores, como OPT_FBBIL: `auto` (por defecto, lo que diga
+ * RSP.cpp para el juego), `activado` y `desactivado`. */
+#define OPC_MAX 96   /* 17 opciones de arriba + 28 de GL, con margen */
+static struct retro_core_option_v2_definition s_opts_full_en[OPC_MAX];
+static struct retro_core_option_v2_definition s_opts_full_es[OPC_MAX];
+static struct retro_variable                  s_opts_v1_full[OPC_MAX];
+static char                                   s_opts_v1_txt[OPC_MAX][128];
+
+static struct retro_core_options_v2 s_opts_v2_en_tabla = {
     (struct retro_core_option_v2_category *)s_opts_cats_en,
-    (struct retro_core_option_v2_definition *)s_opts_v2_en
+    s_opts_full_en
 };
 
-static const struct retro_core_options_v2 s_opts_v2_es_tabla = {
+static struct retro_core_options_v2 s_opts_v2_es_tabla = {
     (struct retro_core_option_v2_category *)s_opts_cats_es,
-    (struct retro_core_option_v2_definition *)s_opts_v2_es
+    s_opts_full_es
 };
 
 /* La reserva para un frontend sin V2: en ingles, el idioma comun.  Los
@@ -1742,6 +1843,10 @@ static const struct retro_variable s_opts_v1[] = {
     { OPT_FBBIL, "Framebuffer texture filtering; auto|activado|desactivado" },
     { OPT_CORE,  "CPU core; recompilador|interprete" },
     { OPT_PAK,   "Controller accessory; controller pak|ninguno|rumble pak" },
+    /* Mismo orden que la V2 (Salvia guarda indices); con V1 el defecto
+     * seria el primero, 0, que es lo de antes. */
+    { OPT_ZONA,  "Analog deadzone (percent); 0|5|10|15|20|25|30" },
+    { OPT_CURVA, "Analog response curve; lineal|suave|mas suave|muy suave" },
     { OPT_AUDIO, "Sound; activado|desactivado" },
     { OPT_CPO,   "Emulated CPU speed; 2 (Wii64)|1 (mas rapida)|3 (mas lenta)" },
     { OPT_GFXH,  "Graphics thread; activado|desactivado" },
@@ -1749,15 +1854,92 @@ static const struct retro_variable s_opts_v1[] = {
     { OPT_LISTA_SP, "Parallel list: wait for the RSP; desactivado|activado|foto" },
     { OPT_HACKS, "Per-game patches; activado|desactivado" },
     { OPT_TEXCACHE, "Converted texture cache; activado|desactivado" },
-    { OPT_MARCATEX, "Diagnostic marking; desactivado|combinador|sombreado|textura|sinclip|sinniebla|etapa0|etapa1|etapa2|etapa3|etapa4|etapa5|niebla|prof|sinz|volcado|lle|texalfa" },
+    { OPT_MARCATEX, "Diagnostic marking; desactivado|combinador|sombreado|textura|sinclip|sinniebla|etapa0|etapa1|etapa2|etapa3|etapa4|etapa5|niebla|prof|sinz|volcado|lle|texalfa"
+#if !defined(_XBOX)
+      "|verz"
+#endif
+    },
     { NULL, NULL }
 };
+
+/* Una opcion de GL en la tabla de un idioma. */
+static void anade_hack_v2(struct retro_core_option_v2_definition *d,
+                          const Gln64HackOpcion *h, int es)
+{
+    memset(d, 0, sizeof(*d));
+    d->key          = h->clave;
+    d->desc         = es ? h->nombreEs : h->nombreEn;
+    d->info         = es ? h->infoEs   : h->infoEn;
+    d->category_key = "gl";
+    d->values[0].value = "auto";
+    d->values[0].label = es ? "Auto (lo del juego)" : "Auto (game setting)";
+    d->values[1].value = "activado";
+    d->values[1].label = es ? "Activado" : "Enabled";
+    d->values[2].value = "desactivado";
+    d->values[2].label = es ? "Desactivado" : "Disabled";
+    /* values[3] = { NULL, NULL } por el memset: el terminador. */
+    d->default_value = "auto";
+}
+
+/* Copia la tabla fija sin su terminador; devuelve cuantas. */
+static int copia_base_v2(struct retro_core_option_v2_definition *dst,
+                         const struct retro_core_option_v2_definition *src)
+{
+    int n = 0;
+    while (src[n].key && n < OPC_MAX - 1)
+    {
+        dst[n] = src[n];
+        n++;
+    }
+    return n;
+}
+
+static void construye_opciones(void)
+{
+    static int hecho = 0;
+    const Gln64HackOpcion *t;
+    int nh = 0, nen, nes, n1, i;
+
+    if (hecho)
+        return;
+    hecho = 1;
+
+    t   = gln64_hacks_tabla(&nh);
+    nen = copia_base_v2(s_opts_full_en, s_opts_v2_en);
+    nes = copia_base_v2(s_opts_full_es, s_opts_v2_es);
+    for (n1 = 0; s_opts_v1[n1].key && n1 < OPC_MAX - 1; n1++)
+        s_opts_v1_full[n1] = s_opts_v1[n1];
+
+    for (i = 0; i < nh; i++)
+    {
+        if (nen < OPC_MAX - 1)
+            anade_hack_v2(&s_opts_full_en[nen++], &t[i], 0);
+        if (nes < OPC_MAX - 1)
+            anade_hack_v2(&s_opts_full_es[nes++], &t[i], 1);
+        if (n1 < OPC_MAX - 1)
+        {
+            _snprintf(s_opts_v1_txt[n1], sizeof(s_opts_v1_txt[n1]),
+                      "%s; auto|activado|desactivado", t[i].nombreEn);
+            s_opts_v1_txt[n1][sizeof(s_opts_v1_txt[n1]) - 1] = 0;
+            s_opts_v1_full[n1].key   = t[i].clave;
+            s_opts_v1_full[n1].value = s_opts_v1_txt[n1];
+            n1++;
+        }
+    }
+    /* Los terminadores: el resto del array ya es cero (static). */
+#if XBOX64_TRAZAS
+    if (nen >= OPC_MAX - 1 || nes >= OPC_MAX - 1 || n1 >= OPC_MAX - 1)
+        logf("[xbox64] opciones: OPC_MAX (%d) se queda corto; faltan opciones de GL", OPC_MAX);
+#endif
+}
 
 static void publica_opciones(void)
 {
     unsigned version = 0;
     unsigned idioma  = RETRO_LANGUAGE_ENGLISH;
     struct retro_core_options_v2_intl intl;
+
+    construye_opciones();
 
     /* La tabla local solo si el frontend esta en espanol; si no, NULL y el
      * frontend usa la `us` (ingles). */
@@ -1781,7 +1963,7 @@ static void publica_opciones(void)
 #if XBOX64_TRAZAS
     logf("[xbox64] el frontend no acepta core options V2; se usa el formato clasico");
 #endif
-    environ_cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void *)s_opts_v1);
+    environ_cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void *)s_opts_v1_full);
 }
 
 /* Devuelve 1 si el valor es `si`, 0 si no, y `porDefecto` si el frontend
@@ -1829,6 +2011,30 @@ static void aplica_opciones(void)
     /* Sin Rumble Pak, ningun motor puede quedarse encendido. */
     if (pak != 3)
         rumble_parar_todo();
+    /* Zona muerta del stick, en caliente (la usa la foto del siguiente
+     * frame).  Sin respuesta del frontend, el 15 por defecto. */
+    int zona = 15;
+    {
+        struct retro_variable v;
+        v.key = OPT_ZONA; v.value = NULL;
+        if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value)
+            zona = atoi(v.value);
+        xbox64_input_set_zona_muerta(zona);
+    }
+    /* La curva del stick, en caliente.  Un valor que no se reconozca se
+     * queda en lineal. */
+    int curva = 0;
+    {
+        struct retro_variable v;
+        v.key = OPT_CURVA; v.value = NULL;
+        if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value)
+        {
+            if      (strcmp(v.value, "suave")     == 0) curva = 1;
+            else if (strcmp(v.value, "mas suave") == 0) curva = 2;
+            else if (strcmp(v.value, "muy suave") == 0) curva = 3;
+        }
+        xbox64_input_set_curva(curva);
+    }
     int audio = lee_opcion(OPT_AUDIO, "activado",       1);
     /* ★ Por defecto ENCENDIDO.  [etapa 4] Ya no es el hilo grafico antiguo
      * (el de la medida de Majora's Mask, quitado el 2026-09-30) sino el
@@ -1891,6 +2097,9 @@ static void aplica_opciones(void)
             else if (strcmp(v.value, "volcado")    == 0) marcatex = 19;
             else if (strcmp(v.value, "lle")        == 0) marcatex = 20;
             else if (strcmp(v.value, "texalfa")    == 0) marcatex = 21;
+#if !defined(_XBOX)
+            else if (strcmp(v.value, "verz")       == 0) marcatex = 23;   /* solo PC */
+#endif
             /* etapa1..etapa5 -> 8..12, que es lo que espera el generador. */
             else if (strncmp(v.value, "etapa", 5)  == 0 &&
                      v.value[5] >= '1' && v.value[5] <= '5')
@@ -1927,6 +2136,33 @@ static void aplica_opciones(void)
         }
     }
 
+    /* [2026-10-30] Los arreglos por juego de glN64 forzados desde la
+     * categoria "GL": cada opcion en `activado` o `desactivado` pone su bit en
+     * una de las dos mascaras; `auto` (o sin respuesta del frontend) no toca
+     * el del juego.  EN CALIENTE: ver gln64_hacks_forzados. */
+    {
+        const Gln64HackOpcion *t;
+        int nh = 0, i;
+        unsigned int glOn = 0, glOff = 0;
+
+        t = gln64_hacks_tabla(&nh);
+        for (i = 0; i < nh; i++)
+        {
+            struct retro_variable v;
+            v.key = t[i].clave; v.value = NULL;
+            if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value)
+            {
+                if      (strcmp(v.value, "activado")    == 0) glOn  |= t[i].bit;
+                else if (strcmp(v.value, "desactivado") == 0) glOff |= t[i].bit;
+            }
+        }
+        gln64_hacks_forzados(glOn, glOff);
+#if XBOX64_TRAZAS
+        if (glOn || glOff)
+            logf("[xbox64] opciones GL: activados=%08X desactivados=%08X", glOn, glOff);
+#endif
+    }
+
     xbox64_opciones(fb, sai, dyna, pak, cpo, gfxh, hacks);
     xbox64_audio_habilitar(audio);
     gxd3d_texcache_habilitar(texcache);
@@ -1935,8 +2171,8 @@ static void aplica_opciones(void)
 
 #if XBOX64_TRAZAS
     logf("[xbox64] opciones: fb=%d 2xsai=%d dynarec=%d pak=%d audio=%d cpo=%d "
-         "gfxh=%d hacks=%d texcache=%d marcatex=%d fbbil=%d",
-         fb, sai, dyna, pak, audio, cpo, gfxh, hacks, texcache, marcatex, fbbil);
+         "gfxh=%d hacks=%d texcache=%d marcatex=%d fbbil=%d zona=%d curva=%d",
+         fb, sai, dyna, pak, audio, cpo, gfxh, hacks, texcache, marcatex, fbbil, zona, curva);
 #endif
 }
 
@@ -1956,16 +2192,23 @@ static volatile int s_rumble[4] = { -1, -1, -1, -1 };
 
 extern "C" void xbox64_rumble(int puerto, int encendido)
 {
+#if defined(_XBOX)
     XINPUT_VIBRATION vib;
+#endif
     if (puerto < 0 || puerto > 3)
         return;
     encendido = encendido ? 1 : 0;
     if (s_rumble[puerto] == encendido)
         return;
     s_rumble[puerto] = encendido;
+#if defined(_XBOX)
     vib.wLeftMotorSpeed  = encendido ? 0xFFFF : 0;
     vib.wRightMotorSpeed = encendido ? 0x8000 : 0;
     XInputSetState((DWORD)puerto, &vib);
+#endif
+    /* [Windows, 2026-10-26, fase 1] Sin vibracion: el frontend de PC lee los
+     * mandos por SDL y el core no enlaza XInput.  Pendiente: la interfaz de
+     * rumble de libretro (RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE). */
 }
 
 /* Apaga los cuatro: al descargar el juego, al apagar el core y al cambiar de

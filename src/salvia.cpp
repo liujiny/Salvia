@@ -1,98 +1,839 @@
+#include "salvia_standalone.h"
 #pragma once
 
-#include "salvia.h"
-#include "salvia_standalone.h"
+//Evita errores al usar el min o max de windows.h al incluir el filtro "io/xbrz/xbrz.h"
+#define NOMINMAX 
+
+#include <string>
+#include <map>
+#include <algorithm>
+#include <zlib.h>
+
+#include <SDL.h>
+#include <SDL_ttf.h>
+#include <SDL_thread.h>
+
+#include <libretro/libretro.h>
+#include <libretro/vfs.h>
+
+#include <menus/gameMenu.h>
+#include <audio/musicplayer.h>
+#include <const/menuconst.h>
+#include <image/icons.h>
+#include <uiobjects/listmenu.h>
+#include <uiobjects/tilemap.h>
+#include <unzip/unziptool.h>
+#include <utils/langmanager.h>
+#include <io/cfgloader.h>
+#include <io/dirutil.h>
+#include <io/filelist.h>
+#include <io/inputsmenu.h>
+#include <io/inputscore.h>
+#include <io/dischelper.h>
+#include <io/refresco50.h>
+#include <so/launcher.h>
+#include <so/soutils.h>
 #include <video/shaderpreset.h>
+#include <cheats/cheatmanager.h>
+#include <cheats/rdbreader.h>
+#include <cheats/cheatlocator.h>
 #include <http/httputil.h>
 #include <http/scrapper.h>
 #include <http/gamefaqs.h>
-#include <cheats/cheatmanager.h>
-#include <cheats/rdbreader.h>
-#define PICOJSON_USE_RVALUE_REFERENCE 0   // VS2010 no soporta noexcept (ver scrapper.cpp)
-#include <http/picojson.h>
-#include <io/filelist.h>
-#include <cheats/cheatlocator.h>
-#ifdef _XBOX
-#include "../libretro/FBNeo/src/burn/devices/cv1k_review_profile.h"
-static SalviaReviewProfile<3> g_review_loop;
-static SalviaReviewStalls<4> g_review_stalls;
-static SalviaReviewTick g_review_stall_threshold;
-extern "C" { unsigned salvia_cv1k_work_sample_frame = 0; }
-static unsigned g_review_work_skipped;
-// Called by the existing pause hook, never from a running frame or audio callback.
-static void salvia_review_frontend_report()
-{
-#if SALVIA_FBNEO_DIAGNOSTICS
-    if (strcmp(EMU_LIB_NAME, "fbneo") != 0 || !g_review_loop.frames) return;
-    FILE *file = fopen("game:\\cv1000-gpu.log", "a");
-    if (!file) file = fopen("game:\\cv1000-gpu.log", "w");
-    if (!file) return;
-    LARGE_INTEGER frequency;
-    fprintf(file, "CV1000 review: build=%s frontend_interval_frames=%u samples=%u invalid=%u work_count_skipped=%u\n",
-        SALVIA_CV1K_REVIEW_BUILD, g_review_loop.frames, g_review_loop.samples, g_review_loop.invalid, g_review_work_skipped);
-    if (g_review_loop.samples && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
-        double unit = 1000.0 / (double)frequency.QuadPart;
-        double avg = unit / g_review_loop.samples;
-        fprintf(file, "CV1000 review: frontend_frame_ms sampling=random-1-in-64 game_and_ui=%.3f present=%.3f limiter=%.3f sampled_active_loop=%.3f sampled_peak=%.3f excludes=preloop_events\n",
-            g_review_loop.ticks[0] * avg, g_review_loop.ticks[1] * avg,
-            g_review_loop.ticks[2] * avg, g_review_loop.total * avg, g_review_loop.peak * unit);
+
+CfgLoader *cfgLoader;
+GameMenu *gameMenu;
+ListMenu *listMenu;
+Logger *logger;
+TileMap *tileMap;
+
+/* Musica de menu.  Suena en todo estado menos partida en marcha y overlay sobre
+ * ella (ver musicWantedFor en salvia.cpp).  Es posible gracias a que el
+ * dispositivo esta permanentemente abierto: antes habria que haberlo abierto y
+ * cerrado al entrar y salir de cada juego.
+ *
+ * La cancion NO esta fijada en el codigo: la elige applyMenuMusic() segun el
+ * core activo (clave 'music_file' de su .cfg) con configMain[cfg::musicFile]
+ * como respaldo, y configMain[cfg::musicEnabled] la apaga del todo.
+ *
+ * Puntero y no objeto global a proposito: AudioBuffer crea un evento del kernel
+ * en su constructor, y como global eso correria ANTES de main.  Se reserva en
+ * main, como gameMenu y listMenu. */
+MusicPlayer* g_music = NULL;
+
+/* ---------- Memory map descriptors from the core ----------
+ * Capturados cuando el core llama RETRO_ENVIRONMENT_SET_MEMORY_MAPS.
+ * Se usan para obtener punteros a regiones de memoria que no estan
+ * disponibles via retro_get_memory_data (ej. HRAM en Game Boy). */
+#define MAX_LIBRETRO_MEM_DESCRIPTORS 32
+static struct retro_memory_descriptor g_mem_descriptors[MAX_LIBRETRO_MEM_DESCRIPTORS];
+static unsigned g_num_mem_descriptors = 0;
+
+// 1. Usa un buffer persistente para evitar allocs constantes al convertir desde ARGB8888
+enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_RGB565;
+// 1. Declara una variable global o estática para guardar el callback del core
+retro_keyboard_event_t core_key_callback = nullptr;
+
+void closeGame();
+void init_sdl_audio(double sample_rate);
+
+//Maximo de 30 MB. Los CHD que son grandes no debemos cargarlos en memoria. Ya se encarga
+//la implementacion de vfs
+const int MAX_FILE_LOAD_MEMORY = 1024 * 2014 * 30; 
+const int maxJoyTargets = RETRO_DEVICE_ID_JOYPAD_R3 + 1;
+
+const char* gameCategories[] = {"dipswitch", "cheat", "ips", "romdata"};
+
+volatile uint32_t Constant::totalTicks = 0;
+int Constant::EXEC_METHOD = launch_batch;
+static uint16_t* conversion_buffer = NULL;
+static std::size_t buffer_size = 0;
+// Rotacion de pantalla solicitada por el core via RETRO_ENVIRONMENT_SET_ROTATION.
+// Valores 0..3 = 0/90/180/270 grados en sentido antihorario (CCW),
+// segun la convencion libretro. Cores como FBNeo lo emiten automaticamente
+// para juegos verticales (Cave, agallet, ddonpach, etc.).
+static unsigned g_screen_rotation = 0;
+static uint16_t* rotation_buffer = NULL;
+static std::size_t rotation_buffer_size = 0;
+int audio_opened = 0;
+// En tu clase/global:
+volatile bool audio_closing = false;
+
+/* Tasa a la que se PIDE abrir el dispositivo de audio.  Se abre una sola vez al
+ * arrancar y no se vuelve a tocar en toda la sesion: en Xbox 360 el ciclo
+ * SDL_OpenAudio/SDL_CloseAudio repetido cuelga libSDLx360 (ver closeGame).  Cada
+ * core entrega su audio a su propia tasa y lo adapta AudioRateControl.
+ *
+ * 48000 y no 44100 porque en la 360 el mastering voice de XAudio2 ya trabaja a
+ * 48000, asi que pedir esa misma tasa evita un segundo remuestreo dentro de
+ * XAudio2 (SDL_xboxaudio.c, XboxDX_OpenAudio crea el source voice con
+ * spec->freq). */
+#define AUDIO_DEVICE_RATE 48000
+
+/* Tasa REAL con la que quedo abierto el dispositivo.  Puede no ser
+ * AUDIO_DEVICE_RATE: init_sdl_audio lee el `obtained` de SDL, asi que si un
+ * driver de Windows abre a otra tasa el resampler usa esta y todo sigue
+ * cuadrando en vez de salir desafinado. */
+static int g_audio_device_rate = AUDIO_DEVICE_RATE;
+
+/* Tasa REAL de consumo del dispositivo, en miliherzios, 0 hasta la primera
+ * ventana.  La publica `sdl_audio_callback` (hilo de audio, contando los frames
+ * que el dispositivo se lleva de verdad) y la saca al log `updateGame` (hilo
+ * principal).  La declarada de arriba viene del `obtained` de SDL y nunca se ha
+ * comprobado; esto es lo que la comprueba.  Ver el bloque largo del callback. */
+static volatile unsigned int g_audio_dev_rate_mhz = 0;
+
+/* Ultimos fps/sample_rate que el frontend aplico del core.  Son la guarda de
+ * delta del recheck de av_info: tras un cambio de core-options se reconsulta
+ * retro_get_system_av_info y solo se reaplica (reset del limitador y del
+ * resampler) si de verdad cambiaron.  Hace falta porque algunos cores cambian
+ * su temporizado al vuelo (p.ej. nestopia al forzar la region) pero NO emiten
+ * RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, asi que el frontend se quedaria con el
+ * fps viejo (limitador capado a la tasa anterior). */
+static double g_applied_core_fps         = 0.0;
+static double g_applied_core_sample_rate = 0.0;
+/* Se pone a true cuando el core avisa de un cambio de opciones (via
+ * GET_VARIABLE_UPDATE) para reconsultar av_info una sola vez tras ese retro_run. */
+static bool   g_recheck_avinfo_pending   = false;
+
+t_rom_paths romPaths;
+
+// Current ROM path (needed to persist last disc index on closeGame) and to add information
+// to the exception
+static std::string g_currentRompath;
+
+//Indica si el core puede arrancar sin disco introducido
+bool g_currentCoreSupportsNoGame;
+
+bool g_start_from_exception = false;
+static std::string g_excp_emulator_path;
+
+struct retro_core_variable {
+   const char *key;    // Nombre técnico: "nestopia_region"
+   const char *value;  // Nombre visual y opciones: "Region; Auto|NTSC|PAL"
+};
+
+struct t_progress_load{
+	float loading_progress;
+	int total_rom_files;
+	int current_rom_file;
+
+	t_progress_load(){
+		reset();
+	}
+
+	void reset(){
+		loading_progress = 0.0f;
+		total_rom_files = 10; // Valor estimado o calculado abriendo el zip
+		current_rom_file = 0;
+	}
+
+} progress_loader;
+
+//Audio Callbacks for Libretro
+// Callback para una sola muestra (menos eficiente, pero requerido)
+/* Acumulador de la ruta de muestra suelta (ver retro_audio_sample).  A fichero y
+ * no static dentro de la funcion para que closeGame pueda vaciarlo y un juego no
+ * herede las muestras a medio bloque del anterior. */
+#define RETRO_SAMPLE_BLOCK 256
+static int16_t     g_singleSampleBlock[RETRO_SAMPLE_BLOCK * 2];
+static std::size_t g_singleSampleFrames = 0;
+
+/* Buffer de trabajo para mezclar el sintetizador MIDI con el audio del core.
+ * Mismo presupuesto que el temporal del resampler (DRC_MAX_FRAMES): 2048 frames
+ * estereo son 8 KB. */
+#define MIDI_MIX_FRAMES 2048
+static int16_t g_midiMixBuf[MIDI_MIX_FRAMES * 2];
+
+/* Unico punto por el que el audio del core entra al resampler.
+ *
+ * Si el juego no usa MIDI (el caso normal) esto es una rama predecible y el
+ * audio va directo, sin copias.  Si lo usa, hay que copiar a un buffer propio
+ * porque el del core llega const, y ahi encima se renderiza el sintetizador:
+ * tsf_render_short con flag_mixing suma y satura, que es justo el mezclador que
+ * el frontend no tiene. */
+/* Flanco de entrada en fast-forward, para cortar el MIDI una sola vez. */
+static bool g_midiFastForwardCut = false;
+
+// ─────────────────────────────────────────────
+// Helper: split "opt1|opt2|opt3" → vector
+// ─────────────────────────────────────────────
+namespace {
+	std::vector<std::string> splitOptions(const std::string& raw) {
+		std::vector<std::string> out;
+		std::istringstream ss(raw);
+		std::string token;
+		while (std::getline(ss, token, '|')) {
+			if (!token.empty()) out.push_back(token);
+		}
+		return out;
+	}
+
+	/** Necesitamos borrar ciertos elementos porque sino da la sensacion de que tenemos 
+	*   opciones del core duplicadas. Por ejemplo:
+	*
+	* Key: fbneo-dipswitch-msx_lic2kill-BIOS_-_NOTE__Changes_require_re-start!, Selected: 0
+	* Key: fbneo-dipswitch-msx_007tld-BIOS_-_NOTE__Changes_require_re-start!, Selected: 0
+	* Key: fbneo-dipswitch-msx_10yard-BIOS_-_NOTE__Changes_require_re-start!, Selected: 0
+	*/
+	void cleanPrefix(std::map<std::string, std::unique_ptr<cfg::t_emu_props> > &data) {
+		const std::string prefijo = "fbneo-dipswitch";
+    
+		auto it = data.begin();
+		while (it != data.end()) {
+			// Comprobar si la clave empieza por el prefijo
+			if (it->first.compare(0, prefijo.length(), prefijo) == 0) {
+				// Guardar el iterador actual y avanzarlo antes de borrar
+				auto it_borrar = it++; 
+				data.erase(it_borrar);
+			} else {
+				// Avanzar normalmente si no cumple la condición
+				++it;
+			}
+		}
+	}
+	/** Necesitamos borrar ciertos elementos porque sino da la sensacion de que tenemos 
+	*   opciones del core duplicadas. Por ejemplo:
+	*
+	* Key: fbneo-dipswitch-msx_lic2kill-BIOS_-_NOTE__Changes_require_re-start!, Selected: 0
+	* Key: fbneo-dipswitch-msx_007tld-BIOS_-_NOTE__Changes_require_re-start!, Selected: 0
+	* Key: fbneo-dipswitch-msx_10yard-BIOS_-_NOTE__Changes_require_re-start!, Selected: 0
+	*
+	* Este metodo devolvera la key sin incluir el juego en particular: 
+	*      fbneo-dipswitch-msx-BIOS_-_NOTE__Changes_require_re-start!
+	*/
+	std::string cleanPerGameKey(std::string key){
+		std::string validKey = key;
+		const std::string prefijo = "fbneo-dipswitch";
+		if (validKey.compare(0, prefijo.length(), prefijo) == 0) {
+			std::size_t posUnderscore = validKey.find_first_of("_");
+			if (posUnderscore != string::npos){
+				std::size_t nextMinus = validKey.substr(posUnderscore).find_first_of("-");
+				if (nextMinus != string::npos){
+					validKey = validKey.substr(0, posUnderscore) + 
+						validKey.substr(posUnderscore + nextMinus);
+				}
+			}
+		}
+		return validKey;
+	}
+
+	inline bool consumePendingSelection(std::map<std::string, int>* pending,
+	                                    const std::string& rawKey,
+	                                    const std::string& validKey,
+	                                    int& outSelected)
+	{
+		if (!pending || pending->empty())
+			return false;
+		auto it = pending->find(rawKey);
+		if (it == pending->end() && validKey != rawKey)
+			it = pending->find(validKey);
+		if (it == pending->end())
+			return false;
+		outSelected = it->second;
+		pending->erase(it);
+		return true;
+	}
+
+	inline void preserveGameSpecificBeforeClear(CfgLoader* cfg)
+	{
+		if (!cfg) return;
+		for (auto it = cfg->gameSpecificLibretroParams.begin();
+		     it != cfg->gameSpecificLibretroParams.end(); ++it) {
+			if (cfg->pendingLibretroSelections.find(it->first) == cfg->pendingLibretroSelections.end())
+				cfg->pendingLibretroSelections[it->first] = it->second->selected;
+		}
+		cfg->gameSpecificLibretroParams.clear();
+	}
+
+	// Crea o actualiza una entrada preservando `selected` si ya existía.
+	void applyEntry(std::map<std::string, std::unique_ptr<cfg::t_emu_props> > &data,
+					const std::string& key,
+					std::string description,        // Pasamos por valor para mover
+					std::vector<std::string> values, // Pasamos por valor para mover
+					int defaultIdx,
+					std::vector<std::string> labels,
+					const std::string& category = "",
+					std::map<std::string, int>* pending = NULL)
+	{
+		std::string validKey = cleanPerGameKey(key);
+
+		auto it = data.find(validKey);
+		if (it != data.end()) {
+			if (it->second->description.empty())
+				it->second->description = description;
+
+			if (it->second->values.empty())
+				it->second->values = values;
+
+			if (it->second->labels.empty() && !labels.empty())
+				it->second->labels = labels;
+
+			int pendingSel = 0;
+			if (consumePendingSelection(pending, key, validKey, pendingSel))
+				it->second->selected = pendingSel;
+
+			const int nVals = static_cast<int>(it->second->values.size());
+			if (nVals > 0) {
+				if (it->second->selected < 0 || it->second->selected >= nVals)
+					it->second->selected = (defaultIdx >= 0 && defaultIdx < nVals) ? defaultIdx : 0;
+				it->second->cachedValue = it->second->values[it->second->selected];
+			}
+
+			it->second->isForThisGame = true;
+			it->second->category = category;
+			it->second->defaultSelected = defaultIdx;
+			// El default lo declara el core (no se persiste); lo refrescamos
+			// siempre, incluso en claves ya cargadas de config, para "restaurar".
+			it->second->defaultSelected = defaultIdx;
+
+			LOG_DEBUG("[Core Options] SET. Key already defined %s", validKey.c_str());
+			return;
+		}
+
+		cfg::t_emu_props *raw = new cfg::t_emu_props();
+		raw->description = std::move(description);
+		raw->values      = std::move(values);
+		raw->labels      = std::move(labels);
+		int initialSel   = defaultIdx;
+		int pendingSel   = 0;
+		if (consumePendingSelection(pending, key, validKey, pendingSel))
+			initialSel = pendingSel;
+		const int nVals = static_cast<int>(raw->values.size());
+		if (nVals > 0 && (initialSel < 0 || initialSel >= nVals))
+			initialSel = (defaultIdx >= 0 && defaultIdx < nVals) ? defaultIdx : 0;
+		raw->selected        = initialSel;
+		raw->defaultSelected = defaultIdx;
+		raw->isForThisGame   = true;
+		raw->category        = category;
+
+		if (!raw->values.empty())
+			raw->cachedValue = raw->values[raw->selected];
+
+		LOG_DEBUG("[Core Options] SET %s = %s", validKey.c_str(), raw->cachedValue.c_str());
+		data[validKey] = std::unique_ptr<cfg::t_emu_props>(raw); 
+	}
+
+	void applyEntry(std::map<std::string, std::unique_ptr<cfg::t_emu_props> > &data,
+					const std::string& key,
+					std::string description,
+					std::vector<std::string> values,
+					int defaultIdx = 0,
+					std::map<std::string, int>* pending = NULL)
+	{
+		std::vector<std::string> emptyLabels;
+		applyEntry(data, key, description, values, defaultIdx, emptyLabels, "", pending);
+	}
+} // anonim namespace
+
+/* Callbacks del retro_midi_interface.  Los llama el CORE desde su hilo de
+ * emulacion, dentro de retro_run, asi que van directos al sintetizador sin
+ * candados (ver el reparto de hilos en src/audio/midisynth.h).
+ *
+ * Solo salida: no hay MIDI de entrada, no tenemos de donde sacarlo. */
+static bool salvia_midi_input_enabled(void)  { return false; }
+static bool salvia_midi_output_enabled(void) { return gameMenu->g_midi.isLoaded(); }
+static bool salvia_midi_read(uint8_t* byte)  { (void)byte; return false; }
+
+// CRC32 estilo No-Intro de una ROM en memoria. Salta la cabecera iNES (NES, 16B) y
+// el header de copier (SNES, 512B) para que el CRC cuadre con el de No-Intro.
+static inline uint32_t computeRomCrc(const uint8_t* data, std::size_t size){
+	if (!data || size == 0) return 0;
+	std::size_t off = 0;
+	if (size >= 16 && data[0]=='N' && data[1]=='E' && data[2]=='S' && data[3]==0x1A)
+		off = 16;                          // cabecera iNES
+	else if ((size % 1024) == 512)
+		off = 512;                         // cabecera de copier (SNES, etc.)
+	if (off >= size) off = 0;
+	uLong c = crc32(0L, Z_NULL, 0);
+	c = crc32(c, data + off, (uInt)(size - off));
+	return (uint32_t)c;
+}
+
+// CRC32 estilo No-Intro de una ROM en disco, para cores need_fullpath (memoryBuffer
+// == NULL, solo hay fichero extraido). Streaming por bloques + skip de cabecera
+// iNES/SNES. Devuelve 0 si no se puede abrir o si el fichero es demasiado grande:
+// las imagenes de CD (cientos de MB) no se hashean -- su CRC no cuadra con No-Intro
+// y evitamos el retardo en cada carga (caeria al match por nombre).
+static inline uint32_t computeRomCrcFromFile(const std::string& path){
+	if (path.empty()) return 0;
+	FILE* f = fopen(path.c_str(), "rb");
+	if (!f) return 0;
+	uint32_t crc = 0;
+	do {
+		if (fseek(f, 0, SEEK_END) != 0) break;
+		long sz = ftell(f);
+		if (sz <= 0) break;
+		const long CRC_FILE_MAX = 96L * 1024 * 1024;   // tope: no hashear imagenes de CD
+		if (sz > CRC_FILE_MAX) break;
+
+		if (fseek(f, 0, SEEK_SET) != 0) break;
+		unsigned char head[4] = {0, 0, 0, 0};
+		std::size_t nh = fread(head, 1, 4, f);
+		long off = 0;
+		if (nh >= 4 && head[0]=='N' && head[1]=='E' && head[2]=='S' && head[3]==0x1A)
+			off = 16;                        // cabecera iNES
+		else if ((sz % 1024) == 512)
+			off = 512;                       // cabecera de copier (SNES, etc.)
+		if (off >= sz) off = 0;
+
+		if (fseek(f, off, SEEK_SET) != 0) break;
+		uLong c = crc32(0L, Z_NULL, 0);
+		unsigned char buf[32768];
+		std::size_t r;
+		while ((r = fread(buf, 1, sizeof(buf), f)) > 0)
+			c = crc32(c, buf, (uInt)r);
+		crc = (uint32_t)c;
+	} while (0);
+	fclose(f);
+	return crc;
+}
+
+static void unescape_newlines(std::string& str) {
+    std::string::size_type pos = 0;
+    // Busca "\\n" (representado en código como "\\\\n")
+    while ((pos = str.find("\\n", pos)) != std::string::npos) {
+        str.replace(pos, 2, "\n"); // Reemplaza 2 caracteres por 1 salto de línea
+        ++pos; // Avanza para evitar bucles infinitos
     }
-    if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
-        const double unit = 1000.0 / (double)frequency.QuadPart;
-        fprintf(file, "CV1000 review: frontend_stall_watch frames=%u invalid=%u threshold_ms=100 count=%u retained=%u peak_ms=%.3f coverage=all_started_loops_including_preloop_events\n",
-            g_review_stalls.frames, g_review_stalls.invalid, g_review_stalls.count,
-            g_review_stalls.retained, g_review_stalls.peak * unit);
-        for (unsigned i = 0; i < g_review_stalls.retained; ++i) {
-            const SalviaReviewStalls<4>::Event &event = g_review_stalls.events[i];
-            fprintf(file, "CV1000 review: frontend_stall rank=%u interval_frame=%u events=%.3f game_and_ui=%.3f present=%.3f limiter=%.3f total=%.3f\n",
-                i + 1, event.frame, event.ticks[0] * unit, event.ticks[1] * unit,
-                event.ticks[2] * unit, event.ticks[3] * unit, event.total * unit);
+}
+
+void retro_log_printf(enum retro_log_level level, const char *fmt, ...) {
+    #ifndef DEBUG_LOG
+    if (level != RETRO_LOG_ERROR && gameMenu->romLoaded) {
+        return;
+    }
+    #endif
+
+	const unsigned int MAX_BUFFER = 128;
+	char buffer[MAX_BUFFER] = {0}; 
+    va_list args;
+    va_start(args, fmt);
+    int len = _vsnprintf_s(buffer, MAX_BUFFER, _TRUNCATE, fmt, args);
+    va_end(args);
+    buffer[MAX_BUFFER - 1] = '\0';
+
+	//This code is intended to detect loading process for fbanext and mame
+    if (!gameMenu->romLoaded && progress_loader.total_rom_files > 0) {
+        if (strstr(buffer, "Opening ROM file:")) {
+            progress_loader.current_rom_file++;
+            float progress = (float)progress_loader.current_rom_file / (float)progress_loader.total_rom_files;
+            gameMenu->drawLoadingProgressBar(gameMenu->overlay, (progress > 1.0f) ? 1.0f : progress);
         }
     }
-    fclose(file);
-    g_review_stalls.clear_window();
-    g_review_loop.clear_window();
-    g_review_work_skipped = 0;
-#endif
-}
-#endif
 
-static std::string g_benchmark_state;
-int g_benchmark_target_frames = 0;
-#ifdef _XBOX
-static int s_autoplay_target = 0;
-static int s_autoplay_frame = 0;
-static int s_capture_after_frame = 0;
-static bool s_autoplay_checked = false;
-static int16_t salvia_autoplay_mask()
-{
-	if (s_autoplay_target <= 0) return 0;
-	const int f = s_autoplay_frame;
-	int16_t m = 0;
-	if (f >= 600 && f <= 610) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
-	if (f >= 660 && f <= 670) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
-	if (f >= 900 && f <= 910) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
-	if (f >= 960 && f <= 970) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
-	if (f >= 1000) {
-		if ((f % 180) < 6) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
-		if ((f % 180) >= 8 && (f % 180) < 14) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
-		if ((f % 4) != 0) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_B);
-		if ((f % 32) < 16) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_Y);
-		if ((f % 360) < 6) m |= (int16_t)((1 << RETRO_DEVICE_ID_JOYPAD_A) | (1 << RETRO_DEVICE_ID_JOYPAD_X));
-		m |= (int16_t)(1 << (((f / 90) & 1) ? RETRO_DEVICE_ID_JOYPAD_LEFT : RETRO_DEVICE_ID_JOYPAD_RIGHT));
+	//Log the output of the core
+	#ifdef DEBUG_LOG
+		OutputDebugStringA(buffer);
+	#else 
+		if (level == RETRO_LOG_ERROR) {
+			OutputDebugStringA(buffer);
+		}
+	#endif
+}
+
+/**
+*
+*/
+void initializeMenus(ListMenu &menuData, GameMenu &gameMenu, CfgLoader &cfgLoader){
+    struct ListStatus menuBeforeExit;
+	dirutil dir;
+
+    int retMenu = cfgLoader.recoverGameMenuPos(menuBeforeExit);
+    if (retMenu == 0){
+        if (menuBeforeExit.layout != menuData.layout){
+            menuData.setLayout(menuBeforeExit.layout, gameMenu.overlay->w, gameMenu.overlay->h);
+        }
+        menuData.animateBkg = menuBeforeExit.animateBkg;
+    }
+
+	if (retMenu == 0 && menuBeforeExit.zipname[0] != '\0' && menuBeforeExit.zippedPath[0] != '\0'){
+		LOG_DEBUG("Loading zip %s...", menuBeforeExit.zipname);
+		LOG_DEBUG("...Internal path %s", menuBeforeExit.zippedPath);
+		menuData.listZipped.setInternalDir(menuBeforeExit.zippedPath);
+		menuData.listZipped.dir = dir.getFolder(menuBeforeExit.zipname);
+		menuData.listZipped.file = dir.getFileName(menuBeforeExit.zipname);
+		FILE_STATUS fs = gameMenu.listableZip(menuData, FS_ZIP_CD);
+		//Load the background and the title
+		gameMenu.loadBgImageAndTitleEmu();
+	} else {
+		if (menuBeforeExit.relativePath[0] != '\0'){
+			menuData.listDir.setRelativePath(menuBeforeExit.relativePath);
+		}
+		gameMenu.loadEmuCfg(menuData);
 	}
-	return m;
+
+    if (retMenu == 0 && menuData.maxLines == menuBeforeExit.maxLines 
+		&& menuBeforeExit.iniPos >= 0 && menuBeforeExit.iniPos < menuData.listSize
+		&& menuBeforeExit.endPos > 0 && menuBeforeExit.endPos <= menuData.listSize
+		&& menuBeforeExit.curPos > 0 && menuBeforeExit.curPos < menuData.listSize){
+		//Setting the filter if it was set
+		menuData.gameDataFields.onlyParents = menuBeforeExit.onlyParents;
+		menuData.gameDataFields.posManufacturer = menuBeforeExit.posManufacturer;
+		menuData.gameDataFields.posSystem = menuBeforeExit.posSystem;
+		menuData.gameDataFields.posYear = menuBeforeExit.posYear;
+		menuData.checkFilter();
+		//Seting the menu to the proper position and the selected element
+		menuData.iniPos = menuBeforeExit.iniPos;
+        menuData.endPos = menuBeforeExit.endPos;
+        menuData.curPos = menuBeforeExit.curPos;
+    } else {
+		//Algun dato no es correcto segun el tamanyo de la lista
+		menuData.resetIndexPos();
+	}
+    gameMenu.createMenuImages(menuData);
 }
-#endif
 
-// Puente entre los eventos SDL del frontend y el callback de teclado que
-// el core ha registrado via RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK. La
-// direccion del callback es: CORE -> FRONTEND - el frontend lo INVOCA al
-// recibir teclas. DOSBox-Pure y otros cores que escuchan typing dependen
-// de este puente (no leen retro_input_state(RETRO_DEVICE_KEYBOARD)).
-extern "C" void salvia_dispatch_keyboard_event(bool down, unsigned retro_keycode,
-                                               uint32_t character, uint16_t modifiers);
+/* Prepara el audio para el juego que se acaba de cargar.
+ *
+ * NO abre ni reabre el dispositivo: eso se hizo una sola vez al arrancar
+ * (init_sdl_audio con AUDIO_DEVICE_RATE).  Aqui solo se le dice al resampler a
+ * que tasa entrega este core, y se reanuda el callback que closeGame dejo
+ * pausado.
+ *
+ * Antes esto abria el device con la tasa del PRIMER juego y se quedaba asi para
+ * toda la sesion, de modo que un juego posterior con otra tasa sonaba a
+ * velocidad y tono equivocados.  La valvula de escape que habia (RESET_AUDIO,
+ * reabrir el device) queda eliminada porque reexponia el cuelgue de
+ * SDL_OpenAudio/SDL_CloseAudio de libSDLx360 en la 360; ahora el desajuste se
+ * resuelve remuestreando, sin tocar el dispositivo. */
+void initGameAudio(double sampleRate){
+	/* La musica NO se libera aqui.  Se libero mientras el criterio era "solo
+	 * suena sin ROM cargada", pero ahora suena tambien en el menu de pausa
+	 * (EMU_MENU con juego cargado), asi que tiene que sobrevivir a la carga: si
+	 * se liberase, cada vez que abrieras el menu habria que releer el fichero
+	 * entero de disco, y en la 360 eso es un tiron perceptible cada vez.
+	 *
+	 * Quien decide si suena o no es musicWantedFor(estado); durante la partida
+	 * no se decodifica ni se lee nada, solo se queda el fichero en RAM. */
+	if (!audio_opened){
+		/* Red de seguridad: si por lo que sea el arranque no pudo abrirlo,
+		 * intentarlo aqui -- pero SIEMPRE a la tasa del dispositivo, nunca a la
+		 * del core. */
+		init_sdl_audio(AUDIO_DEVICE_RATE);
+	} else {
+		SDL_PauseAudio(0);
+	}
 
+	gameMenu->g_audioRate.init(BUFF_SIZE);
+	gameMenu->g_audioRate.setRates(sampleRate, (double)g_audio_device_rate);
+	/* El sintetizador MIDI se mezcla ANTES del resampler, o sea a la tasa del
+	 * core, no a la del dispositivo.  Si el juego nuevo declara otra, hay que
+	 * reafinarlo o sonaria a destiempo y desafinado. */
+	gameMenu->g_midi.setSampleRate((int)sampleRate);
+	LOG_INFO("Audio: core a %.1f Hz -> dispositivo a %d Hz (ratio %.4f)\n",
+		sampleRate, g_audio_device_rate, gameMenu->g_audioRate.getBaseRatio());
+}
+
+bool extractAndLoadGame(std::string rompath, bool tmpDelete = true){
+	bool container = false;
+	bool isM3U = false;
+	struct retro_system_info info;
+	memset(&info, 0, sizeof(info));
+	bool gameLoaded;
+	unzippedFileInfo unzipped;
+	const bool loadAchievement = gameMenu->getCfgLoader()->configMain[cfg::enableAchievements].valueBool;
+	const std::string tempDir = Constant::getTmpDir();
+	const bool bios_only = rompath.compare(BIOS_ONLY) == 0;
+	dirutil dir;
+
+	// Don't delete the tmp dir if the rom we pretend to load is inside it.
+	// That is for the new functionality to be able to load a romfile that is inside the file structure
+	// of a zip file, and has previously extracted to the tmp dir to be loaded next. 
+	// See GameMenu::listableZip and ZipBrowser class
+	tmpDelete = tmpDelete && !dir.isChild(tempDir, rompath);
+
+	romPaths.rompath.clear();
+	closeGame();
+
+	//Loading the rompaths
+	g_currentRompath = rompath;
+
+	//Obtain the valid extensions to be loaded from the core information received
+	retro_get_system_info(&info);
+	std::string allowedExtensions = Constant::replaceAll(info.valid_extensions, "|", " ");
+	LOG_DEBUG("Extensiones: %s\n", info.valid_extensions);
+
+	if (bios_only) {
+		LOG_DEBUG("BIOS-only mode: skipping container detection / unzip\n");
+		/* Dejar unzipped en estado "vacio coherente" — los siguientes
+		 * pasos del flujo comun lo veran como "no hay fichero". */
+		unzipped.errorCode = 0;
+		unzipped.extractedPath = "";
+		unzipped.originalPath  = "";
+		unzipped.memoryBuffer  = NULL;
+		unzipped.romsize       = 0;
+	} else {
+		detectContainer(rompath, isM3U, container);
+		const bool noUncompress = gameMenu->getCfgLoader()->getCfgEmu()->no_uncompress || container;
+		if (noUncompress){
+			LOG_DEBUG("Loading rom directly %s", rompath.c_str());
+			progress_loader.reset();
+			progress_loader.total_rom_files = getZipFileCountFiltered(rompath);
+
+			if (!container){
+				// Dibujamos la barra inicial al 0%
+				gameMenu->drawLoadingProgressBar(gameMenu->overlay, 0.0f);
+			}
+			unzipped.errorCode = 0;
+			unzipped.extractedPath = rompath;
+			unzipped.originalPath  = rompath;
+		} else {
+			if (tmpDelete && dir.dirExists(tempDir.c_str())){
+				dir.borrarDir(tempDir);
+			}
+			if (dir.createDir(tempDir) <= 0){
+				LOG_ERROR("Error creating the temporary directory %s\n", tempDir.c_str());
+				gameMenu->showSystemMessage(LanguageManager::instance()->get("msg.direrror") + tempDir, 3000);
+				return false;
+			}
+			LOG_DEBUG("Unzipping or loading rom %s", rompath.c_str());
+			unzipped = unzipOrLoad(rompath, allowedExtensions, !info.need_fullpath, tempDir);
+		}
+
+		if (unzipped.errorCode != 0){
+			LOG_ERROR("No se ha podido abrir el fichero o no se puede descomprimir: %s", rompath.c_str());
+			gameMenu->showSystemMessage(LanguageManager::instance()->get("msg.openfileerror") + rompath, 3000);
+			return false;
+		}
+	}
+
+	// Llamada para iniciar el core
+	retro_init();
+	
+	if (bios_only) {
+		// Pasar NULL al core: el core debe haber anunciado SET_SUPPORT_NO_GAME.
+		gameLoaded = retro_load_game(NULL);
+	} else if (!unzipped.extractedPath.empty() || !info.need_fullpath){
+		// Duplicamos el string para asegurar que la memoria no desaparezca durante la carga
+		char* safePath = NULL;
+		if (!unzipped.extractedPath.empty())
+			safePath = strdup(unzipped.extractedPath.c_str());
+
+		struct retro_game_info game = { safePath, unzipped.memoryBuffer, unzipped.romsize, NULL };
+		// Multi-disc: si es un M3U, indicamos al core qué disco cargar de inicio
+		// antes de retro_load_game (asi el savestate coincide con el disco correcto).
+		findInitialImage(rompath, isM3U);
+		// ******* Cargamos el juego en memoria **********
+		gameLoaded = retro_load_game(&game);
+		// ***********************************************
+		if (safePath != NULL) 
+			free(safePath);
+	} else {
+		LOG_ERROR("No se ha podido obtener el path del fichero extraido: %s", unzipped.originalPath.c_str());
+		gameMenu->showSystemMessage(LanguageManager::instance()->get("msg.openfileerror") + rompath, 3000);
+		return false;
+	}
+
+	// CRC32 de la ROM (para resolver el .cht via .rdb por hash; fallback a nombre).
+	// Con buffer en memoria lo hasheamos directo; si el core es need_fullpath y solo
+	// hay fichero extraido en disco, hasheamos ese fichero (unzipped.extractedPath).
+	if (unzipped.memoryBuffer && unzipped.romsize > 0)
+		g_currentRomCrc = computeRomCrc((const uint8_t*)unzipped.memoryBuffer, unzipped.romsize);
+	else
+		g_currentRomCrc = computeRomCrcFromFile(unzipped.extractedPath);
+
+	//Liberar la memoria tras la carga exitosa
+	//La mayoría de los cores de Libretro ya han copiado los datos a su propia RAM interna
+	//Si hay logros habilitados, ya se encarga de liberarse posteriormente
+	if (unzipped.memoryBuffer && !loadAchievement){
+		free(unzipped.memoryBuffer);
+		unzipped.memoryBuffer = NULL;
+	}
+
+	//After the loading of the game, we load the achievements
+	Achievements::instance()->clearAllData();
+	if (!bios_only && gameLoaded && loadAchievement){
+		gameMenu->loadGameAchievements(unzipped);
+	}
+
+	return gameLoaded;
+}
+
+/**
+* Obtains all the parameters sent by RETRO_ENVIRONMENT_SET_VARIABLES and sets the parameter map in memory
+* with all the values
+*/
+void processParameters(const retro_variable* vars, std::map<std::string, std::unique_ptr<cfg::t_emu_props> > &paramsMap,
+                       std::map<std::string, int>* pending){
+	//cleanPrefix(gameMenu->getCfgLoader()->startupLibretroParams);
+	for (int i = 0; vars[i].key != nullptr; ++i) {
+		// 1. Protección contra keys vacias (basura recurrente en algunos cores)
+		if (vars[i].key[0] == '\0') continue;
+
+		const std::string key      = vars[i].key;
+		// 2. Protección contra valores nulos o vacíos
+		if (!vars[i].value || vars[i].value[0] == '\0') {
+			LOG_DEBUG("[Core Options] SKIP: Key %s has no value string", key.c_str());
+			continue;
+		}
+
+		const std::string rawValue = vars[i].value;
+		const std::size_t sep = rawValue.find("; ");
+
+		// 3. Protección de Formato: Si no hay "; ", el core está enviando algo fuera de estándar
+		if (sep != std::string::npos && sep > 0) {
+			std::string desc = rawValue.substr(0, sep);
+			std::string optionsPart = rawValue.substr(sep + 2);
+
+			// 4. Validación extra: ¿Hay opciones después del separador?
+			if (!optionsPart.empty()) {
+				std::vector<std::string> values = splitOptions(optionsPart);
+                
+				if (!values.empty()) {
+					LOG_DEBUG("[Core Options] PARSE OK: %s", key.c_str());
+					applyEntry(paramsMap, key, desc, std::move(values), 0, pending);
+				} else {
+					LOG_DEBUG("[Core Options] ERROR: No split tokens in %s", key.c_str());
+				}
+			}
+		} else {
+			// DOSBox Pure a veces envía notificaciones que no son definiciones de opciones
+			LOG_DEBUG("[Core Options] INFO: Key %s format not recognized (Value: %s)", key.c_str(), rawValue.c_str());
+		}
+	}
+}
+
+/**
+* Sets a parameter value if it exists on the parameter map
+*/
+bool setParameter(retro_variable* var, std::map<std::string, std::unique_ptr<cfg::t_emu_props> > &paramsMap){
+	auto it = paramsMap.find(var->key);
+	if (it == paramsMap.end()) {
+		var->value = nullptr;
+		return false;
+	}
+
+	const int nVals = static_cast<int>(it->second->values.size());
+	const int sel   = it->second->selected;
+
+	if (nVals > 0 && sel >= 0 && sel < nVals)
+		it->second->cachedValue = it->second->values[sel];
+	else if (nVals > 0)
+		it->second->cachedValue = it->second->values[0];
+	else {
+		var->value = nullptr;
+		return false;
+	}
+	var->value = it->second->cachedValue.c_str();
+	LOG_DEBUG("[Core Options] GET %s = %s", var->key, var->value);
+	return true;
+}
+
+static bool salvia_midi_write(uint8_t byte, uint32_t delta_time) {
+	/* delta_time se ignora: los eventos se aplican al sintetizador en el acto y
+	 * el audio del frame se renderiza despues, asi que la cuantizacion es de un
+	 * frame (~16 ms).  Se nota en arpegios muy rapidos y nada mas; partir el
+	 * render en segmentos por evento seria la mejora, pero no hace falta. */
+	(void)delta_time;
+	if (!gameMenu->g_midi.isLoaded())
+		return false;   /* el contrato es "true si se ha escrito el byte" */
+	gameMenu->g_midi.writeByte(byte);
+	return true;
+}
+
+static bool salvia_midi_flush(void) {
+	gameMenu->g_midi.flush();   /* no hay cola que vaciar */
+	return true;
+}
+
+/* Aplica el timing que declara el core: reconfigura el limitador de fps y el
+ * ratio del resampler (sin reabrir el dispositivo) y refresca el aspect ratio.
+ * Apunta lo aplicado en g_applied_core_* para que el recheck sepa si algo
+ * cambio.  Lo usan el handler de SET_SYSTEM_AV_INFO y el recheck tras un cambio
+ * de core-options en caliente. */
+static void applyCoreAvInfo(const struct retro_system_av_info& av) {
+	/* LOS TRES RELOJES, juntos y en una sola linea, porque el subsistema de
+	 * sincronizacion deriva sus consignas de ellos y hasta ahora no se
+	 * reconciliaban:
+	 *
+	 *   core      lo que declara el juego (N64: ~60,13 Hz)
+	 *   panel     contra lo que de verdad se presenta (59,94 NTSC / 50,00 PAL)
+	 *   audio     el dispositivo, fijo y abierto una sola vez
+	 *
+	 * Si `panel` y `core` difieren, la rejilla de deadlines y la de vblanks
+	 * derivan una contra otra: a 60,00 frente a 59,94 son ~1 ms cada 60 frames,
+	 * con un batido de ~17 s.  Eso es lo que se estaba midiendo como "la mitad
+	 * de los frames llegan tarde" con el emulador a pleno rendimiento, y es la
+	 * medida que decide si el rediseno del pacing va por ahi. */
+	{
+		const float panel = SDL_XBOX_GetRefreshRate();
+		LOG_INFO("Sync: relojes -> core %.4f Hz | panel %.4f Hz%s | audio %d Hz | desvio core-panel %.3f%%\n",
+			av.timing.fps,
+			panel,
+			(panel <= 0.0f) ? " (DESCONOCIDO)" : "",
+			(int)g_audio_device_rate,
+			(panel > 0.0f && av.timing.fps > 0.0)
+				? (float)((av.timing.fps / (double)panel - 1.0) * 100.0) : 0.0f);
+	}
+
+	refresco50AvInfo(av.timing.fps);   //panel a 50 Hz si el core pasa a ir a 50 fps
+	gameMenu->sync->setCoreFps(av.timing.fps);
+	gameMenu->g_audioRate.reset();
+	gameMenu->g_audioRate.init(BUFF_SIZE);
+	gameMenu->g_midi.setSampleRate((int)av.timing.sample_rate);
+	/* Con el dispositivo fijo, un cambio de tasa no obliga a reabrir nada:
+	 * basta recalcular el ratio del resampler. */
+	if (av.timing.sample_rate > 0.0){
+		gameMenu->g_audioRate.setRates(av.timing.sample_rate,
+			(double)g_audio_device_rate);
+		LOG_INFO("Audio: el core cambia a %.1f Hz (ratio %.4f)\n",
+			av.timing.sample_rate, gameMenu->g_audioRate.getBaseRatio());
+	}
+	if (av.geometry.aspect_ratio > 0.0f){
+		aspectRatioValues[RATIO_CORE] = av.geometry.aspect_ratio;
+	}
+	g_applied_core_fps         = av.timing.fps;
+	g_applied_core_sample_rate = av.timing.sample_rate;
+}
+
+/* Funciones de acceso para que otros modulos puedan consultar los descriptores */
+const struct retro_memory_descriptor* get_core_memory_descriptors(unsigned* out_count) {
+    if (out_count) *out_count = g_num_mem_descriptors;
+    return g_mem_descriptors;
+}
+
+/*obteniendo y enviando datos al core de libretro*/
 #if defined(_XBOX) && defined(SALVIA_GPU_VIDEO)
 #ifndef SALVIA_X360_DIRECT_FB
 #define SALVIA_X360_DIRECT_FB 1
@@ -149,7 +890,7 @@ static SDL_Surface* salvia_prepare_direct_framebuffer(unsigned width,
     }
     salvia_release_direct_framebuffer();
     SDL_Surface*& screen = gameMenu->gameScreen;
-    t_scale_props& settings = gameMenu->current_video_settings;
+    t_scale_props& settings = cfgLoader->current_video_settings;
     if (!screen || width != (unsigned)settings.sw ||
         height != (unsigned)settings.sh || bpp != settings.bpp) {
         screen = XBOX_ResizeGameTexture(width, height, bpp);
@@ -177,101 +918,11 @@ static SDL_Surface* salvia_prepare_direct_framebuffer(unsigned width,
 #endif
 #endif
 
-/* Callbacks del retro_midi_interface.  Los llama el CORE desde su hilo de
- * emulacion, dentro de retro_run, asi que van directos al sintetizador sin
- * candados (ver el reparto de hilos en src/audio/midisynth.h).
- *
- * Solo salida: no hay MIDI de entrada, no tenemos de donde sacarlo. */
-static bool salvia_midi_input_enabled(void)  { return false; }
-static bool salvia_midi_output_enabled(void) { return gameMenu->g_midi.isLoaded(); }
-static bool salvia_midi_read(uint8_t* byte)  { (void)byte; return false; }
-
-static bool salvia_midi_write(uint8_t byte, uint32_t delta_time) {
-	/* delta_time se ignora: los eventos se aplican al sintetizador en el acto y
-	 * el audio del frame se renderiza despues, asi que la cuantizacion es de un
-	 * frame (~16 ms).  Se nota en arpegios muy rapidos y nada mas; partir el
-	 * render en segmentos por evento seria la mejora, pero no hace falta. */
-	(void)delta_time;
-	if (!gameMenu->g_midi.isLoaded())
-		return false;   /* el contrato es "true si se ha escrito el byte" */
-	gameMenu->g_midi.writeByte(byte);
-	return true;
-}
-
-static bool salvia_midi_flush(void) {
-	gameMenu->g_midi.flush();   /* no hay cola que vaciar */
-	return true;
-}
-
-/* Aplica el timing que declara el core: reconfigura el limitador de fps y el
- * ratio del resampler (sin reabrir el dispositivo) y refresca el aspect ratio.
- * Apunta lo aplicado en g_applied_core_* para que el recheck sepa si algo
- * cambio.  Lo usan el handler de SET_SYSTEM_AV_INFO y el recheck tras un cambio
- * de core-options en caliente. */
-static void applyCoreAvInfo(const struct retro_system_av_info& av) {
-	/* LOS TRES RELOJES, juntos y en una sola linea, porque el subsistema de
-	 * sincronizacion deriva sus consignas de ellos y hasta ahora no se
-	 * reconciliaban:
-	 *
-	 *   core      lo que declara el juego (N64: ~60,13 Hz)
-	 *   panel     contra lo que de verdad se presenta (59,94 NTSC / 50,00 PAL)
-	 *   audio     el dispositivo, fijo y abierto una sola vez
-	 *
-	 * Si `panel` y `core` difieren, la rejilla de deadlines y la de vblanks
-	 * derivan una contra otra: a 60,00 frente a 59,94 son ~1 ms cada 60 frames,
-	 * con un batido de ~17 s.  Eso es lo que se estaba midiendo como "la mitad
-	 * de los frames llegan tarde" con el emulador a pleno rendimiento, y es la
-	 * medida que decide si el rediseno del pacing va por ahi. */
-	{
-		const float panel = SDL_XBOX_GetRefreshRate();
-		LOG_INFO("Sync: relojes -> core %.4f Hz | panel %.4f Hz%s | audio %d Hz | desvio core-panel %.3f%%\n",
-			av.timing.fps,
-			panel,
-			(panel <= 0.0f) ? " (DESCONOCIDO)" : "",
-			(int)g_audio_device_rate,
-			(panel > 0.0f && av.timing.fps > 0.0)
-				? (float)((av.timing.fps / (double)panel - 1.0) * 100.0) : 0.0f);
-	}
-
-	gameMenu->sync->init_fps_counter((float)av.timing.fps);
-#ifdef _XBOX
-    if (gameMenu->g_audioBuffer.HasTempo()) {
-        SDL_LockAudio();
-        gameMenu->g_audioBuffer.Clear();
-        SDL_UnlockAudio();
-    }
-#endif
-	gameMenu->g_audioRate.reset();
-	gameMenu->g_audioRate.init(BUFF_SIZE);
-	gameMenu->g_midi.setSampleRate((int)av.timing.sample_rate);
-	/* Con el dispositivo fijo, un cambio de tasa no obliga a reabrir nada:
-	 * basta recalcular el ratio del resampler. */
-	if (av.timing.sample_rate > 0.0){
-		gameMenu->g_audioRate.setRates(av.timing.sample_rate,
-			(double)g_audio_device_rate);
-		LOG_INFO("Audio: el core cambia a %.1f Hz (ratio %.4f)\n",
-			av.timing.sample_rate, gameMenu->g_audioRate.getBaseRatio());
-	}
-	if (av.geometry.aspect_ratio > 0.0f){
-		aspectRatioValues[RATIO_CORE] = av.geometry.aspect_ratio;
-	}
-	g_applied_core_fps         = av.timing.fps;
-	g_applied_core_sample_rate = av.timing.sample_rate;
-}
-
 static bool retro_environment(unsigned cmd, void *data) {
 	static char dirSystem[MAX_PATH] = {0};
 	static char savePath[MAX_PATH] = {0};
 
     switch (cmd) {
-        case RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK: {
-            const struct retro_get_proc_address_interface* interface_ =
-                (const struct retro_get_proc_address_interface*)data;
-            if (!interface_ || !isFbneoStateCore()) return false;
-            g_state_get_proc = interface_->get_proc_address;
-            return g_state_get_proc != NULL;
-        }
-
         case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: {
 			struct retro_log_callback *log = (struct retro_log_callback*)data;
 			log->log = retro_log_printf;
@@ -462,7 +1113,12 @@ static bool retro_environment(unsigned cmd, void *data) {
 #endif
         }
 
-		case RETRO_ENVIRONMENT_GET_CAN_DUPE: {
+		case RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK: {
+            const retro_get_proc_address_interface* iface = (const retro_get_proc_address_interface*)data;
+            gameMenu->statesSram.setStateGetProc(iface ? iface->get_proc_address : NULL);
+            return true;
+        }
+        case RETRO_ENVIRONMENT_GET_CAN_DUPE: {
 			// Aqui le decimos al nucleo que el frontend Si puede duplicar frames.
 			*(bool*)data = true; 
 			return true;
@@ -585,13 +1241,11 @@ static bool retro_environment(unsigned cmd, void *data) {
 			//Some cores don't publish their options until a rom is loaded, so we need to diferenciate them
 			//from the game specific ones to be able to store them separately
 			if (!gameMenu->romLoaded && g_currentRompath.empty()){
-				processParameters(vars, gameMenu->getCfgLoader()->startupLibretroParams,
-					&gameMenu->getCfgLoader()->pendingLibretroSelections);
+				processParameters(vars, gameMenu->getCfgLoader()->startupLibretroParams, &gameMenu->getCfgLoader()->pendingLibretroSelections);
 			} else {
 				//We clear the previous game configuration if it existed
 				preserveGameSpecificBeforeClear(gameMenu->getCfgLoader());
-				processParameters(vars, gameMenu->getCfgLoader()->gameSpecificLibretroParams,
-					&gameMenu->getCfgLoader()->pendingLibretroSelections);
+				processParameters(vars, gameMenu->getCfgLoader()->gameSpecificLibretroParams, &gameMenu->getCfgLoader()->pendingLibretroSelections);
 			}
 			gameMenu->configMenus->poblarCoreOptions(gameMenu->getCfgLoader());
 			gameMenu->configMenus->resetIndexPos();
@@ -708,8 +1362,7 @@ static bool retro_environment(unsigned cmd, void *data) {
 					}
 				}
 
-				applyEntry(gameMenu->getCfgLoader()->startupLibretroParams, key, desc, values, defaultIdx, labels, "",
-					&gameMenu->getCfgLoader()->pendingLibretroSelections);
+				applyEntry(gameMenu->getCfgLoader()->startupLibretroParams, key, desc, values, defaultIdx, labels, "", &gameMenu->getCfgLoader()->pendingLibretroSelections);
 			}
 			gameMenu->configMenus->poblarCoreOptions(gameMenu->getCfgLoader());
 			gameMenu->configMenus->resetIndexPos();
@@ -828,15 +1481,14 @@ static bool retro_environment(unsigned cmd, void *data) {
 
 				const std::string catKey = defs[i].category_key ? defs[i].category_key : "";
 
-				auto* pending = &gameMenu->getCfgLoader()->pendingLibretroSelections;
 				if (defs[i].category_key != nullptr) {
 					auto it = std::find(categoriesVec.begin(), categoriesVec.end(), defs[i].category_key);
 					if (it == categoriesVec.end())
-						applyEntry(gameMenu->getCfgLoader()->startupLibretroParams, key, desc, values, defaultIdx, labels, catKey, pending);
+						applyEntry(gameMenu->getCfgLoader()->startupLibretroParams, key, desc, values, defaultIdx, labels, catKey, &gameMenu->getCfgLoader()->pendingLibretroSelections);
 					else
-						applyEntry(gameMenu->getCfgLoader()->gameSpecificLibretroParams, key, desc, values, defaultIdx, labels, catKey, pending);
+						applyEntry(gameMenu->getCfgLoader()->gameSpecificLibretroParams, key, desc, values, defaultIdx, labels, catKey, &gameMenu->getCfgLoader()->pendingLibretroSelections);
 				} else {
-					applyEntry(gameMenu->getCfgLoader()->startupLibretroParams, key, desc, values, defaultIdx, labels, catKey, pending);
+					applyEntry(gameMenu->getCfgLoader()->startupLibretroParams, key, desc, values, defaultIdx, labels, catKey, &gameMenu->getCfgLoader()->pendingLibretroSelections);
 				}
 			}
 
@@ -889,9 +1541,9 @@ static bool retro_environment(unsigned cmd, void *data) {
 			const struct retro_audio_buffer_status_callback *cb = 
 				(const struct retro_audio_buffer_status_callback*)data;
 
-			if (cb) {
-				audio_status_cb = cb->callback; // Guardamos la funcion que el core llamara
-			}
+			/* NULL = el core deja de usar el estado del buffer (frameskip por
+			 * audio desactivado): hay que olvidar el callback, no conservarlo. */
+			gameMenu->sync->setAudioStatusCallback(cb ? cb->callback : NULL);
 			return true;
 		}
 		case RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY: {
@@ -1060,11 +1712,13 @@ static bool retro_environment(unsigned cmd, void *data) {
 		 * centinela RETRO_HW_FRAME_BUFFER_VALID.  Ver hw_refresh.
 		 * ================================================================= */
 		case 30002: { // RETRO_ENVIRONMENT_SALVIA_GET_D3D_DEVICE
-			#if defined(SALVIA_GPU_VIDEO) && defined(_XBOX)
+			#if defined(SALVIA_GPU_VIDEO) && (defined(_XBOX) || defined(WIN))
 			/* Por el accesor de la API publica de libSDLx360, y no por el
 			 * `extern LPDIRECT3DDEVICE9 D3D_Device` de SDL_xboxvideo.h: esa
 			 * cabecera es INTERNA del driver de video y el frontend no la
-			 * incluye. */
+			 * incluye.
+			 * [xbox64, 2026-10-26] En Windows, el mismo nombre en
+			 * src/video/win_d3d9.cpp: el device de la capa D3D9 del frontend. */
 			void *dev = SDL_XBOX_GetD3DDevice();
 			if (!data || !dev) return false;
 			*(void **)data = dev;
@@ -1076,7 +1730,7 @@ static bool retro_environment(unsigned cmd, void *data) {
 		}
 
 		case 30003: { // RETRO_ENVIRONMENT_SALVIA_SET_D3D_TEXTURE
-			#if defined(SALVIA_GPU_VIDEO) && defined(_XBOX)
+			#if defined(SALVIA_GPU_VIDEO) && (defined(_XBOX) || defined(WIN))
 			/* Tiene que coincidir EXACTAMENTE con la del core
 			 * (libretro/Xenon64/360/Xdk/xenon64/libretro_core.cpp). */
 			struct salvia_d3d_texture {
@@ -1097,9 +1751,9 @@ static bool retro_environment(unsigned cmd, void *data) {
 				/* Se invalida el tamano cacheado para que el siguiente frame
 				 * por el camino normal vuelva a crear la textura del juego
 				 * (la rama de cambio de geometria de hw_refresh). */
-				gameMenu->current_video_settings.sw  = 0;
-				gameMenu->current_video_settings.sh  = 0;
-				gameMenu->current_video_settings.bpp = 0;
+				cfgLoader->current_video_settings.sw  = 0;
+				cfgLoader->current_video_settings.sh  = 0;
+				cfgLoader->current_video_settings.bpp = 0;
 				LOG_DEBUG("Core D3D: textura externa retirada");
 				return true;
 			}
@@ -1109,9 +1763,9 @@ static bool retro_environment(unsigned cmd, void *data) {
 
 			/* Para que el resto del frontend sepa el tamano del juego.  bpp a
 			 * 32: la textura del core es A8R8G8B8. */
-			gameMenu->current_video_settings.sw  = t->width;
-			gameMenu->current_video_settings.sh  = t->height;
-			gameMenu->current_video_settings.bpp = 32;
+			cfgLoader->current_video_settings.sw  = t->width;
+			cfgLoader->current_video_settings.sh  = t->height;
+			cfgLoader->current_video_settings.bpp = 32;
 
 			LOG_DEBUG("Core D3D: textura externa %ux%u (%p)",
 				t->width, t->height, t->texture);
@@ -1134,25 +1788,20 @@ static bool retro_environment(unsigned cmd, void *data) {
 }
 
 static inline void take_screenshot(void* final_src, unsigned width, unsigned height, std::size_t pitch, int bpp = 16){
-    if (action_postponed.screenshot) {
-        delete[] action_postponed.screenshot;
-        action_postponed.screenshot = NULL;
+	if (gameMenu->statesSram.saveContext.action_postponed.screenshot) {
+        delete[] gameMenu->statesSram.saveContext.action_postponed.screenshot;
+        gameMenu->statesSram.saveContext.action_postponed.screenshot = NULL;
     }
 
 	const std::size_t bytes_per_pixel = (bpp == 32) ? 4 : 2;
 	const std::size_t total_bytes = (std::size_t)width * height * bytes_per_pixel;
-    action_postponed.screenshot = new (std::nothrow) uint8_t[total_bytes];
-    if (!action_postponed.screenshot) {
-        // Saving without a preview is preferable to throwing into the fatal handler.
-        action_postponed.cycles = 0;
-        return;
-    }
-    action_postponed.width = width;
-    action_postponed.height = height;
-	action_postponed.bpp = bpp;
+    gameMenu->statesSram.saveContext.action_postponed.screenshot = new uint8_t[total_bytes];
+    gameMenu->statesSram.saveContext.action_postponed.width = width;
+    gameMenu->statesSram.saveContext.action_postponed.height = height;
+	gameMenu->statesSram.saveContext.action_postponed.bpp = bpp;
 
     uint8_t* src_ptr = (uint8_t*)final_src;
-    uint8_t* dst_ptr = action_postponed.screenshot;
+    uint8_t* dst_ptr = gameMenu->statesSram.saveContext.action_postponed.screenshot;
     std::size_t row_size = width * bytes_per_pixel;
     for (unsigned y = 0; y < height; y++) {
         memcpy(dst_ptr, src_ptr, row_size);
@@ -1160,7 +1809,7 @@ static inline void take_screenshot(void* final_src, unsigned width, unsigned hei
         dst_ptr += row_size;
     }
 
-    action_postponed.cycles = 0;
+    gameMenu->statesSram.saveContext.action_postponed.cycles = 0;
 }
 
 // Rota un framebuffer RGB565 (16 bpp) hacia un buffer denso.
@@ -1299,25 +1948,17 @@ static inline void sw_refresh(const void *data, unsigned width, unsigned height,
 	gameMenu->current_scaler(scaleProps);
 }
 #endif
+
 /**
 *
 */
 static inline void hw_refresh(const void *data, unsigned width, 
                                 unsigned height, std::size_t pitch) {
-#if defined(_XBOX) && defined(SALVIA_GPU_VIDEO) && SALVIA_X360_DIRECT_FB
-    if (!data) {
-        /* A core may dupe a frame with video_cb(NULL). Never leave a direct
-         * framebuffer surface locked across retro_run boundaries. */
-        salvia_release_direct_framebuffer();
-        return;
-    }
-#else
     if (!data) return;
-#endif
 
-    #if defined(SALVIA_GPU_VIDEO) && defined(_XBOX)
-    /* >>> CORE QUE RENDERIZA CON DIRECT3D (Xenon64).  Ver los environments
-     * 30002/30003 en retro_environment.
+    #if defined(SALVIA_GPU_VIDEO) && (defined(_XBOX) || defined(WIN))
+    /* >>> CORE QUE RENDERIZA CON DIRECT3D (Xenon64, xbox64; en Windows,
+     * xbox64).  Ver los environments 30002/30003 en retro_environment.
      *
      * OJO CON EL CENTINELA: RETRO_HW_FRAME_BUFFER_VALID es (void*)-1, NO
      * NULL, asi que el `if (!data)` de arriba NO lo filtra.  Sin esta rama el
@@ -1336,7 +1977,7 @@ static inline void hw_refresh(const void *data, unsigned width,
             last_hw_rotation_ext = g_screen_rotation;
         }
 
-        /* ★★ EL SAVESTATE TIENE QUE PASAR POR AQUI.
+        /* EL SAVESTATE TIENE QUE PASAR POR AQUI.
          *
          * `take_screenshot()` no es solo la captura: es tambien quien pone
          * `action_postponed.cycles = 0`, y ESE cero es lo que dispara
@@ -1354,30 +1995,30 @@ static inline void hw_refresh(const void *data, unsigned width,
          * lo tolera entera -- `saveState()` solo copia la imagen si el
          * puntero no es NULL, y el hilo de guardado comprueba lo mismo antes
          * de escribir el PNG. */
-        if (action_postponed.cycles == 1 && action_postponed.action == SAVE_STATE) {
-            if (action_postponed.screenshot) {
-                delete[] action_postponed.screenshot;
-                action_postponed.screenshot = NULL;
+        if (gameMenu->statesSram.saveContext.action_postponed.cycles == 1 && gameMenu->statesSram.saveContext.action_postponed.action == SAVE_STATE) {
+            if (gameMenu->statesSram.saveContext.action_postponed.screenshot) {
+                delete[] gameMenu->statesSram.saveContext.action_postponed.screenshot;
+                gameMenu->statesSram.saveContext.action_postponed.screenshot = NULL;
             }
 
-            action_postponed.width  = 0;
-            action_postponed.height = 0;
-            action_postponed.bpp    = 32;   /* la textura del core es A8R8G8B8 */
+            gameMenu->statesSram.saveContext.action_postponed.width  = 0;
+            gameMenu->statesSram.saveContext.action_postponed.height = 0;
+            gameMenu->statesSram.saveContext.action_postponed.bpp    = 32;   /* la textura del core es A8R8G8B8 */
 
             if (width > 0 && height > 0) {
                 const std::size_t total = (std::size_t)width * height * 4;
                 uint8_t *shot = new uint8_t[total];
 
                 if (SDL_XBOX_CaptureGameTexture(shot, (int)width, (int)height)) {
-                    action_postponed.screenshot = shot;
-                    action_postponed.width      = width;
-                    action_postponed.height     = height;
+                    gameMenu->statesSram.saveContext.action_postponed.screenshot = shot;
+                    gameMenu->statesSram.saveContext.action_postponed.width = width;
+                    gameMenu->statesSram.saveContext.action_postponed.height = height;
                 } else {
                     delete[] shot;
                 }
             }
 
-            action_postponed.cycles = 0;
+            gameMenu->statesSram.saveContext.action_postponed.cycles = 0;
         }
         return;
     }
@@ -1393,15 +2034,12 @@ static inline void hw_refresh(const void *data, unsigned width,
         SDL_XBOX_MameIndexedSetEnabled(0);
 #endif
     SDL_Surface*& screen = gameMenu->gameScreen;
-	t_scale_props &current_video_settings = gameMenu->current_video_settings;
+	t_scale_props &current_video_settings = cfgLoader->current_video_settings;
 
 	#ifdef SALVIA_GPU_VIDEO
     if (width  != current_video_settings.sw || height != current_video_settings.sh || bpp != current_video_settings.bpp){
         #ifdef _XBOX
         // El driver SDL de Xbox crea la textura al tamano del core.
-#if defined(SALVIA_X360_DIRECT_FB) && SALVIA_X360_DIRECT_FB
-        salvia_release_direct_framebuffer();
-#endif
 		screen = XBOX_ResizeGameTexture(width, height, bpp);
 //		screen = SDL_SetVideoMode(width, height, bpp, SDL_DOUBLEBUF);
         #else
@@ -1409,7 +2047,6 @@ static inline void hw_refresh(const void *data, unsigned width,
         // SIN tocar la ventana ni el backbuffer.
         screen = WinD3D9_SetGameMode(width, height, bpp);
         #endif
-        if (!screen) return;
         current_video_settings.sw  = width;
         current_video_settings.sh  = height;
         current_video_settings.bpp = bpp;
@@ -1441,7 +2078,7 @@ static inline void hw_refresh(const void *data, unsigned width,
                               height == g_direct_fb_height &&
                               pitch == g_direct_fb_pitch;
     if (direct_match) {
-        if (action_postponed.cycles == 1 && action_postponed.action == SAVE_STATE) {
+        if (gameMenu->statesSram.saveContext.action_postponed.cycles == 1 && gameMenu->statesSram.saveContext.action_postponed.action == SAVE_STATE) {
             const int direct_bpp =
                 (g_direct_fb_format == RETRO_PIXEL_FORMAT_XRGB8888) ? 32 : 16;
             take_screenshot((void*)data, width, height, pitch, direct_bpp);
@@ -1452,6 +2089,7 @@ static inline void hw_refresh(const void *data, unsigned width,
     if (g_direct_fb_locked)
         salvia_release_direct_framebuffer();
 #endif
+
 
     const void* final_src = data;
     std::size_t final_pitch = pitch;
@@ -1474,7 +2112,7 @@ static inline void hw_refresh(const void *data, unsigned width,
     }
 
     // ── Screenshot (usa la fuente ya convertida) ─────────────────────────────
-    if (action_postponed.cycles == 1 && action_postponed.action  == SAVE_STATE){
+    if (gameMenu->statesSram.saveContext.action_postponed.cycles == 1 && gameMenu->statesSram.saveContext.action_postponed.action  == SAVE_STATE){
         take_screenshot((void *)final_src, width, height, final_pitch, bpp);
     }
 
@@ -1496,9 +2134,11 @@ static inline void hw_refresh(const void *data, unsigned width,
     SDL_UnlockSurface(screen);
 }
 
-
 static void retro_video_refresh(const void *data, unsigned width,
                                 unsigned height, std::size_t pitch) {
+	/* data == NULL: el core no ha dibujado nada nuevo (frameskip).  Sync no lo
+	 * presenta (ver Sync::shouldPresent). */
+	gameMenu->sync->onVideoRefresh(data == NULL);
 	#ifdef SALVIA_GPU_VIDEO
 		// Xbox y Windows: la GPU escala la textura nativa y aplica el shader.
 		hw_refresh(data, width, height, pitch);
@@ -1536,6 +2176,78 @@ void retro_input_poll(void) {
     }
 }
 
+#ifdef _XBOX
+#include "../libretro/FBNeo/src/burn/devices/cv1k_review_profile.h"
+static SalviaReviewProfile<3> g_review_loop;
+static SalviaReviewStalls<4> g_review_stalls;
+static SalviaReviewTick g_review_stall_threshold;
+extern "C" { unsigned salvia_cv1k_work_sample_frame = 0; }
+static unsigned g_review_work_skipped;
+// Called by the existing pause hook, never from a running frame or audio callback.
+static void salvia_review_frontend_report()
+{
+#if SALVIA_FBNEO_DIAGNOSTICS
+    if (strcmp(EMU_LIB_NAME, "fbneo") != 0 || !g_review_loop.frames) return;
+    FILE *file = fopen("game:\\cv1000-gpu.log", "a");
+    if (!file) file = fopen("game:\\cv1000-gpu.log", "w");
+    if (!file) return;
+    LARGE_INTEGER frequency;
+    fprintf(file, "CV1000 review: build=%s frontend_interval_frames=%u samples=%u invalid=%u work_count_skipped=%u\n",
+        SALVIA_CV1K_REVIEW_BUILD, g_review_loop.frames, g_review_loop.samples, g_review_loop.invalid, g_review_work_skipped);
+    if (g_review_loop.samples && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+        double unit = 1000.0 / (double)frequency.QuadPart;
+        double avg = unit / g_review_loop.samples;
+        fprintf(file, "CV1000 review: frontend_frame_ms sampling=random-1-in-64 game_and_ui=%.3f present=%.3f limiter=%.3f sampled_active_loop=%.3f sampled_peak=%.3f excludes=preloop_events\n",
+            g_review_loop.ticks[0] * avg, g_review_loop.ticks[1] * avg,
+            g_review_loop.ticks[2] * avg, g_review_loop.total * avg, g_review_loop.peak * unit);
+    }
+    if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+        const double unit = 1000.0 / (double)frequency.QuadPart;
+        fprintf(file, "CV1000 review: frontend_stall_watch frames=%u invalid=%u threshold_ms=100 count=%u retained=%u peak_ms=%.3f coverage=all_started_loops_including_preloop_events\n",
+            g_review_stalls.frames, g_review_stalls.invalid, g_review_stalls.count,
+            g_review_stalls.retained, g_review_stalls.peak * unit);
+        for (unsigned i = 0; i < g_review_stalls.retained; ++i) {
+            const SalviaReviewStalls<4>::Event &event = g_review_stalls.events[i];
+            fprintf(file, "CV1000 review: frontend_stall rank=%u interval_frame=%u events=%.3f game_and_ui=%.3f present=%.3f limiter=%.3f total=%.3f\n",
+                i + 1, event.frame, event.ticks[0] * unit, event.ticks[1] * unit,
+                event.ticks[2] * unit, event.ticks[3] * unit, event.total * unit);
+        }
+    }
+    fclose(file);
+    g_review_stalls.clear_window();
+    g_review_loop.clear_window();
+    g_review_work_skipped = 0;
+#endif
+}
+#endif
+
+#ifdef _XBOX
+static int s_autoplay_target = 0;
+static int s_autoplay_frame = 0;
+static int s_capture_after_frame = 0;
+static bool s_autoplay_checked = false;
+static int16_t salvia_autoplay_mask()
+{
+	if (s_autoplay_target <= 0) return 0;
+	const int f = s_autoplay_frame;
+	int16_t m = 0;
+	if (f >= 600 && f <= 610) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
+	if (f >= 660 && f <= 670) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
+	if (f >= 900 && f <= 910) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
+	if (f >= 960 && f <= 970) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
+	if (f >= 1000) {
+		if ((f % 180) < 6) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_SELECT);
+		if ((f % 180) >= 8 && (f % 180) < 14) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_START);
+		if ((f % 4) != 0) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_B);
+		if ((f % 32) < 16) m |= (int16_t)(1 << RETRO_DEVICE_ID_JOYPAD_Y);
+		if ((f % 360) < 6) m |= (int16_t)((1 << RETRO_DEVICE_ID_JOYPAD_A) | (1 << RETRO_DEVICE_ID_JOYPAD_X));
+		m |= (int16_t)(1 << (((f / 90) & 1) ? RETRO_DEVICE_ID_JOYPAD_LEFT : RETRO_DEVICE_ID_JOYPAD_RIGHT));
+	}
+	return m;
+}
+#endif
+
+
 int16_t retro_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
 	if (port >= MAX_PLAYERS) 
         return 0;
@@ -1543,8 +2255,14 @@ int16_t retro_input_state(unsigned port, unsigned device, unsigned index, unsign
 	t_joy_state *inputs = &gameMenu->joystick->inputs;
 
 	if (device == RETRO_DEVICE_JOYPAD && !gameMenu->isOnscreenKeybEnabled()) {
-		const int sdlModifier = inputs->mapperHotkeys.getSdlBtn(port, HK_MODIFIER);
-		const bool modifierPressed = inputs->getSdlBtn(port, sdlModifier);
+		/* Habilitador de hotkeys. Solo cuenta en el puerto 0, que es el unico que
+		 * dispara hotkeys (Hotkeys::procesarHotkeys); el resto de puertos van tal
+		 * cual. Mientras esta pulsado, el resto del mando no llega al core. El
+		 * propio habilitador llega como lo calcula Joystick::pollKeys
+		 * (hotkeyEnablerToCore). */
+		const int sdlModifier = (port == 0) ? inputs->mapperHotkeys.getSdlBtn(port, HK_MODIFIER) : -1;
+		const bool modHeld = sdlModifier >= 0 && inputs->getSdlBtn(port, sdlModifier);
+		const bool modAlCore = gameMenu->joystick->hotkeyEnablerToCore[port];
 
 		// 1. Gestion del Latch de Start
 		#ifdef _XBOX
@@ -1564,42 +2282,30 @@ int16_t retro_input_state(unsigned port, unsigned device, unsigned index, unsign
 		// 2. Respuesta al Core
 		if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
 			int16_t mask = 0;
-			if (!modifierPressed) {
-				// Fast path: sin modifier, lectura directa sin getSdlBtn por iteracion
-				for (int i = 0; i < maxJoyTargets; i++) {
-					if (inputs->getCoreAny(port, i)) {
-						// Disparo rapido: suprime el bit durante medio ciclo
-						if (inputs->rapidFire[port][i] && !inputs->turboPhaseOn) continue;
-						mask |= (int16_t)(1 << i);
-					}
-				}
-			} else {
-				// Slow path: con modifier activo, filtramos botones
-				for (int i = 0; i < maxJoyTargets; i++) {
-					if (inputs->mapperCore.getSdlBtn(port, i) != sdlModifier)
-						continue;
-					if (inputs->getCoreAny(port, i)) {
-						mask |= (int16_t)(1 << i);
-					}
+			for (int i = 0; i < maxJoyTargets; i++) {
+				if (sdlModifier >= 0 && inputs->mapperCore.getSdlBtn(port, i) == sdlModifier) {
+					if (modAlCore) mask |= (int16_t)(1 << i);
+				} else if (!modHeld && inputs->getCoreAny(port, i)) {
+					// Disparo rapido: suprime el bit durante medio ciclo
+					if (inputs->rapidFire[port][i] && !inputs->turboPhaseOn) continue;
+					mask |= (int16_t)(1 << i);
 				}
 			}
-#ifdef _XBOX
-			if (port == 0 && s_autoplay_target > 0) mask |= salvia_autoplay_mask();
+			#ifdef _XBOX
+            if (port == 0) mask |= salvia_autoplay_mask();
 #endif
-			return mask;
-		} else {
-			if (id < maxJoyTargets) {
+            return mask;
+        } else {
+            if (id < maxJoyTargets) {
 #ifdef _XBOX
-				if (port == 0 && s_autoplay_target > 0 && (salvia_autoplay_mask() & (1 << id))) return 1;
+                if (port == 0 && (salvia_autoplay_mask() & (1 << id))) return 1;
 #endif
-				if (!modifierPressed) {
-					if (!inputs->getCoreAny(port, id)) return 0;
-					// Disparo rapido: suprime la pulsacion durante medio ciclo
-					if (inputs->rapidFire[port][id] && !inputs->turboPhaseOn) return 0;
-					return 1;
-				}
-				return (inputs->mapperCore.getSdlBtn(port, id) == sdlModifier ||
-						inputs->getCoreAny(port, id)) ? 1 : 0;
+                if (sdlModifier >= 0 && inputs->mapperCore.getSdlBtn(port, id) == sdlModifier)
+					return modAlCore ? 1 : 0;
+				if (modHeld || !inputs->getCoreAny(port, id)) return 0;
+				// Disparo rapido: suprime la pulsacion durante medio ciclo
+				if (inputs->rapidFire[port][id] && !inputs->turboPhaseOn) return 0;
+				return 1;
 			}
 			return 0;
 		}
@@ -1801,8 +2507,15 @@ void applyMidiSoundfont(bool loadNow) {
 	 * interruptor general. */
 	if (cfg->configMain[cfg::midiEnabled].valueBool &&
 	    idx > 0 && (std::size_t)idx < cfg->soundfontFiles.size()) {
-		path = cfg->configMain[cfg::libretrosystem].valueStr +
-		       Constant::getFileSep() + cfg->soundfontFiles[idx];
+		if (idx == cfg->sc55ListIndex)
+			path = std::string(MIDISYNTH_SC55_PREFIX) + cfg->sc55RomDir;   /* Roland SC-55 */
+		else if (idx == cfg->mt32ListIndex)
+			path = std::string(MIDISYNTH_MT32_PREFIX) + cfg->mt32RomDir;   /* Roland MT-32 */
+		else if (idx == cfg->cm32lListIndex)
+			path = std::string(MIDISYNTH_CM32L_PREFIX) + cfg->cm32lRomDir; /* Roland CM-32L */
+		else
+			path = cfg->configMain[cfg::libretrosystem].valueStr +
+			       Constant::getFileSep() + cfg->soundfontFiles[idx];
 	}
 
 	LOG_DEBUG("MIDI: applyMidiSoundfont enabled=%d idx=%d listado=%d cargado=%d ruta='%s'",
@@ -1849,33 +2562,7 @@ void applyMenuMusic() {
 	}
 }
 
-//Audio Callbacks for Libretro
-// Callback para una sola muestra (menos eficiente, pero requerido)
-/* Acumulador de la ruta de muestra suelta (ver retro_audio_sample).  A fichero y
- * no static dentro de la funcion para que closeGame pueda vaciarlo y un juego no
- * herede las muestras a medio bloque del anterior. */
-#define RETRO_SAMPLE_BLOCK 256
-static int16_t     g_singleSampleBlock[RETRO_SAMPLE_BLOCK * 2];
-static std::size_t g_singleSampleFrames = 0;
-
-/* Buffer de trabajo para mezclar el sintetizador MIDI con el audio del core.
- * Mismo presupuesto que el temporal del resampler (DRC_MAX_FRAMES): 2048 frames
- * estereo son 8 KB. */
-#define MIDI_MIX_FRAMES 2048
-static int16_t g_midiMixBuf[MIDI_MIX_FRAMES * 2];
-
-/* Unico punto por el que el audio del core entra al resampler.
- *
- * Si el juego no usa MIDI (el caso normal) esto es una rama predecible y el
- * audio va directo, sin copias.  Si lo usa, hay que copiar a un buffer propio
- * porque el del core llega const, y ahi encima se renderiza el sintetizador:
- * tsf_render_short con flag_mixing suma y satura, que es justo el mezclador que
- * el frontend no tiene. */
-/* Flanco de entrada en fast-forward, para cortar el MIDI una sola vez. */
-static bool g_midiFastForwardCut = false;
-
 static void audioSubmit(const int16_t* data, std::size_t frames, bool blocking) {
-	if (!audio_opened || g_benchmark_target_frames > 0) return;
 	MidiSynth& midi = gameMenu->g_midi;
 
 	g_midiFastForwardCut = false;   /* llegando audio normal: rearmado */
@@ -1895,55 +2582,53 @@ static void audioSubmit(const int16_t* data, std::size_t frames, bool blocking) 
 	}
 }
 
+/* Avance rapido por encima de 1x: el audio no se renderiza.  Los eventos MIDI
+ * siguen llegando por salvia_midi_write, asi que las notas se acumularian y
+ * sonarian todas de golpe al volver a velocidad normal: se cortan una vez, al
+ * entrar (panic() recorre los 16 canales y no interesa repetirlo en cada lote).
+ * audioSubmit rearma el corte en cuanto vuelve a llegar audio normal. */
+static inline bool audioDescartadoPorAvance() {
+	if (!gameMenu->sync->audioDiscard())
+		return false;
+	if (!g_midiFastForwardCut) {
+		gameMenu->g_midi.panic();
+		g_midiFastForwardCut = true;
+	}
+	return true;
+}
+
 void retro_audio_sample(int16_t left, int16_t right) {
-	if (!audio_opened || g_benchmark_target_frames > 0) return;
-	if (gameMenu->current_fast_forward && CfgLoader::configMain[cfg::fastForwardMult].valueInt > 10) return;
+	/* Ruta de muestra suelta: la usan pocos cores y entregan un frame por
+	 * llamada.  Se acumula un bloque antes de remuestrear por dos motivos:
+	 * llamar al resampler frame a frame haria que el coste fijo de la llamada
+	 * dominase (a 48 kHz son 48.000 llamadas por segundo), y ademas cada lote de
+	 * un solo frame apenas deja avanzar la posicion fraccionaria.
+	 *
+	 * El resto por debajo de un bloque se queda para la siguiente tanda: son
+	 * menos de 6 ms y evita tener que enganchar un flush al final del frame. */
+	if (audioDescartadoPorAvance()) return;
 
 	g_singleSampleBlock[g_singleSampleFrames * 2]     = left;
 	g_singleSampleBlock[g_singleSampleFrames * 2 + 1] = right;
 	g_singleSampleFrames++;
 
 	if (g_singleSampleFrames >= RETRO_SAMPLE_BLOCK) {
-		const int mode = *gameMenu->current_sync;
-		if (mode != SYNC_FAST_FORWARD) {
-			audioSubmit(g_singleSampleBlock, g_singleSampleFrames, mode == SYNC_TO_AUDIO);
-		}
+		audioSubmit(g_singleSampleBlock, g_singleSampleFrames, gameMenu->sync->audioBlocking());
 		g_singleSampleFrames = 0;
 	}
 }
 
 // Callback para rafagas de muestras (el que usan casi todos los cores)
 std::size_t retro_audio_sample_batch(const int16_t * __restrict data, std::size_t frames) {
-	if (!audio_opened || g_benchmark_target_frames > 0) return frames;
-	if (gameMenu->current_fast_forward && CfgLoader::configMain[cfg::fastForwardMult].valueInt > 10)
+	if (audioDescartadoPorAvance())
 		return frames;
-	
-	const int mode = *gameMenu->current_sync;
-    switch(mode) {
-        case SYNC_TO_AUDIO:
-            /* El bloqueo ya sincroniza naturalmente con el reloj de audio, pero
-             * hay que pasar igualmente por el resampler: el dispositivo esta
-             * abierto a tasa fija y escribir crudo sonaria a destiempo. El
-             * bloqueo se conserva -- processAndWrite lo propaga al buffer. */
-            audioSubmit(data, frames, true);
-            break;
-        case SYNC_FAST_FORWARD:
-            /* No se renderiza, pero los eventos MIDI siguen llegando por
-             * salvia_midi_write, asi que las notas se acumularian y sonarian
-             * todas de golpe al volver a velocidad normal.  Se corta una vez, al
-             * entrar: panic() recorre los 16 canales y no interesa repetirlo en
-             * cada lote. */
-            if (!g_midiFastForwardCut) {
-                gameMenu->g_midi.panic();
-                g_midiFastForwardCut = true;
-            }
-            return frames;
-        default:
-            // SYNC_TO_VIDEO / SYNC_NONE: DRC ajusta la tasa para evitar drift
-            audioSubmit(data, frames, false);
-            break;
-    }
-    return frames;
+
+	/* Audio: escritura bloqueante, que es el reloj de ese modo (el bloqueo lo
+	 * propaga processAndWrite al buffer; el remuestreo hace falta igual porque
+	 * el dispositivo esta abierto a tasa fija).  Resto de modos: no bloquea y
+	 * el DRC ajusta la tasa. */
+	audioSubmit(data, frames, gameMenu->sync->audioBlocking());
+	return frames;
 }
 
 void sdl_audio_callback(void* userdata, Uint8* stream, int len) {
@@ -2044,27 +2729,12 @@ void sdl_audio_callback(void* userdata, Uint8* stream, int len) {
      * antes de que el volumen bajase, que es justo el corte que el fundido
      * viene a evitar.  El core, al arrancar, todavia no tiene nada que sonar en
      * esos 250 ms, asi que no se pierde audio suyo. */
-#ifdef _XBOX
-    if (gameMenu->g_audioBuffer.HasTempo()) {
-        const bool playing = gameMenu->getEmuStatus() == EMU_STARTED &&
-            !gameMenu->current_fast_forward && *gameMenu->current_sync != SYNC_FAST_FORWARD;
-        gameMenu->g_audioBuffer.SetTempoPlayback(playing);
-    }
-#endif
     if (g_music && g_music->isActive() &&
         (musicWantedFor(gameMenu->getEmuStatus()) || !g_music->isSilent())) {
         g_music->readInto(samples, count);
         return;
     }
 
-#ifdef _XBOX
-    if (gameMenu->g_audioBuffer.HasTempo() && gameMenu->getEmuStatus() != EMU_STARTED) {
-        // A paused emulator cannot supply new game audio. Keep its old sound
-        // out of the menu instead of interpreting this as a slow game.
-        memset(stream, 0, len);
-        return;
-    }
-#endif
     gameMenu->g_audioBuffer.Read(samples, count);
 }
 
@@ -2119,8 +2789,9 @@ void init_sdl_audio(double sample_rate) {
     SDL_PauseAudio(0); // Inicia el audio
 }
 
-// Called once when leaving gameplay, outside the audio callback. Take a short
-// consistent snapshot under the SDL lock, then perform all file I/O unlocked.
+/**
+*
+*/
 extern "C" void salvia_fbneo_audio_log(void) {
 #if defined(_XBOX) && SALVIA_FBNEO_DIAGNOSTICS
     salvia_review_frontend_report();
@@ -2149,6 +2820,7 @@ extern "C" void salvia_fbneo_audio_log(void) {
 *
 */
 std::string initPathAndLog(char** argv){
+	dirutil dir;
 	logger = new Logger(LOG_PATH);
 
 	#if defined(WIN) || defined(DOS) || defined(_XBOX)
@@ -2158,13 +2830,7 @@ std::string initPathAndLog(char** argv){
 	#endif
 
 	#ifdef _XBOX
-		#if defined(SALVIA_STANDALONE_MMPORK) && SALVIA_STANDALONE_MMPORK
-			Constant::setAppDir(string(dir.getDirActual()) + "mmpork.xex");
-		#elif defined(SALVIA_STANDALONE_DDPSDOJ) && SALVIA_STANDALONE_DDPSDOJ
-			Constant::setAppDir(string(dir.getDirActual()) + "ddpsdoj.xex");
-		#else
-			Constant::setAppDir(dir.getDirActual() + string(EMU_LIB_NAME) + ".xex");
-		#endif
+		Constant::setAppDir(dir.getDirActual() + string(EMU_LIB_NAME) + ".xex");
 	#else
 		Constant::setAppDir(argv[0]);
 	#endif	
@@ -2181,16 +2847,13 @@ std::string initPathAndLog(char** argv){
 
 	Constant::setExecMethod(launch_spawn);
 
-	LOG_INFO("Directorio de app: %s\n", Constant::getAppDir().c_str());
-	LOG_INFO("Ejecutable: %s\n", Constant::getAppExecutable().c_str());
+	LOG_DEBUG("Directorio de app: %s\n", Constant::getAppDir().c_str());
+	LOG_DEBUG("Ejecutable: %s\n", Constant::getAppExecutable().c_str());
 	g_excp_emulator_path = Constant::getAppExecutable();
 	return Constant::getAppDir();
 }
 
 void closeGame(){
-#if defined(_XBOX) && defined(SALVIA_GPU_VIDEO) && SALVIA_X360_DIRECT_FB
-    salvia_release_direct_framebuffer();
-#endif
 	if (gameMenu->romLoaded){
 		/* IMPORTANTE: NO cerrar el dispositivo de audio entre cargas.
 		 *
@@ -2228,8 +2891,9 @@ void closeGame(){
 		gameMenu->g_midi.panic();
 		g_midiFastForwardCut = false;
 #ifndef NO_SRAM
-		waitSaveSystem();
-		saveSram(romPaths.sram.c_str());
+		//Save the sram if needed
+		if (gameMenu->statesSram.saveSram(romPaths.sram.c_str(), false))
+			gameMenu->statesSram.saveSramImmediatly();
 #endif
 
 		// Multi-disc: persistir indice del disco actual para la proxima carga
@@ -2247,12 +2911,16 @@ void closeGame(){
 
 		retro_unload_game();
 		retro_deinit();
+		/* El callback de estado de audio, el frameskip y el avance rapido son
+		 * del core que se acaba de cerrar. */
+		gameMenu->sync->resetGame();
 		gameMenu->romLoaded = false;
 
 		/* El banco MIDI se suelta con el core: el proximo juego lo volvera a
 		 * pedir si lo necesita.  Aqui ya no queda nadie del lado de la
 		 * emulacion que pueda estar dentro de render(). */
 		gameMenu->g_midi.close();
+		gameMenu->g_midi.resetSongState();   /* el siguiente juego no hereda la cancion */
 
 		/* De vuelta al menu: reanudar el dispositivo, que el bloque de audio de
 		 * arriba dejo pausado.  No hay que recargar nada -- la musica sigue en
@@ -2277,6 +2945,7 @@ void closeGame(){
 *
 */
 int launchGame(std::string rompath, bool tmpDelete){
+	dirutil dir;
 	// Reset de la rotacion antes de arrancar el core: si el nuevo core no llama
 	// a RETRO_ENVIRONMENT_SET_ROTATION, asumimos orientacion estandar (0 grados).
 	g_screen_rotation = 0;
@@ -2286,7 +2955,7 @@ int launchGame(std::string rompath, bool tmpDelete){
 	 * RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME en retro_set_environment.
 	 * En este modo saltamos toda la cadena de decompresion / lectura
 	 * de fichero y llamamos retro_load_game(NULL) directamente. */
-	const bool bios_only = rompath.compare(BIOS_ONLY) == 0;
+	const bool bios_only = rompath.find(BIOS_ONLY) != std::string::npos;
 	const std::string displayName = bios_only ? std::string("BIOS") : dir.getFileName(rompath);
 
 	std::string initMsg = LanguageManager::instance()->get("msg.loading") + displayName + "...";
@@ -2301,10 +2970,19 @@ int launchGame(std::string rompath, bool tmpDelete){
 	// las generales del core.
 	if (!bios_only)
 		gameMenu->getCfgLoader()->loadCoreParamsForGame(rompath);
+	else {
+		rompath = dir.getFileNameNoExt(rompath);
+	}
+
+	// Sincronizacion al iniciar el core: el override del core si no esta en
+	// Auto, si no la general. Solo aqui; despues manda lo que el usuario elija
+	// en el menu de emulacion (GestorMenus::selectSync).
+	gameMenu->getCfgLoader()->current_video_settings.sync_type = gameMenu->getCfgLoader()->effectiveSyncType();
 
 	//Cargamos el juego en memoria o lo extraemos al disco
 	bool gameLoaded = extractAndLoadGame(rompath, tmpDelete);
 	if(!gameLoaded) {
+		refresco50AlFallarCarga();
 		LOG_ERROR("Error cargando la ROM\n");
 		gameMenu->showLangSystemMessage("msg.romopenerror", 3000);
 		g_currentRompath.clear();
@@ -2356,7 +3034,9 @@ int launchGame(std::string rompath, bool tmpDelete){
 	//Obtener el aspect ratio
 	aspectRatioValues[RATIO_CORE] = av_info.geometry.aspect_ratio;
 	//Iniciando el contador de fps
-	gameMenu->sync->init_fps_counter((float)av_info.timing.fps);
+	gameMenu->sync->setCoreFps(av_info.timing.fps);
+	//Panel a 50 Hz si el juego es PAL (ver io/refresco50.h)
+	refresco50AlCargar(av_info.timing.fps);
 	//Iniciando el sistema de audio
 	initGameAudio(av_info.timing.sample_rate);
 	/* Semilla de la guarda de delta del recheck: lo que el core declara al
@@ -2365,26 +3045,15 @@ int launchGame(std::string rompath, bool tmpDelete){
 	g_applied_core_sample_rate = av_info.timing.sample_rate;
 	g_recheck_avinfo_pending   = false;
 	gameMenu->romLoaded = true;
-	//Deshabilitamos el fast forward si estaba a true y restauramos el vsync por defecto
-	if (gameMenu->current_fast_forward){
-		gameMenu->current_fast_forward = false;
-		/* Por Sync, igual que el manejador de la hotkey: el vsync tiene un
-		 * segundo dueno (el adaptativo de limit_fps) y llamar a
-		 * SDL_XBOX_SetVSync directo dejaria su espejo `vsyncOn` mintiendo, con
-		 * lo que el adaptativo podria "apagar" un vsync ya apagado o no
-		 * apagar el que si esta encendido. */
-		gameMenu->sync->set_vsync_permitido(true);
-	}
-#ifdef _XBOX
-	gameMenu->sync->set_vsync_permitido(false);
-#endif
+	//Cada juego empieza sin avance rapido
+	gameMenu->sync->setFastForward(false, 1.0f);
 
 	// Lista de partidas guardadas y SRAM solo si hay juego real cargado.
 	// En BIOS-only no aplica: el shell de la BIOS solo gestiona memory
 	// cards, que el core ya ha cargado via Config.Mcd1/2 en emu_setup.
 	if (!bios_only) {
 		gameMenu->configMenus->poblarPartidasGuardadas(gameMenu->getCfgLoader(), rompath);
-		loadSram(romPaths.sram.c_str());
+		gameMenu->statesSram.loadSram(romPaths.sram.c_str());
 	}
 
 	SDL_FillRect(gameMenu->gameScreen, NULL, Constant::colors[clBackground].color);
@@ -2392,12 +3061,11 @@ int launchGame(std::string rompath, bool tmpDelete){
 	gameMenu->setEmuStatus(EMU_STARTED);
 	//We can reload the emulator if an exception is found from this point over
 	g_start_from_exception = false;
-
-#ifdef WATCH_LOAD_STUCK
-	watchForLoadingStuck();
-#endif
 	return 1;
 }
+
+static std::string g_benchmark_state;
+static int g_benchmark_target_frames = 0;
 
 bool loadGameAtStart(int argc, char *argv[]){
 	LOG_DEBUG("argc: %d\n", argc);
@@ -2407,23 +3075,23 @@ bool loadGameAtStart(int argc, char *argv[]){
 	#ifdef _XBOX
 		DWORD dwLaunchDataSize = 0;    
 		DWORD dwStatus = XGetLaunchDataSize( &dwLaunchDataSize );
-		if( dwStatus == ERROR_SUCCESS && dwLaunchDataSize > 0 ){
+		if( dwStatus == ERROR_SUCCESS ){
 			BYTE* pLaunchData = new BYTE [ dwLaunchDataSize ];
 			dwStatus = XGetLaunchData( pLaunchData, dwLaunchDataSize );
 			romToLaunch = (char*)pLaunchData;
-			delete [] pLaunchData;
 			LOG_DEBUG("Parametros recibidos: %s\n", romToLaunch.c_str());
 			//If we come from an exception, don't launch anything
 			if (START_FROM_EXCEPTION.compare(romToLaunch) == 0){
 				LOG_DEBUG("Starting emulator from a previous exception");
 				g_start_from_exception = true;
-			} else if (!romToLaunch.empty()) {
+			} else {
 				ret = launchGame(romToLaunch) == 1;	
 			}
 		} else if (dwStatus == ERROR_NOT_FOUND) {
 			// El programa se lanzo normalmente (sin XSetLaunchData)
 			LOG_DEBUG("No se encontraron datos de lanzamiento.\n");
 		}
+		if (!g_start_from_exception) {
 		if (!ret) {
 			// 1. Standalone auto-boot check (e.g. mmpork.xex or salvia_autoboot.txt)
 			dirutil dutil;
@@ -2468,6 +3136,7 @@ bool loadGameAtStart(int argc, char *argv[]){
 				}
 				if (!autoRom.empty()) {
 					LOG_INFO("Standalone MMPork auto-boot: launching %s in full play mode\n", autoRom.c_str());
+					romToLaunch = autoRom;
 					ret = launchGame(autoRom) == 1;
 				}
 			}
@@ -2514,7 +3183,8 @@ bool loadGameAtStart(int argc, char *argv[]){
 					}
 					if (!autoRom.empty()) {
 						LOG_INFO("Standalone DDPSDOJ auto-boot: launching %s in full play mode\n", autoRom.c_str());
-						ret = launchGame(autoRom) == 1;
+						romToLaunch = autoRom;
+					ret = launchGame(autoRom) == 1;
 					}
 				}
 			}
@@ -2551,7 +3221,7 @@ bool loadGameAtStart(int argc, char *argv[]){
 						ret = launchGame(aRom) == 1;
 						if (ret && !aState.empty()) {
 							if (dutil.fileExists(aState.c_str())) {
-								loadStateFromPath(aState.c_str());
+								gameMenu->statesSram.loadState(aState.c_str());
 							}
 						}
 					}
@@ -2607,11 +3277,17 @@ bool loadGameAtStart(int argc, char *argv[]){
 				}
 			}
 		}
+		}
 	#else 
 		if (argc > 1){
 			romToLaunch = argv[1];
 			LOG_DEBUG("argv[1]: %s\n", argv[1]);
-			ret = launchGame(argv[1]) == 1;
+			if (START_FROM_EXCEPTION.compare(romToLaunch) == 0){
+				LOG_DEBUG("Starting emulator from a previous exception");
+				g_start_from_exception = true;
+			} else {
+				ret = launchGame(argv[1]) == 1;
+			}
 		}
 	#endif	
 
@@ -2630,9 +3306,9 @@ inline void updateGame() {
     #ifndef NO_SRAM
 	const Uint32 currentTime = SDL_GetTicks();
     // Verificamos si ha pasado el intervalo desde el ultimo guardado
-    if (currentTime - lastSramSaved >= INTERVAL_SRAM_SAVE) {
-        saveSram(romPaths.sram.c_str());
-        lastSramSaved = currentTime;
+	if (currentTime - gameMenu->statesSram.saveContext.lastSramSaved >= INTERVAL_SRAM_SAVE) {
+        gameMenu->statesSram.saveSram(romPaths.sram.c_str());
+        gameMenu->statesSram.saveContext.lastSramSaved = currentTime;
     }
 	#endif
 	// retro_run hace todo: 
@@ -2640,28 +3316,12 @@ inline void updateGame() {
 	// 2. Calcula la logica del juego
 	// 3. Llama a audio_batch() -> (Aqui el audio bloquea si va muy rapido)
 	// 4. Llama a video_refresh() -> (Aqui se dibuja el frame y los FPS)
-	/* Ocupacion del anillo de audio del frontend.  Se calcula SIEMPRE, no solo
-	 * cuando el core registro `audio_status_cb` (Xenon64 no lo registra),
-	 * porque el vsync adaptativo la necesita como SENAL: es la unica que
-	 * distingue "el core no llega" cuando el periodo de frame SI se cumple.
-	 *
-	 * Ese caso es real y es el del hilo grafico asincrono de Xenon64: el video
-	 * va a 60 VI/s -o sea que `dtAvg` esta clavado en el objetivo y el criterio
-	 * de periodo no ve nada- y en cambio el audio sale al 70%, porque el
-	 * invitado no consigue su ranura para la tarea de audio.  Si el core
-	 * entrega menos audio del que el tiempo real consume, el anillo se seca:
-	 * eso se ve aqui y en ningun otro sitio del frontend. */
+	/* Estado del anillo de audio para el frameskip del core (si lo usa): Sync
+	 * se lo pasa por SET_AUDIO_BUFFER_STATUS_CALLBACK y decide si este frame se
+	 * recupera sin esperar.  Ver io/sync.h. */
 	{
-		const size_t cap  = gameMenu->g_audioBuffer.getCapacity();
-		const size_t fill = gameMenu->g_audioBuffer.getUsed();
-		const unsigned occupancy = cap ? (unsigned)(fill * 100 / cap) : 0;
-
-		if (cap)
-			gameMenu->sync->note_audio_ocupacion(occupancy);
-
-		// Notificar al core el estado del buffer de audio (para frameskip)
-		if (audio_status_cb)
-			audio_status_cb(true, occupancy, fill < cap / 4);
+		gameMenu->sync->beginGameFrame(gameMenu->g_audioBuffer.getUsed(),
+		                               gameMenu->g_audioBuffer.getCapacity());
 
 		/* La tasa real del dispositivo, que publica el hilo de audio cada 10 s.
 		 * Se saca aqui y no alli para no bloquear el callback en el fichero de
@@ -2687,49 +3347,14 @@ inline void updateGame() {
 				//	occupancy, gameMenu->g_audioRate.getBaseRatio());
 			}
 		}
-
-		/* La PANTALLA, contada por el hardware.  Ventana de 10 s por el mismo
-		 * motivo que la del audio: se buscan decimas de por ciento.
-		 *
-		 * `vbl/frame` es el dato que no se puede obtener de ninguna otra forma.
-		 * Con core y panel a 60 debe salir 1,00 clavado.  Con un core PAL a 50
-		 * en un panel a 60 debe salir 1,20 -alternando 1 y 2 en patron 5:6-,
-		 * porque 50 no divide a 60 y no hay swap interval entero que lo arregle.
-		 * Si en ese caso saliese 1,00, el Present no esta haciendo lo que creo y
-		 * hay que pararse ahi antes de seguir. */
-		//{
-		//	static DWORD        t0     = 0;
-		//	static unsigned int vb0    = 0;
-		//	static unsigned int miss0  = 0;
-		//	static unsigned int frames = 0;
-		//
-		//	unsigned int vb = 0, miss = 0;
-		//	const DWORD  ahora = GetTickCount();
-		//
-		//	SDL_XBOX_GetVBlankStats(&vb, &miss);
-		//	++frames;
-		//
-		//	if (t0 == 0 || vb == 0) {
-		//		/* vb == 0: plataforma sin reloj de hardware (Windows). */
-		//		t0 = ahora; vb0 = vb; miss0 = miss; frames = 0;
-		//	} else if (ahora - t0 >= 10000) {
-		//		const double seg = (double)(ahora - t0) / 1000.0;
-		//		const double hz  = (double)(vb - vb0) / seg;
-		//		const float  dec = SDL_XBOX_GetRefreshRate();
-		//
-		//		LOG_INFO("Sync: pantalla -> declarado %.4f Hz | contado %.4f Hz | desvio %+.3f%% | vbl/frame %.3f | perdidos %u\n",
-		//			dec, hz,
-		//			(dec > 0.0f) ? ((hz / (double)dec - 1.0) * 100.0) : 0.0,
-		//			frames ? ((double)(vb - vb0) / (double)frames) : 0.0,
-		//			miss - miss0);
-		//
-		//		t0 = ahora; vb0 = vb; miss0 = miss; frames = 0;
-		//	}
-		//}
 	}
 	retro_run();
+#if defined(_XBOX) && defined(SALVIA_GPU_VIDEO) && SALVIA_X360_DIRECT_FB
+	salvia_release_direct_framebuffer();
+#endif
+	gameMenu->drawLightgunCrosshair();
 
-	/* FASE 3: ancla la FASE del muestreo del DRC.  A partir de aqui, el primer
+	/* Ancla la FASE del muestreo del DRC.  A partir de aqui, el primer
 	 * lote de audio del frame siguiente recomputa el ratio, y los demas reusan
 	 * el ya calculado.  Sin esto el controlador se muestreaba una vez por LOTE
 	 * -varias veces por frame, con fase distinta cada vez- y eso mete ruido en
@@ -2762,94 +3387,24 @@ inline void updateGame() {
 	}
 }
 
-void salvia_state_progress(bool loading) {
-    gameMenu->showSystemMessage(loading ? "Loading state. Please wait..." :
-                                           "Saving state. Please wait...", 3000);
-    gameMenu->processFrontendEventsAfter();
-    salviaFlip(gameMenu->gameScreen);
-}
-
 void processFrontendEvents(){
-    pollSaveResult();
 	// Procesamos el teclado virtual de Xbox (si hay uno pendiente)
 	SOUtils::updateKeyboard();
-	
 	//Procesamos las hotkeys
 	HOTKEYS_LIST hotkey = gameMenu->joystick->findHotkey();
+#ifdef _XBOX
+	/* En el juego el overlay se bloquea despues de retro_run (ver runGameLoop).
+	 * Una hotkey o un guardado pendiente pintan en el antes, asi que en ese
+	 * frame se bloquea ya. */
+	if (hotkey != HK_MAX || gameMenu->statesSram.saveContext.action_postponed.cycles == 0)
 
-	if (action_postponed.cycles == 0){
-		saveState();
-		action_postponed.action = SAVE_NONE;
-		action_postponed.cycles = -1;
-	}
-
-	switch (hotkey) {
-		case HK_SAVESTATE:
-			#ifdef NO_SAVEGAMES
-				gameMenu->showLangSystemMessage("msg.filesave.forbidden", 3000);
-			#else
-				requestSaveState(g_currentSlot);
-			#endif
-			break;
-
-		case HK_LOADSTATE:
-			// loadState debe ejecutarse en el hilo principal		
-			#ifdef NO_SAVEGAMES
-				gameMenu->showLangSystemMessage("msg.filesave.forbidden", 3000);
-			#else
-				loadState();
-			#endif
-			break;
-
-		case HK_MAX:
-			// No hacemos nada para el valor limite
-			break;
-
-		case HK_SLOT_UP:
-			g_currentSlot = (g_currentSlot + 1) % MAX_SAVESTATES;
-			gameMenu->showSystemMessage(LanguageManager::instance()->get("msg.selectslot") + Constant::intToString(g_currentSlot), 2000);
-			break;
-
-		case HK_SLOT_DOWN:
-			g_currentSlot = (g_currentSlot - 1 < 0) ? MAX_SAVESTATES - 1 : g_currentSlot - 1;
-			gameMenu->showSystemMessage(LanguageManager::instance()->get("msg.selectslot") + Constant::intToString(g_currentSlot), 2000);
-			break;
-
-		// ─── Multi-disc (PSX M3U) ────────────────────────────────────────────
-		/*case HK_DISC_NEXT:
-			if (disk_control.get_num_images && disk_control.get_num_images() > 1) {
-				unsigned n   = disk_control.get_num_images();
-				unsigned cur = disk_control.get_image_index ? disk_control.get_image_index() : 0;
-				swapDisc((cur + 1) % n);
-			}
-			break;
-
-		case HK_DISC_PREV:
-			if (disk_control.get_num_images && disk_control.get_num_images() > 1) {
-				unsigned n   = disk_control.get_num_images();
-				unsigned cur = disk_control.get_image_index ? disk_control.get_image_index() : 0;
-				swapDisc(cur == 0 ? (n - 1) : (cur - 1));
-			}
-			break;
-
-		case HK_DISC_EJECT:
-			if (disk_control.set_eject_state && disk_control.get_eject_state) {
-				bool now = !disk_control.get_eject_state();
-				disk_control.set_eject_state(now);
-				gameMenu->showSystemMessage(now ? "Tray open" : "Tray closed", 1500);
-			}
-			break;
-		*/
-		default:
-			//LOG_DEBUG("Sending Hotkey %d\n", hotkey);
-			// Cualquier otro hotkey (ej. volumen, reset, menu) se delega al frontend
-			gameMenu->processFrontendEvents(hotkey);
-			break;
-	}
+#endif
+	gameMenu->processFrontendEvents(hotkey);
 }
 
 void closeResources() {
 	closeGame();
+	refresco50AlSalir();
 
 	/* Musica: parar el dispositivo ANTES de destruir el reproductor, o el
 	 * callback podria entrar a leer un anillo que ya no existe.  El destructor
@@ -2875,7 +3430,7 @@ void closeResources() {
         rotation_buffer_size = 0;
     }
 
-	deinitSaveSystem();
+	gameMenu->statesSram.deinitSaveSystem();
 	Launcher::unmountAll();
 	CurlClient curlClient;
 	curlClient.close();
@@ -2884,6 +3439,83 @@ void closeResources() {
 	delete listMenu;
 	delete gameMenu;
 	delete cfgLoader;
+	delete tileMap;
+}
+
+/**
+*  LogCrash — filter expression for __except.
+*
+*  GetExceptionInformation() is only valid in the filter expression,
+*  NOT in the __except handler body.  This function captures the
+*  exception record + context and writes them to "crash.log" before
+*  returning EXCEPTION_EXECUTE_HANDLER so the handler runs.
+*/
+static int LogCrash(DWORD code, EXCEPTION_POINTERS *ep) {
+#ifdef  _XBOX  
+	FILE *f = fopen("game:\\crash.log", "w");
+#else 
+	FILE *f = fopen("crash.log", "w");
+#endif
+	if (f) {
+		fprintf(f, "═══════════════════════════════════════\n");
+		fprintf(f, "  FATAL: Unhandled exception\n");
+		fprintf(f, "═══════════════════════════════════════\n");
+		fprintf(f, "  Emulator: %s\n", g_excp_emulator_path.c_str());
+		fprintf(f, "  rom:      %s\n", g_currentRompath.c_str());
+		fprintf(f, "  Code:     0x%08X\n", code);
+		if (ep && ep->ExceptionRecord) {
+			fprintf(f, "  Address:  %p\n", ep->ExceptionRecord->ExceptionAddress);
+			fprintf(f, "  Flags:    0x%X\n", ep->ExceptionRecord->ExceptionFlags);
+			if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+				DWORD op = (DWORD)ep->ExceptionRecord->ExceptionInformation[0];
+				void *fa = (void*)ep->ExceptionRecord->ExceptionInformation[1];
+				fprintf(f, "  Op:       %s\n", op == 0 ? "READ" : op == 1 ? "WRITE" : "DEP");
+				fprintf(f, "  Target:   %p\n", fa);
+			}
+		}
+		if (ep && ep->ContextRecord) {
+#ifdef _XBOX
+			fprintf(f, "  PC:       0x%08X\n", ep->ContextRecord->Iar);
+			fprintf(f, "  LR:       0x%08X\n", ep->ContextRecord->Lr);
+			fprintf(f, "  SP (Gpr1):0x%08X\n", ep->ContextRecord->Gpr1);
+#else
+			fprintf(f, "  EIP:      0x%08X\n", ep->ContextRecord->Eip);
+			fprintf(f, "  ESP:      0x%08X\n", ep->ContextRecord->Esp);
+			fprintf(f, "  EBP:      0x%08X\n", ep->ContextRecord->Ebp);
+#endif
+			fprintf(f, "  Call stack:\n");
+			int frame = 0;
+#ifdef _XBOX
+			DWORD base = (DWORD)GetModuleHandle(NULL);
+			DWORD *sp = (DWORD*)ep->ContextRecord->Gpr1;
+			while (sp && frame < 32) {
+				DWORD lr = 0;
+				__try {
+					lr = (DWORD)sp[2];
+					sp = (DWORD*)sp[0];
+				} __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+				if (!lr) continue;
+				fprintf(f, "    [%02d] 0x%08X (+0x%X)\n", frame, lr, lr - base);
+				frame++;
+			}
+#else
+			DWORD base = (DWORD)GetModuleHandle(NULL);
+			DWORD *ebp = (DWORD*)ep->ContextRecord->Ebp;
+			while (ebp && frame < 32) {
+				DWORD ret = 0;
+				__try {
+					ret = ebp[1];
+					ebp = (DWORD*)ebp[0];
+				} __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+				fprintf(f, "    [%02d] 0x%08X (+0x%X)\n", frame, ret, ret - base);
+				frame++;
+			}
+#endif
+		}
+		fprintf(f, "═══════════════════════════════════════\n");
+		fclose(f);
+	}
+	return EXCEPTION_EXECUTE_HANDLER;
 }
 
 static void __declspec(noinline) printAndDelay(){
@@ -2906,10 +3538,9 @@ static void __declspec(noinline) printAndDelay(){
  *  share a stack frame with C++ objects that have destructors.
  *  MSVC error C2712 forbids SEH __try in any function that requires
  *  C++ object unwinding. */
-static void __declspec(noinline) runGameLoop() {
-	//__try {
+static int __declspec(noinline) runGameLoopImpl() {
 		while (gameMenu->running) {
-#ifdef _XBOX
+			#ifdef _XBOX
             const bool stallWatch = SALVIA_FBNEO_DIAGNOSTICS && strcmp(EMU_LIB_NAME, "fbneo") == 0 &&
                 gameMenu->getEmuStatus() == EMU_STARTED;
             SalviaReviewTick stallMarks[5];
@@ -2923,6 +3554,7 @@ static void __declspec(noinline) runGameLoop() {
             }
 #endif
 			processFrontendEvents();
+			refresco50Tick();
 #ifdef _XBOX
 			salvia_cv1k_work_sample_frame = 0;
 			const bool reviewSample = SALVIA_FBNEO_DIAGNOSTICS && strcmp(EMU_LIB_NAME, "fbneo") == 0 &&
@@ -2934,6 +3566,7 @@ static void __declspec(noinline) runGameLoop() {
                 if (stallWatch) stallMarks[1] = now;
             }
 #endif
+
 
 			/* Musica de menu: aqui SOLO se abre o cierra el grifo.  El
 			 * decodificado corre en su propio hilo (IO_THREAD), porque cuando
@@ -2962,7 +3595,7 @@ static void __declspec(noinline) runGameLoop() {
 					static bool s_bench_state_loaded = false;
 					if (g_benchmark_target_frames > 0 && !s_bench_state_loaded && !g_benchmark_state.empty()) {
 						s_bench_state_loaded = true;
-						loadStateFromPath(g_benchmark_state.c_str());
+						gameMenu->statesSram.loadState(g_benchmark_state.c_str());
 					}
 #ifdef _XBOX
 					if (!s_autoplay_checked) {
@@ -2984,7 +3617,7 @@ static void __declspec(noinline) runGameLoop() {
 									if (start == -12912 && t > 12912) {
 										s_capture_after_frame = 12912;
 									} else if (start > 0 && start < t &&
-									    loadStateFromPath("game:\\mmpork-replay-12912.state")) {
+									    gameMenu->statesSram.loadState("game:\\mmpork-replay-12912.state").empty()) {
 										s_autoplay_frame = start;
 									} else {
 										s_autoplay_target = 0;
@@ -3018,24 +3651,13 @@ static void __declspec(noinline) runGameLoop() {
 #if defined(_XBOX) && SALVIA_FBNEO_DIAGNOSTICS
                     if (s_capture_after_frame && s_autoplay_frame == s_capture_after_frame) {
                         s_capture_after_frame = 0;
-                        const std::string oldPath = romPaths.savestate;
-                        const int oldSlot = g_currentSlot;
-                        romPaths.savestate = "game:\\mmpork-replay-12912.state";
-                        g_currentSlot = 0;
-                        const bool saved = saveState();
-                        g_currentSlot = oldSlot;
-                        romPaths.savestate = oldPath;
+                        const bool saved = gameMenu->statesSram.saveState("game:\\mmpork-replay-12912.state").empty();
                         if (!saved) {
                             s_autoplay_target = 0;
                             gameMenu->setEmuStatus(EMU_MENU_OVERLAY);
                         }
                     }
 #endif
-					/* Despues de updateGame para quedar ENCIMA de los contadores de
-					 * FPS/memoria: el solape es un rect pequeno que sigue al raton y
-					 * los contadores se redibujan cada frame, asi que lo peor que
-					 * puede pasar es un parpadeo de un frame en ellos. */
-					gameMenu->drawLightgunCrosshair();
 					if (g_benchmark_target_frames > 0) {
 						static int s_bench_frames = 0;
 						s_bench_frames++;
@@ -3072,16 +3694,15 @@ static void __declspec(noinline) runGameLoop() {
             }
 #endif
 
-			/* Se presenta en cuanto el frame esta listo y la espera del
-			 * limitador va DESPUES: asi la latencia de input es la minima.
-			 * (Probado el orden contrario -esperar y luego presentar- para
-			 * equiespaciar las presentaciones: sin diferencia apreciable ni con
-			 * vsync ni sin el, asi que no compensa la latencia de mas.) */
-			const double flipIni = Constant::getTicks();
-			salviaFlip(gameMenu->gameScreen);
-			const double flipEnd = Constant::getTicks();
-			gameMenu->sync->note_flip(flipEnd - flipIni);
-			gameMenu->sync->note_present(flipEnd);
+			/* Se presenta en cuanto el frame esta listo y la espera va DESPUES,
+			 * en Sync::endFrame: asi la latencia de entrada es la minima.  Esa
+			 * es la UNICA espera del frame (ver io/sync.h).  Sync decide ademas
+			 * si este frame se presenta: no los que el core no ha dibujado
+			 * (frameskip) ni los intermedios del avance rapido. */
+			const bool enJuego = gameMenu->getEmuStatus() == EMU_STARTED;
+			if (gameMenu->sync->shouldPresent(enJuego)) {
+				salviaFlip(gameMenu->gameScreen);
+			}
 #ifdef _XBOX
 			if (reviewSample || stallWatch) {
                 SalviaReviewTick now = salvia_review_clock();
@@ -3089,7 +3710,7 @@ static void __declspec(noinline) runGameLoop() {
                 if (stallWatch) stallMarks[3] = now;
             }
 #endif
-			gameMenu->sync->limit_fps(nextFrameTime, *gameMenu->current_sync, gameMenu->gameTicks);
+			gameMenu->sync->endFrame(enJuego, gameMenu->gameTicks);
 #ifdef _XBOX
             if (stallWatch && gameMenu->getEmuStatus() == EMU_STARTED) {
                 stallMarks[4] = salvia_review_clock();
@@ -3102,22 +3723,25 @@ static void __declspec(noinline) runGameLoop() {
 			}
 #endif
 		}
-	//} __except (EXCEPTION_EXECUTE_HANDLER) {
-	//	printAndDelay();
-	//	LOG_ERROR("FATAL: Unhandled exception");
-	//}
+	return 0;
 }
 
-/**
-*
-*/
-int main(int argc, char *argv[]) {
-	initPathAndLog(argv);
+static int __declspec(noinline) runGameLoop() {
+	__try {
+		return runGameLoopImpl();
+	} __except (LogCrash(GetExceptionCode(), GetExceptionInformation())) {
+		printAndDelay();
+		LOG_ERROR("runGameLoop: Unhandled exception");
+		return 1;
+	}
+	return 0;
+}
 
+void initObjects(int argc, char *argv[]){
 	/* Los shaders se descubren en assets\shaders ANTES de construir CfgLoader:
-	 * la configuracion guarda el shader por NOMBRE de preset y necesita
-	 * resolverlo a indice al cargar. Aqui solo se enumera y se parsea (no toca
-	 * D3D); la publicacion al backend de video ocurre en engine.cpp. */
+		* la configuracion guarda el shader por NOMBRE de preset y necesita
+		* resolverlo a indice al cargar. Aqui solo se enumera y se parsea (no toca
+		* D3D); la publicacion al backend de video ocurre en engine.cpp. */
 	ShaderRegistry::instance()->load();
 
 	cfgLoader = new CfgLoader();
@@ -3126,60 +3750,61 @@ int main(int argc, char *argv[]) {
 		#ifndef DEBUG_LOG
 		#define DEBUG_LOG
 		#endif
-        logger->errorLevel = L_DEBUG;
-    }
+		logger->errorLevel = L_DEBUG;
+	}
 
 	LOG_DEBUG("appdir: %s\n", Constant::getAppDir().c_str());
 	LOG_DEBUG("appexe: %s\n", Constant::getAppExecutable().c_str());
 	gameMenu = new GameMenu(cfgLoader);
 
 	/* Dispositivo de audio: se abre AQUI, una sola vez, a tasa fija, y ya no se
-	 * vuelve a abrir en toda la sesion (el ciclo SDL_OpenAudio/SDL_CloseAudio
-	 * cuelga libSDLx360 en la 360).  Cada core entrega a su tasa y AudioRateControl
-	 * la adapta.
-	 *
-	 * Tiene que ir despues de crear gameMenu: sdl_audio_callback lee
-	 * gameMenu->g_audioBuffer.  Se deja PAUSADO hasta que haya juego, que es el
-	 * mismo ciclo de siempre (closeGame pausa, initGameAudio reanuda). */
+		* vuelve a abrir en toda la sesion (el ciclo SDL_OpenAudio/SDL_CloseAudio
+		* cuelga libSDLx360 en la 360).  Cada core entrega a su tasa y AudioRateControl
+		* la adapta.
+		*
+		* Tiene que ir despues de crear gameMenu: sdl_audio_callback lee
+		* gameMenu->g_audioBuffer.  Se deja PAUSADO hasta que haya juego, que es el
+		* mismo ciclo de siempre (closeGame pausa, initGameAudio reanuda). */
 	init_sdl_audio(AUDIO_DEVICE_RATE);
 
 	/* Musica de menu.  Si carga, el dispositivo se queda SONANDO (antes se
-	 * pausaba hasta que hubiera juego); si no hay fichero o no decodifica, se
-	 * pausa como siempre y el frontend arranca igual: quedarse sin musica no
-	 * puede impedir usar el programa. */
+		* pausaba hasta que hubiera juego); si no hay fichero o no decodifica, se
+		* pausa como siempre y el frontend arranca igual: quedarse sin musica no
+		* puede impedir usar el programa. */
 	if (audio_opened) {
 		/* Pausado de partida: applyMenuMusic() lo reanuda si de verdad hay
-		 * cancion que poner. */
+			* cancion que poner. */
 		SDL_PauseAudio(1);
 
 		g_music = new MusicPlayer();
 		/* Volumen ANTES de cargar: load() calcula el destino de la rampa a
-		 * partir de el, asi que ponerlo despues dejaria la primera reproduccion
-		 * al 100% hasta el primer cambio de estado. */
+			* partir de el, asi que ponerlo despues dejaria la primera reproduccion
+			* al 100% hasta el primer cambio de estado. */
 		g_music->setVolume(cfgLoader->configMain[cfg::musicVolume].valueInt * 10);
 
 		/* La cancion la elige applyMenuMusic segun el core activo, con la
-		 * general como respaldo; ya no hay ruta fija en el codigo. */
+			* general como respaldo; ya no hay ruta fija en el codigo. */
 		applyMenuMusic();
 	}
 
 	/* El SoundFont NO se abre aqui: se abre cuando un core pide el interface
-	 * MIDI (ver RETRO_ENVIRONMENT_GET_MIDI_INTERFACE).  Un banco ocupa en RAM el
-	 * doble de lo que pesa el fichero, y los hay de 50 MB: no se van a reservar
-	 * para una sesion que a lo mejor solo toca la Master System. */
+		* MIDI (ver RETRO_ENVIRONMENT_GET_MIDI_INTERFACE).  Un banco ocupa en RAM el
+		* doble de lo que pesa el fichero, y los hay de 50 MB: no se van a reservar
+		* para una sesion que a lo mejor solo toca la Master System. */
 
 	listMenu = new ListMenu(gameMenu->overlay->w, gameMenu->overlay->h);
 	listMenu->setLayout(LAYBOXES, gameMenu->overlay->w, gameMenu->overlay->h);
-    tileMap.load(Constant::getAppDir() + Constant::getFileSep() + "assets" + Constant::getFileSep() + "art" + Constant::getFileSep() + "bricks2.png");
+	tileMap = new TileMap(9, 0, 16, 16);
+	tileMap->load(Constant::getAppDir() + Constant::getFileSep() + "assets" + Constant::getFileSep() + "art" + Constant::getFileSep() + "bricks2.png");
 	initializeMenus(*listMenu, *gameMenu, *cfgLoader);
 	
 	//Callback de environment
 	retro_set_environment(retro_environment);
 	//Registrar callback de video
-    retro_set_video_refresh(retro_video_refresh);
+	retro_set_video_refresh(retro_video_refresh);
 	//Registrar los callbacks de inputs
-    retro_set_input_poll(retro_input_poll);
-    retro_set_input_state(retro_input_state);
+	retro_set_input_poll(retro_input_poll);
+	retro_set_input_state(retro_input_state);
 	// Registrar los callbacks de audio
 	retro_set_audio_sample(retro_audio_sample);
 	retro_set_audio_sample_batch(retro_audio_sample_batch);
@@ -3190,15 +3815,46 @@ int main(int argc, char *argv[]) {
 
 	ConfigEmu *emu = cfgLoader->getCfgEmu();
 	gameMenu->keyb->setKeyboardLayout(emu->keyboard_type, gameMenu->overlay->w, gameMenu->overlay->h);
-	initSaveSystem();
+	gameMenu->statesSram.initSaveSystem();
 	CurlClient curlClient;
 	curlClient.init();
 
-	nextFrameTime = Constant::getTicks();
+	if (curlClient.getNetInitStat() == NET_NONE){
+		gameMenu->showLangSystemMessage("msg.network.none", 3000);
+	} else if (curlClient.getNetInitStat() == NET_ERROR_IP){
+		gameMenu->showLangSystemMessage("msg.network.noip", 3000);
+	} else if (curlClient.getNetInitStat() == NET_ERROR_WSA){
+		gameMenu->showLangSystemMessage("msg.network.wsa", 3000);
+	} else if (curlClient.getNetInitStat() == NET_ERROR_WINSOCK){
+		gameMenu->showLangSystemMessage("msg.network.winsock", 3000);
+	}
+
 	//Estado inicial del fondo HLSL: el constructor fija EMU_MENU directo,
 	//saltandose setEmuStatus, asi que lo sincronizamos aqui una vez.
 	gameMenu->applyMenuBackground();
-	runGameLoop();
+}
+
+// 1. Creamos una funcion intermedia que ejecute toda la logica de inicializacion de variables.
+// Esta funcion SI puede manejar objetos de C++, std::string, news, etc.
+void initFrontend(int argc, char *argv[]) {
+	initPathAndLog(argv);
+	initObjects(argc, argv);
+}
+
+/**
+*
+*/
+int main(int argc, char *argv[]) {
+	__try{
+		initFrontend(argc, argv);
+	} __except (LogCrash(GetExceptionCode(), GetExceptionInformation())) {
+		printAndDelay();
+		LOG_ERROR("init: Unhandled exception");
+		closeResources();
+		return 1;
+	}
+
+	int ret = runGameLoop();
 	closeResources();
-    return 0;
+    return ret;
 }

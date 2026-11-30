@@ -52,7 +52,7 @@ inline bool end(gzFile file) {
  * before any streamed load writes live emulator memory. Rewind the SAME open
  * file for loading, so replacing the slot cannot switch files between passes.
  * A second-pass device read failure is still an error, never reported success. */
-inline bool validate(gzFile file, size_t coreSize, uint32_t& raSize) {
+inline bool validate(gzFile file, size_t coreSize, uint32_t& raSize, bool bigEndianSize = false) {
     unsigned char scratch[65536];
     raSize = 0;
     size_t remaining = coreSize;
@@ -63,9 +63,15 @@ inline bool validate(gzFile file, size_t coreSize, uint32_t& raSize) {
     }
     int markerSize = gzread(file, scratch, 4);
     if (markerSize == 0) return end(file); // Legacy core-only state.
+    unsigned char sizeBytes[4];
     if (markerSize != 4 || memcmp(scratch, "RCHV", 4) != 0 ||
-        !read(file, &raSize, sizeof(raSize)) || raSize > MAX_RA_BYTES)
-        return false;
+        !read(file, sizeBytes, sizeof(sizeBytes))) return false;
+    if (bigEndianSize)
+        raSize = ((uint32_t)sizeBytes[0] << 24) | ((uint32_t)sizeBytes[1] << 16) |
+                 ((uint32_t)sizeBytes[2] << 8) | (uint32_t)sizeBytes[3];
+    else
+        memcpy(&raSize, sizeBytes, sizeof(raSize));
+    if (raSize > MAX_RA_BYTES) return false;
     remaining = raSize;
     while (remaining) {
         size_t n = remaining > sizeof(scratch) ? sizeof(scratch) : remaining;

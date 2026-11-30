@@ -27,7 +27,7 @@ int Engine::initEngine(CfgLoader* cfgLoader){
 
 	#ifdef WIN
 		// 1. Activar la precision de 1ms en el reloj de Windows.
-		// El limitador de frames (Sync::limit_fps) duerme el grueso de la espera
+		// El limitador por reloj de CPU (Sync::esperaCpu) duerme el grueso de la espera
 		// con SDL_Delay y solo clava el instante final con espera activa; con la
 		// granularidad por defecto (15.6 ms) el sleep se pasaria y el limitador
 		// tendria que gastar en espera activa TODO el frame.  No dependemos de
@@ -38,15 +38,15 @@ int Engine::initEngine(CfgLoader* cfgLoader){
 		// render lo hace nuestra capa D3D9 (no llamamos a SDL_Flip en PC).
 		SDL_putenv("SDL_VIDEODRIVER=windib");
 	#elif defined(_XBOX)
-		HANDLE currrentThread = GetCurrentThread();
-		SetThreadPriority(currrentThread, THREAD_PRIORITY_NORMAL);
+		//HANDLE currrentThread = GetCurrentThread();
+		//SetThreadPriority(currrentThread, THREAD_PRIORITY_NORMAL);
 		// Pinear el main thread (Salvia + retro_run + dynarec PSX del core libretro) a HW thread 0.
 		// Razones:
 		//  - SMT partner (HW thread 1) idle: pipeline del core fisico 0 enteramente para el dynarec.
 		//  - No comparte L1/L2 con SPU (HW thread 3), GPU helper (HW thread 4) ni IO/HTTP (HW thread 5).
 		//  - Salvia ya arranca en HW thread 0 por defecto; el pin solo garantiza que el
 		//    dispatcher no migre el thread bajo presion, no cambia el patron de ejecucion.
-		XSetThreadProcessor(currrentThread, CPU_THREAD);
+		//XSetThreadProcessor(currrentThread, CPU_THREAD);
 
 		video_width = cfgLoader->configMain[cfg::resolution_width].valueInt;   // 0 = Auto
 		video_height = cfgLoader->configMain[cfg::resolution_height].valueInt;
@@ -167,13 +167,13 @@ int Engine::initEngine(CfgLoader* cfgLoader){
 	//Actualizar overscan en windows y xbox
 	SDL_XBOX_SetOverscan(cfgLoader->configMain[cfg::overscan_x].valueInt, cfgLoader->configMain[cfg::overscan_y].valueInt);
 	SDL_WM_SetCaption("Salvia", NULL);
-	initFont();
+	initFont(cfgLoader->configMain[cfg::mainLang].valueStr);
 	joystick = new Joystick();
 	keyb = new t_keyboard();
 
-	int syncMode;
-	cfgLoader->configMain[cfg::syncMode].getPropValue(syncMode);
-	sync = new Sync(syncMode);
+	// Sync lee la sincronizacion efectiva de la configuracion en cada frame
+	// (override del core, menu) y corrige el ritmo del remuestreador de audio.
+	sync = new Sync(&cfgLoader->current_video_settings.sync_type, &g_audioRate);
 
 	initColors(overlay);
 	return 0;
@@ -211,11 +211,14 @@ void Engine::stopEngine(){
 	SDL_CloseAudio();
 }
 
-int Engine::initFont(){
+int Engine::initFont(const std::string& lang){
 	fonts = new Fonts();
 	//Establecemos 720 como la resolucion estandar, y en base a ella, escalamos la fuente
 	//dependiendo de la resolucion de la pantalla
-	fonts->initFonts((int)(BASE_FONT_HEIGHT * video_height / (float)720));
+	// Fuente de reserva para chino, japones y coreano, segun el idioma del menu
+	const std::string cjkFont = Constant::getAppDir() + "\\assets\\fonts\\" + Fonts::cjkFontFile(lang);
+	// Con el menu en chino, japones o coreano la fuente CJK se carga en memoria
+	fonts->initFonts((int)(BASE_FONT_HEIGHT * video_height / (float)720), cjkFont, Fonts::isCjkLang(lang));
 	return 0;
 }
 

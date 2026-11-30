@@ -235,6 +235,10 @@ void VI_UpdateScreen()
 #else // !__GX__
 	if (renderCpuFramebuffer || (RSP.DList == 0))
 	{
+		/* [Xbox360] [Mario Tennis] Se presenta desde el EFB, no desde la
+		 * mascara (hack_ziComoColor, FrameBuffer_EntraMascara). */
+		const BOOL enMascara = FrameBuffer_SaleMascara();
+
 		//Only render N64 framebuffer in RDRAM and not EFB
 		VI_GX_cleanUp();
 		VI_GX_renderCpuFramebuffer();
@@ -246,6 +250,8 @@ void VI_UpdateScreen()
 		GX_CopyDisp(VI.xfb[VI.which_fb], GX_TRUE);
 		GX_SetDrawSync(VI.which_fb);
 		RSP_ReiniciaOtherMode();	// [Xbox360] una vez por frame, en el swap
+		if (enMascara)
+			FrameBuffer_EntraMascara( gDP.colorImage.address, gDP.colorImage.size, gDP.colorImage.width );
 	}
 	else if (OGL.frameBufferTextures)
 	{
@@ -282,6 +288,11 @@ void VI_UpdateScreen()
 				gDP.colorImage.changed = FALSE;
 			}
 
+			/* [Xbox360] [Mario Tennis] La imagen se compone y se presenta en
+			 * el EFB: si el juego estaba en la mascara (hack_ziComoColor), se
+			 * sale DESPUES de guardarla y se vuelve a ella al final. */
+			const BOOL enMascara = FrameBuffer_SaleMascara();
+
 			FrameBuffer_RenderBuffer( *REG.VI_ORIGIN );
 
 			//Draw DEBUG to screen
@@ -304,7 +315,10 @@ void VI_UpdateScreen()
 			RSP_ReiniciaOtherMode();	// [Xbox360] una vez por frame, en el swap
 
 			//Restore current EFB
-			FrameBuffer_RestoreBuffer( gDP.colorImage.address, gDP.colorImage.size, gDP.colorImage.width );
+			/* [Xbox360] [Mario Tennis] La mascara no se ha tocado: se vuelve a
+			 * su destino en vez de repintarla en el EFB. */
+			if (!enMascara || !FrameBuffer_EntraMascara( gDP.colorImage.address, gDP.colorImage.size, gDP.colorImage.width ))
+				FrameBuffer_RestoreBuffer( gDP.colorImage.address, gDP.colorImage.size, gDP.colorImage.width );
 
 			gDP.colorImage.changed = FALSE;
 			VI.lastOrigin = *REG.VI_ORIGIN;
@@ -625,6 +639,7 @@ void VI_GX_renderCpuFramebuffer()
 			src3 += 8; w4 = *(u32*)src3; w5 = *(u32*)(src3 + 4);
 			src4 += 8; w6 = *(u32*)src4; w7 = *(u32*)(src4 + 4);
 
+#ifdef _BIG_ENDIAN
 			w0 = ((w0 >> 1) | (w0 << 31)) | 0x80008000u;
 			w1 = ((w1 >> 1) | (w1 << 31)) | 0x80008000u;
 			w2 = ((w2 >> 1) | (w2 << 31)) | 0x80008000u;
@@ -633,6 +648,22 @@ void VI_GX_renderCpuFramebuffer()
 			w5 = ((w5 >> 1) | (w5 << 31)) | 0x80008000u;
 			w6 = ((w6 >> 1) | (w6 << 31)) | 0x80008000u;
 			w7 = ((w7 >> 1) | (w7 << 31)) | 0x80008000u;
+#else
+			/* [Windows, 2026-10-26] Cada u32 son dos texels RGB5A3 (p0 << 16 |
+			 * p1) y el shim los lee como u16 del anfitrion (GXD3D_TEXEL16): en
+			 * little-endian el primero en memoria es la mitad BAJA, asi que
+			 * las mitades se intercambian.  Rotar 1 y luego 16 es rotar 17; la
+			 * mascara es simetrica.  Las palabras de la RDRAM ya vienen con su
+			 * valor (orden del anfitrion), no hacen falta mas cambios. */
+			w0 = ((w0 >> 17) | (w0 << 15)) | 0x80008000u;
+			w1 = ((w1 >> 17) | (w1 << 15)) | 0x80008000u;
+			w2 = ((w2 >> 17) | (w2 << 15)) | 0x80008000u;
+			w3 = ((w3 >> 17) | (w3 << 15)) | 0x80008000u;
+			w4 = ((w4 >> 17) | (w4 << 15)) | 0x80008000u;
+			w5 = ((w5 >> 17) | (w5 << 15)) | 0x80008000u;
+			w6 = ((w6 >> 17) | (w6 << 15)) | 0x80008000u;
+			w7 = ((w7 >> 17) | (w7 << 15)) | 0x80008000u;
+#endif
 
 			wgPipe->U32 = w0; wgPipe->U32 = w1;
 			wgPipe->U32 = w2; wgPipe->U32 = w3;
@@ -807,8 +838,15 @@ static void VI_GX_copiaDesdeRDRAM( u32 inicio, BOOL vaciar )
 					const u32 w1 = _viCfbAlfa( src[1] );
 					if (w0 | w1)
 						hayAlgo = TRUE;
+#ifdef _BIG_ENDIAN
 					*dst++ = w0;
 					*dst++ = w1;
+#else
+					/* [Windows] Dos texels por u32: en little-endian el primero
+					 * en memoria es la mitad baja (ver VI_GX_renderCpuFramebuffer). */
+					*dst++ = (w0 << 16) | (w0 >> 16);
+					*dst++ = (w1 << 16) | (w1 >> 16);
+#endif
 				}
 	}
 

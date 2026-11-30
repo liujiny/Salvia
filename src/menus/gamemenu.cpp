@@ -14,6 +14,7 @@
 #include "unzip/unziptool.h"
 #include "rhash/md5.h" // To generate a filename hash
 #include <video/shaderpreset.h>
+#include <io/progress_bar.h>
 
 /* Definida en salvia.cpp devuelve los descriptores de memoria que el core
  * envio via RETRO_ENVIRONMENT_SET_MEMORY_MAPS (ej. HRAM en Game Boy). */
@@ -76,6 +77,7 @@ GameMenu::GameMenu(CfgLoader *cfgLoader) : m_csInited(false)
 	if (!joystick->init_all_joysticks()){
 		configButtonsJOY();
 	}
+	joystick->loadRetroJoyIni();
 
 	configMenus = new GestorMenus(overlay->w, overlay->h);
 	configMenus->inicializar(cfgLoader, joystick);
@@ -89,7 +91,6 @@ GameMenu::GameMenu(CfgLoader *cfgLoader) : m_csInited(false)
 	this->current_integer_scale_type = &getCfgLoader()->configMain[cfg::scaleIntMode].getIntRef();
 	this->current_shader = &getCfgLoader()->configMain[cfg::shaderMode].getIntRef();
 	this->mustUpdateFps = &getCfgLoader()->configMain[cfg::showFps].getBoolRef();
-	this->current_fast_forward = false;
 	processConfigChanges();
 
 	if (cfgLoader->appliedFileParmsCore.empty()){
@@ -987,7 +988,7 @@ void GameMenu::drawFilters(ListMenu &listMenu){
 		if (filterAlphaRec != NULL){
 			SDL_FreeSurface(filterAlphaRec);
 		}
-		Constant::createRectAlphaFilled(filterAlphaRec, rectElem, overlay->format, clBkgMenu, true);
+		Image::createRectAlphaFilled(filterAlphaRec, rectElem, overlay->format, clBkgMenu, true);
 	}
 
 	JFY_TYPE justifyCenter(JFY_CENTER, w);
@@ -1008,7 +1009,7 @@ void GameMenu::drawFilters(ListMenu &listMenu){
 			lineTextColor = white;
 		}
 
-		SDL_Rect dimLeft = Fonts::drawTextTransparent(overlay, fontbig, opciones[i]->titulo.c_str(), x, y + i * (face_h_big + 3), lineTextColor, 0);
+		SDL_Rect dimLeft = Fonts::drawTextTransparent(overlay, fontbig, opciones[i]->titulo.getStr().c_str(), x, y + i * (face_h_big + 3), lineTextColor, 0);
 		const int leftTxtDim = dimLeft.w + 3;
 		JFY_TYPE justifyHelper(JFY_RIGHT, w - leftTxtDim);
 
@@ -1348,7 +1349,7 @@ FILE_STATUS GameMenu::listableZip(ListMenu &listMenu, FILE_NAVIGATION nav){
 			if (ret != FS_ZIP_FILE_EXTRACTED){
 				//Error Extract the file trying to remove some special characters
 				LOG_ERROR("Error extracting %s Trying to delete special chars...", extractionPath.c_str());
-				extractionPath = Constant::getTmpDir() + Constant::getFileSep() + Constant::checkPath(internalPath);
+				extractionPath = Constant::getTmpDir() + Constant::getFileSep() + dir.getFileName(Constant::checkPath(internalPath));
 				ret = extractFileFromZip(internalPath, extractionPath, zb, listMenu);
 			}
 
@@ -1605,6 +1606,44 @@ bool GameMenu::updateFps(){
 }
 
 void GameMenu::processFrontendEvents(HOTKEYS_LIST hotkey){
+
+	//Actions to be processed or post-processed from a thread
+	//First, check if the save should be made effective
+	if (statesSram.saveContext.action_postponed.cycles == 0){
+		std::string msg = statesSram.saveState();
+		statesSram.saveContext.action_postponed.action = SAVE_NONE;
+		statesSram.saveContext.action_postponed.cycles = -1;
+
+		if (!msg.empty())
+			showSystemMessage(msg, 3000);
+	}
+
+	/* Lo que publica el hilo de guardado, copiado con el mutex: el hilo escribe
+	 * esos std::string desde otro hilo y leerlos sin el (como se hacia con
+	 * savingMessage en cada frame) es una carrera que puede corromperlos.  Se
+	 * copia dentro y se usa fuera, para no tener el mutex mientras se pinta. */
+	std::string toast, guardando;
+	float progresoGuardado;
+	bool capturaGuardada;
+	SDL_mutexP(statesSram.saveContext.g_saveQueue.saveMutex);
+	toast.swap(statesSram.saveContext.g_saveQueue.toastMessage);   //se la lleva y la deja vacia
+	capturaGuardada  = statesSram.saveContext.g_saveQueue.screenshotSaved;
+	statesSram.saveContext.g_saveQueue.screenshotSaved = false;
+	guardando        = statesSram.saveContext.g_saveQueue.savingMessage;
+	progresoGuardado = statesSram.saveContext.g_saveQueue.savingProgress;
+	SDL_mutexV(statesSram.saveContext.g_saveQueue.saveMutex);
+
+	//Second, check if there is some save message from the thread
+	if (!toast.empty())
+		showSystemMessage(toast, 3000);
+
+	//Thirdly, check if there is an screenshot saved
+	if (capturaGuardada)
+		configMenus->poblarPartidasGuardadas(getCfgLoader(), romPaths.rompath);
+
+	//Finaly, show a savestate progress message
+	showProgressMessage(guardando, progresoGuardado, 3000);
+
 	// Procesamos hotkeys
 	processHotkeys(hotkey);
 }
@@ -1645,7 +1684,8 @@ void GameMenu::processHotkeys(HOTKEYS_LIST hotkey){
 
 	std::string msgShader;
 	ConfigEmu *emu = getCfgLoader()->getCfgEmu();
-	static int lastSync = *current_sync;
+
+	std::string msg;
 
 	switch (hotkey){
 		case HK_RATIO:
@@ -1687,7 +1727,7 @@ void GameMenu::processHotkeys(HOTKEYS_LIST hotkey){
 					XBOX_SelectEffect(next);
 					/* Mantener sincronizado el ultimo valor aplicado: si no,
 					 * checkDisplayOptions creeria que sigue el anterior. */
-					current_video_settings.filter = next;
+					cfgLoader->current_video_settings.filter = next;
 
 					msgShader = LanguageManager::instance()->get("msg.filter") + " "
 						+ shaders->displayName(next);
@@ -1763,7 +1803,8 @@ void GameMenu::processHotkeys(HOTKEYS_LIST hotkey){
 			}
 
 			if (getEmuStatus() == EMU_MENU_OVERLAY && overlay){
-				bg_screenshot = clonarPantalla(gameScreen, 180);
+				clonarPantallaOrTextura(gameScreen, 180);
+				
 				//Si hay mensajes de logros en curso, mostramos el menu de logros
 				if (!messagesAchievement.empty() && messagesAchievement.get_at(0)->type == ACH_UNLOCKED){
 					configMenus->setAchievementsAsSelected();
@@ -1794,27 +1835,61 @@ void GameMenu::processHotkeys(HOTKEYS_LIST hotkey){
 					showLangSystemMessage("msg.fastfoward.speed.wrong", 3000);
 					break;
 				}
-				const float originalFps = (float)getAvInfo().timing.fps;
-				current_fast_forward = !current_fast_forward;
-				/* Por Sync y no con SDL_XBOX_SetVSync directo: el vsync tiene
-				 * ahora un segundo dueno (el adaptativo de limit_fps) y dos
-				 * duenos del mismo bit se pelean -el adaptativo lo volveria a
-				 * encender a mitad de un avance rapido-.  Mientras el avance
-				 * rapido lo tenga tomado, el adaptativo queda inerte. */
-				sync->set_vsync_permitido(!current_fast_forward);
-				if (current_fast_forward){
-					sync->init_fps_counter(originalFps * speed);
-					lastSync = *current_sync;
-					*current_sync = SYNC_TO_VIDEO;
+				/* El avance rapido es de Sync: mismo reloj de vblanks con varios
+				 * frames por cada uno que se presenta, sin tocar la sincronizacion
+				 * elegida, que vuelve sola al salir. */
+				if (!sync->isFastForward()){
+					sync->setFastForward(true, speed);
 					showSystemMessage(Constant::string_format(LanguageManager::instance()->get("msg.fastfoward.speed"), speed * 100), 3000);
 				} else {
-					sync->init_fps_counter(originalFps);
-					*current_sync = lastSync;
+					sync->setFastForward(false, 1.0f);
 					showLangSystemMessage("msg.fastfoward.reset", 3000);
 				}
 			} else {
 				showLangSystemMessage("msg.fastfoward.hardcore", 3000);
 			}
+			break;
+
+		case HK_SAVESTATE:
+			#ifdef NO_SAVEGAMES
+				showLangSystemMessage("msg.filesave.forbidden", 3000);
+			#else
+				SDL_mutexP(statesSram.saveContext.g_saveQueue.saveMutex);
+				if (statesSram.saveContext.g_saveQueue.action == SAVE_STATE){
+					LOG_ERROR("Savestate pending. Aborting new savestate...");
+					SDL_mutexV(statesSram.saveContext.g_saveQueue.saveMutex);
+					break;
+				}
+				SDL_mutexV(statesSram.saveContext.g_saveQueue.saveMutex);
+
+				statesSram.saveContext.action_postponed.cycles = 1;
+				statesSram.saveContext.action_postponed.action = SAVE_STATE;
+			#endif
+			break;
+
+		case HK_LOADSTATE:
+			// loadState debe ejecutarse en el hilo principal		
+			#ifdef NO_SAVEGAMES
+				showLangSystemMessage("msg.filesave.forbidden", 3000);
+			#else
+				msg = statesSram.loadState();
+				if (!msg.empty())
+					showSystemMessage(msg, 3000);
+			#endif
+			break;
+
+		case HK_MAX:
+			// No hacemos nada para el valor limite
+			break;
+
+		case HK_SLOT_UP:
+			statesSram.saveContext.g_currentSlot = (statesSram.saveContext.g_currentSlot + 1) % MAX_SAVESTATES;
+			showSystemMessage(LanguageManager::instance()->get("msg.selectslot") + Constant::intToString(statesSram.saveContext.g_currentSlot), 2000);
+			break;
+
+		case HK_SLOT_DOWN:
+			statesSram.saveContext.g_currentSlot = (statesSram.saveContext.g_currentSlot - 1 < 0) ? MAX_SAVESTATES - 1 : statesSram.saveContext.g_currentSlot - 1;
+			showSystemMessage(LanguageManager::instance()->get("msg.selectslot") + Constant::intToString(statesSram.saveContext.g_currentSlot), 2000);
 			break;
 	}
 }
@@ -1911,12 +1986,44 @@ SDL_Surface* GameMenu::clonarPantalla(SDL_Surface* src, int transparency) {
 		//copia = SDL_DisplayFormat(tmp);
 		SDL_FreeSurface(tmp);
 	}
-	
 	// Imagen plana sin transparencias
 	if (copia) {
 		SDL_SetAlpha(copia, SDL_RLEACCEL, 0xFF);
 	}
     return copia;
+}
+
+/** Necesitamos clonar la pantalla de texturas D3D */
+void GameMenu::clonarPantallaOrTextura(SDL_Surface* src, int transparency) {
+	int widthTex, heightTex;
+	if (SDL_XBOX_hasExternalGameTexture(&widthTex, &heightTex)) {
+		LOG_DEBUG("Has external game texture");
+		const std::size_t total = (std::size_t)widthTex * heightTex * 4;
+		uint8_t *shot = new uint8_t[total];
+
+		if (SDL_XBOX_CaptureGameTexture(shot, (int)widthTex, (int)heightTex)) {
+			SDL_Surface *tmp = SDL_CreateRGBSurfaceFrom(
+				shot,
+				widthTex,
+				heightTex,
+				32,                 // bits por pixel
+				widthTex * 4,       // pitch
+				0x00FF0000,         // R
+				0x0000FF00,         // G
+				0x000000FF,         // B
+				0xFF000000          // A
+			);
+			if (tmp) {
+				bg_screenshot = clonarPantalla(tmp, transparency);
+				SDL_FreeSurface(tmp);
+			} else {
+				LOG_ERROR("SDL_CreateRGBSurfaceFrom failed: %s", SDL_GetError());
+			}
+		}
+		delete [] shot;
+	} else {
+		bg_screenshot = clonarPantalla(src, transparency);
+	}
 }
 
 void GameMenu::selectScalerMode(int mode){
@@ -2039,15 +2146,81 @@ void GameMenu::showSystemMessage(std::string text, uint32_t duration) {
     msg.ticks = SDL_GetTicks();
     
     std::string newText = Fonts::recortarAlTamanyo(text, this->overlay->w);
-	msg.cache = Fonts::renderUtf8Blended(Fonts::getFont(Fonts::FONTBIG), newText.c_str(), Constant::colors[clWhite].sdlColor);
+	SDL_Surface *line = Fonts::renderUtf8Blended(Fonts::getFont(Fonts::FONTBIG), newText.c_str(), Constant::colors[clWhite].sdlColor);
+
+	if (line == NULL)
+		return;
+
+	const int gap = 4;
+	msg.cache = SDL_CreateRGBSurface(SDL_SWSURFACE, line->w + gap, line->h + gap, 
+															overlay->format->BitsPerPixel,
+															overlay->format->Rmask, 
+															overlay->format->Gmask, 
+															overlay->format->Bmask, 
+															overlay->format->Amask);
+	if (!CfgLoader::configMain[cfg::smoothFonts].valueBool)
+		SDL_FillRect(msg.cache, NULL, Constant::colors[clPaleBlue].color);
+	else {
+		roundedBoxRGBA(msg.cache, 0, 0, msg.cache->w, msg.cache->h, 4, 
+			Constant::colors[clPaleBlue].sdlColor.r,
+			Constant::colors[clPaleBlue].sdlColor.g,
+			Constant::colors[clPaleBlue].sdlColor.b,
+			0xC0);
+	}
     
     if (msg.cache) {
-        msg.rect.x = 0;
+        msg.rect.x = 5;
         // La posicion Y se calculara dinamicamente al dibujar para que se apilen
-        msg.rect.w = msg.cache->w + 2;
-        msg.rect.h = face_h_big + 4;
+        msg.rect.w = msg.cache->w + gap;
+        msg.rect.h = face_h_big + gap;
+		if (!CfgLoader::configMain[cfg::smoothFonts].valueBool){
+			SDL_Rect rect = {gap / 2, gap / 2, 0, 0};
+			SDL_BlitSurface(line, NULL, msg.cache, &rect);
+		} else {
+			Image::blendSurfaceOver(line, msg.cache, gap / 2, gap / 2);
+		}
+		SDL_SetAlpha(msg.cache, SDL_RLEACCEL, 0xFF);
         messages.push_back(msg);
     }
+	SDL_FreeSurface(line);
+}
+
+void GameMenu::showProgressMessage(std::string text, float progress, uint32_t duration){
+	static std::string lastText;
+	static SDL_Rect rectBadge = {0, 0, 0, 0};
+	static SDL_Surface *srfMsg = NULL;
+	static SDL_Surface *surfaceToScreen = NULL;
+
+	
+	if (text.empty() && !lastText.empty()){
+		clearOverlayRect(rectBadge); 
+		rectBadge.y = 0;
+		lastText = text;
+	} else if (!text.empty()){
+		if (text != lastText){
+			if (srfMsg != NULL) SDL_FreeSurface(srfMsg);
+			if (surfaceToScreen != NULL) SDL_FreeSurface(surfaceToScreen);
+
+			srfMsg = Fonts::renderUtf8Blended(Fonts::getFont(Fonts::FONTBIG), text.c_str(), Constant::colors[clWhite].sdlColor);
+			surfaceToScreen = SDL_CreateRGBSurface(SDL_SWSURFACE, srfMsg->w, srfMsg->h, 
+																overlay->format->BitsPerPixel,
+																overlay->format->Rmask, 
+																overlay->format->Gmask, 
+																overlay->format->Bmask, 
+																overlay->format->Amask);
+			SDL_SetAlpha(surfaceToScreen, SDL_RLEACCEL, 0xFF);
+			rectBadge.y = this->overlay->h - srfMsg->h - MSG_GAP_Y;
+		}
+
+		if (srfMsg != NULL && surfaceToScreen != NULL){
+			SDL_Rect rectProgress = {0, 0, (Uint16)(srfMsg->w * progress), srfMsg->h};
+			SDL_FillRect(surfaceToScreen, NULL, Constant::colors[clBlack].color);
+			SDL_FillRect(surfaceToScreen, &rectProgress, Constant::colors[clBkgMenuDarker].color);
+			SDL_BlitSurface(srfMsg, NULL, surfaceToScreen, NULL);
+			SDL_BlitSurface(surfaceToScreen, NULL, overlay, &rectBadge);
+		}
+		lastText = text;
+	}
 }
 
 void GameMenu::renderTrackers() {
@@ -2153,8 +2326,6 @@ inline void GameMenu::handleMessageQueue(uint32_t currentTicks) {
 void GameMenu::clearLastAchievementArea() {
     // Solo limpiamos si el area tiene dimensiones validas
 	if (achievement_surface.lastPos.w > 0 && achievement_surface.lastPos.h > 0) {
-        // Pintamos un rectungulo del color de fondo (uBkgColor) 
-        // sobre el area que ocupaba el ultimo logro
 		clearOverlayRect(achievement_surface.lastPos);
     }
 
@@ -2208,7 +2379,7 @@ void GameMenu::showAchievementMessage(const std::string &line1Str, const std::st
 		//Limpiamos el espacio ocupado por la superficie anterior
 		clearLastAchievementArea();
 		achievement_surface.lastPos = achievement_surface.pos;
-		//La creamos de nuevo
+		//La creamos de nuevo (superficie intermedia para blits posteriores)
 		achievement_surface.srf = SDL_CreateRGBSurface(SDL_SWSURFACE, achievement_surface.pos.w, achievement_surface.pos.h, 
 															overlay->format->BitsPerPixel,
 															overlay->format->Rmask, 
@@ -2219,28 +2390,35 @@ void GameMenu::showAchievementMessage(const std::string &line1Str, const std::st
 		if (achievement_surface.srf == NULL)
 			return;
 
-		SDL_FillRect(achievement_surface.srf, NULL, Constant::colors[clPaleBlue].color);
-		SDL_SetAlpha(achievement_surface.srf, SDL_RLEACCEL, 0xFF);
+		// Fondo semitransparente: el alpha va escrito en los propios píxeles.
+		// El overlay es una textura ARGB que D3D compone sobre el juego usando
+		// su canal alpha (D3DBLEND_SRCALPHA/INVSRCALPHA), así que un píxel con
+		// alpha 0xC0 se ve al ~75 % de opacidad sobre el juego.
+		Uint32 bkg = SDL_MapRGBA(achievement_surface.srf->format,
+								 Constant::colors[clPaleBlue].sdlColor.r,
+								 Constant::colors[clPaleBlue].sdlColor.g,
+								 Constant::colors[clPaleBlue].sdlColor.b,
+								 0xC0);   // 0xC0 ≈ 75 % opaco
+		SDL_FillRect(achievement_surface.srf, NULL, bkg);
 
-		SDL_Rect txtRect = {badgeW + badgePad * 2, 0, line1->w, line_height};
-		SDL_BlitSurface(line1, NULL, achievement_surface.srf, &txtRect);
-
-		txtRect.y = line_height;
-		txtRect.w = line2->w;
-		SDL_BlitSurface(line2, NULL, achievement_surface.srf, &txtRect);
-
-		txtRect.y = line_height * 2;
-		txtRect.w = line3->w;
-		SDL_BlitSurface(line3, NULL, achievement_surface.srf, &txtRect);
+		/* Mezclamos texto y badge nosotros mismos para que queden opacos:
+		 * SDL_BlitSurface conservaria el alfa 0xC0 del fondo. */
+		Image::blendSurfaceOver(line1, achievement_surface.srf, badgeW + badgePad * 2, 0);
+		Image::blendSurfaceOver(line2, achievement_surface.srf, badgeW + badgePad * 2, line_height);
+		Image::blendSurfaceOver(line3, achievement_surface.srf, badgeW + badgePad * 2, line_height * 2);
 	
 		SDL_FreeSurface(line1);
 		SDL_FreeSurface(line2);
 		SDL_FreeSurface(line3);
 
 		if (badge != NULL){
-			SDL_Rect rectBadge = {badgePad, badgePad, 0, 0};
-			SDL_BlitSurface(badge, NULL, achievement_surface.srf, &rectBadge);
+			Image::blendSurfaceOver(badge, achievement_surface.srf, badgePad, badgePad);
 		}
+
+		// Copia directa (sin SDL_SRCALPHA): el blit debe copiar también el canal
+		// alpha de la superficie al overlay. Si se usara blending, SDL compondría
+		// contra el overlay (que está a alpha 0) y el cartel quedaría invisible.
+		SDL_SetAlpha(achievement_surface.srf, SDL_RLEACCEL, 0xFF);
 	}
 
 	if (achievement_surface.srf != NULL){
@@ -2282,27 +2460,16 @@ void GameMenu::processMessages() {
 
     if (messages.empty()) return;
 
-    // 3. CALCULO DE POSICIONES Y DIBUJO
-    static int line_height = face_h_big + 4;
-    int currentY = this->overlay->h - line_height;
-
+	const int gapY = 3;
     // Usamos referencia directa en el bucle para mayor seguridad que el puntero mData
     for (int i = (int)messages.size() - 1; i >= 0; --i) {
         Message &m = messages[i];
-        
-        // Actualizamos la nueva posicion
-        m.rect.x = 0;
-        m.rect.y = (Sint16)currentY;
-
         if (m.cache) {
-            m.rect.w = (Uint16)m.cache->w;
-            m.rect.h = (Uint16)m.cache->h;
-            
-            // Dibujamos fondo y texto
-            SDL_FillRect(overlay, &m.rect, Constant::colors[clBackground].color);
+			//Calculo de la coordenada y para que se apilen los mensajes
+			m.rect.y = this->overlay->h - (m.rect.h + gapY) * (i + 1);
+            // Dibujamos texto
             SDL_BlitSurface(m.cache, NULL, this->overlay, &m.rect);
         }
-        currentY -= line_height;
     }
 }
 
@@ -2337,22 +2504,7 @@ void GameMenu::setRomPaths(std::string rp){
 	romPaths.cht = cheatsDir + Constant::getFileSep() + dir.getFileNameNoExt(rp) + ".cht";
 
 	//Loading the joystick configuration if exists
-	std::string ruta = dir.getFolder(rp) + Constant::getFileSep() + dir.getFileNameNoExt(rp) + CFG_JOY_EXT;
-
-	std::string coreDefaultsPath = Constant::getAppDir() + std::string(Constant::tempFileSep) + "config"
-		+ std::string(Constant::tempFileSep) + PREFIX_DEFAULTS + coreName + CFG_JOY_EXT;
-
-	if (dir.fileExists(ruta.c_str())){
-		//Primero comprobamos si existe el fichero de configuracion del joystick en la ruta del juego
-		joystick->loadButtonsRetro(ruta);
-	} else if (dir.fileExists(coreDefaultsPath.c_str())){
-		//Comprobamos si existe en la ruta de configuracion del core
-		joystick->loadButtonsRetro(coreDefaultsPath);
-	} else {
-		//Finalmente y en ultima instancia, comprobamos si existe en la ruta del .ini y lo cargamos
-		std::string rutaIni = Constant::getAppDir() + Constant::getFileSep() + RETROPAD_INI;
-		joystick->loadButtonsRetro(rutaIni);
-	}
+ 	this->joystick->loadRetroJoyIni();
 }
 
 std::string GameMenu::getSramPath(){
@@ -2798,8 +2950,8 @@ void GameMenu::drawKeyboard(TTF_Font* font, t_keyboard& keyb){
 		SDL_FreeSurface(rawSurface);
 #endif
     }
-
-    // 2. VOLCADO ULTRA RAPIDO DEL TECLADO BASE
+    
+	//Drawing the keyboard
 	SDL_Rect rect = { keyb.iniX, keyb.iniY, totalKeyboardW, totalKeyboardH};
     SDL_BlitSurface(keyb.keyboardSurface, nullptr, this->overlay, &rect);
 	
@@ -2834,43 +2986,78 @@ void GameMenu::checkDisplayOptions(){
 	// Overriding the shader mode if the core has specified something greater than 0. 
 	// 0 is actually -1 in the cfg file which represents "Auto"
 	const int currentShader = cfgEmu->shaderMode > 0 ? cfgEmu->shaderMode - 1 : *this->current_shader;
-	if (current_video_settings.filter != currentShader){
+	if (cfgLoader->current_video_settings.filter != currentShader){
 		XBOX_SelectEffect(currentShader);
-		current_video_settings.filter = currentShader;
+		cfgLoader->current_video_settings.filter = currentShader;
 	}
 
 	// Overriding the integer scale if the core has specified something greater than 0. 
 	// 0 is actually -1 in the cfg file which represents "Auto"
 	const bool currentIntegerScale = cfgEmu->integerScale > 0 ? (cfgEmu->integerScale - 1) == 1 : *this->current_integer_scale;
-	if (current_video_settings.integer_scale != currentIntegerScale){
+	if (cfgLoader->current_video_settings.integer_scale != currentIntegerScale){
 		SDL_XBOX_SetDisplayFullscreen(currentIntegerScale == false);
-		current_video_settings.integer_scale = currentIntegerScale;
+		cfgLoader->current_video_settings.integer_scale = currentIntegerScale;
 	}
 
 	// Overriding the integer scale type if the core has specified something greater than 0. 
 	// 0 is actually -1 in the cfg file which represents "Auto"
 	const int currentIntegerScaleType = cfgEmu->scaleIntMode > 0 ? cfgEmu->scaleIntMode - 1 : *this->current_integer_scale_type;
-	if (current_video_settings.integer_scale_type != currentIntegerScaleType){
+	if (cfgLoader->current_video_settings.integer_scale_type != currentIntegerScaleType){
 		SDL_XBOX_SetDisplayOverflow(currentIntegerScaleType);
-		current_video_settings.integer_scale_type = currentIntegerScaleType;
+		cfgLoader->current_video_settings.integer_scale_type = currentIntegerScaleType;
 	}
 	#endif
 
 	// Overriding the aspect ratio if the core has specified something greater than 0. 
 	// 0 is actually -1 in the cfg file which represents "Auto"
 	float currentRatio = cfgEmu->aspectRatio > 0 ? aspectRatioValues[cfgEmu->aspectRatio - 1] : aspectRatioValues[*this->current_ratio];
-	if (current_video_settings.ratio != currentRatio){
-		LOG_DEBUG("SetDisplaySize: ratio=%.3f, tex=%dx%d", currentRatio, current_video_settings.sw, current_video_settings.sh);
+	if (cfgLoader->current_video_settings.ratio != currentRatio){
+		LOG_DEBUG("SetDisplaySize: ratio=%.3f, tex=%dx%d", currentRatio, cfgLoader->current_video_settings.sw, cfgLoader->current_video_settings.sh);
 		#ifdef SALVIA_GPU_VIDEO
 		SDL_XBOX_SetDisplaySize(currentRatio);
 		#endif
-		current_video_settings.ratio = currentRatio;
+		cfgLoader->current_video_settings.ratio = currentRatio;
+	}
+}
+
+void GameMenu::drawLoadingProgressBar(SDL_Surface*& screen, float progress) {
+	if (!screen) return;
+
+	// Configuración de dimensiones
+	const int face_h_big = Fonts::getLineSkip(Fonts::FONTBIG);
+	const int barW = screen->w / 2;
+	const int barH = 20;
+	const int barX = (screen->w - barW) / 2;
+	const int barY = (screen->h / 2) + 1; // Debajo del texto de "Loading..."
+
+	//Dibujar fondo de la barra
+	SDL_Rect bgRect = { (Sint16)barX, (Sint16)barY, (Uint16)barW, (Uint16)barH };
+	//Actualizamos el area de la barra y el area del texto para que se puedan ver
+	SDL_Rect bgRectFill = { bgRect.x, bgRect.y, bgRect.w, barH * 5};
+	SDL_FillRect(screen, &bgRectFill, Constant::colors[clBackground].color);
+	//Mostramos el fondo de la barra
+	SDL_FillRect(screen, &bgRect, Constant::colors[clBG].color);
+
+	//Dibujar el progreso real
+	if (progress > 1.0f) progress = 1.0f;
+	int fillW = (int)(barW * progress);
+	if (fillW > 0) {
+		SDL_Rect fillRect = { (Sint16)barX, (Sint16)barY, (Uint16)fillW, (Uint16)(barH / 2.0) };
+		SDL_FillRect(screen, &fillRect, Constant::colors[clBkgMenuLighter].color);
+		fillRect.y += (Uint16)(barH / 2);
+		SDL_FillRect(screen, &fillRect, Constant::colors[clBkgMenu].color);
 	}
 
-	// Overriding the video synchronization mode if the core has specified something greater than 0. 
-	// 0 is actually -1 in the cfg file which represents "Auto"
-	const int currentSyncType = cfgEmu->syncMode > 0 ? cfgEmu->syncMode - 1 : *this->current_sync;
-	if (*this->current_sync != currentSyncType){
-		*this->current_sync = currentSyncType;
-	}
+	const int txtW = 40;
+	SDL_Rect percentRect = { barX + barW / 2 - txtW, barY + barH, 80, barH * 4 };
+	percentRect.x += txtW;
+	percentRect.y += 15;
+	PB_drawPercent(screen, (int)(progress * 100.0), percentRect.x, percentRect.y, 3, PBUtil::rgb(screen, 100, 210, 255));
+
+	//Dibujar borde (opcional, 1px)
+	//SDL_FillRect no tiene "drawRect" vacío, así que usamos 4 líneas si quieres borde fino
+	//Actualizar solo la región de la barra para ganar rendimiento
+	//SDL_UpdateRect(screen, barX, barY, barW, 3*barH);
+	SDL_FillRect(gameScreen, NULL, Constant::colors[clBackground].color);
+	salviaFlip(gameScreen);
 }

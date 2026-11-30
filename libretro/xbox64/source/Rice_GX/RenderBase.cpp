@@ -1820,13 +1820,16 @@ void ProcessVertexDataDKR(uint32 dwAddr, uint32 dwV0, uint32 dwNum)
 
     nOff = 0;
     uint32 end = dwV0 + dwNum;
+    /* [Windows, 2026-10-26] Direcciones de BYTE de medias palabras: Rice upstream
+     * pone `^ 2`, y Wii64 lo cambio por `^ S16`, que es el xor de INDICE (1 en
+     * little-endian, typedefs.h).  `S16 << 1` es 2 en PC y 0 en la Xbox. */
     for (i = dwV0; i < end; i++)
     {
         XVECTOR3 w;
 
-        g_vtxNonTransformed[i].x = (float)*(short*)((pVtxBase+nOff + 0) ^ S16);
-        g_vtxNonTransformed[i].y = (float)*(short*)((pVtxBase+nOff + 2) ^ S16);
-        g_vtxNonTransformed[i].z = (float)*(short*)((pVtxBase+nOff + 4) ^ S16);
+        g_vtxNonTransformed[i].x = (float)*(short*)((pVtxBase+nOff + 0) ^ (S16 << 1));
+        g_vtxNonTransformed[i].y = (float)*(short*)((pVtxBase+nOff + 2) ^ (S16 << 1));
+        g_vtxNonTransformed[i].z = (float)*(short*)((pVtxBase+nOff + 4) ^ (S16 << 1));
 
         //if( status.isSSEEnabled )
         //  SSEVec3TransformDKR(g_vtxTransformed[i], g_vtxNonTransformed[i]);
@@ -1867,8 +1870,8 @@ void ProcessVertexDataDKR(uint32 dwAddr, uint32 dwV0, uint32 dwNum)
 
         RSP_Vtx_Clipping(i);
 
-        short wA = *(short*)((pVtxBase+nOff + 6) ^ S16);
-        short wB = *(short*)((pVtxBase+nOff + 8) ^ S16);
+        short wA = *(short*)((pVtxBase+nOff + 6) ^ (S16 << 1));
+        short wB = *(short*)((pVtxBase+nOff + 8) ^ (S16 << 1));
 
         s8 r = (s8)(wA >> 8);
         s8 g = (s8)(wA);
@@ -2446,6 +2449,24 @@ extern XMATRIX reverseY;
 static void UpdateGXCombW(Matrix &mtx)
 {
 	gGX.GXupdateMtx = true;
+
+	/* [Xbox360] ★ [Micro Machines 64 Turbo, la chaqueta del personaje que
+	 * aparece al animarse y desaparece quieto, 2026-10-26] UNA PROYECCION
+	 * ORTOGRAFICA NO TIENE combW, como en glN64 (gSP.cpp, _gSPUpdateCombW, con
+	 * la medida).  combW reconstruye la z como a*w + b; con la columna w de la
+	 * combinada CONSTANTE (m[0..2][3] = 0) no hay tal relacion y en aritmetica
+	 * exacta I[2][3] = 0.  Con la z casi aplastada de esa matriz (-0.000248) la
+	 * inversa deja I[2][3] = 8.8e-8 de redondeo, el `!= 0` de abajo la daba por
+	 * buena y combW[2][3] salia 5.6e6: profundidad disparatada en la GPU y la
+	 * chaqueta detras de todo, segun la pose.  Solo el caso EXACTO: ninguna
+	 * perspectiva cambia.  Confirmado por el usuario (sonda [COMBWORTO]
+	 * retirada). */
+	if (mtx.m[0][3] == 0.0f && mtx.m[1][3] == 0.0f && mtx.m[2][3] == 0.0f)
+	{
+		gGX.GXuseCombW = false;
+		return;
+	}
+
 	guMtx44Inverse(mtx.m, gGX.GXprojTemp);
 
 	if(gGX.GXprojTemp[2][3] != 0.0f)

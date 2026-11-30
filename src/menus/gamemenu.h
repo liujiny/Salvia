@@ -25,7 +25,7 @@
 #include <io/cfgloader.h>
 #include <io/filepackage.h>
 #include "menuassetloader.h"
-
+#include <io/statesram.h>
 
 #ifdef _XBOX
 	#ifndef SALVIA_GPU_VIDEO
@@ -40,6 +40,8 @@
 	#include <io/hqx_2/hqx.h>
 	#endif
 #endif
+
+#define MSG_GAP_Y 4
 
 static const string SNAP = "snap";
 static const string BOX2D = "box2d";
@@ -118,11 +120,10 @@ class GameMenu : public Engine{
 		int *current_sync;
 		bool *current_integer_scale;
 		int *current_integer_scale_type;
-		bool current_fast_forward;
 		bool romLoaded;
 		Uint32 uBkgColor;
 		int selectedFsImage;
-		t_scale_props current_video_settings;
+		StateSram statesSram;
 
 		#ifndef SALVIA_GPU_VIDEO
 		ScalerFunc current_scaler;
@@ -171,7 +172,9 @@ class GameMenu : public Engine{
 		std::string getSramPath();
 		void showSystemMessage(std::string, uint32_t);
 		void showLangSystemMessage(std::string, uint32_t);
+		void showProgressMessage(std::string, float, uint32_t);
 		void startScrapping();
+		void showScrapProcess(ListMenu &listMenu);
 		void loadGameAchievements(unzippedFileInfo& unzipped);
 		void showAchievementMessage(const std::string &line1Str, const std::string &line2Str, const std::string &line3Str, SDL_Surface *badge);
 		void clearOverlay();
@@ -185,6 +188,7 @@ class GameMenu : public Engine{
 		void fillOverlay(int colorIndex);
 		void fillOverlayAlpha(int colorIndex, int alpha);
 		SDL_Surface* clonarPantalla(SDL_Surface*, int);
+		void clonarPantallaOrTextura(SDL_Surface*, int);
 		bool loadBgImage();
 		bool someImageLoaded();
 		void nextImageLoaded();
@@ -193,6 +197,10 @@ class GameMenu : public Engine{
 		struct retro_system_av_info getAvInfo();
 		void checkDisplayOptions();
 		void loadBgImageAndTitleEmu();
+		void drawLoadingProgressBar(SDL_Surface*& screen, float progress);
+		void loadRetroJoyIni(std::string ruta);
+		void resetRetroJoyIni();
+
     private:
 		std::vector<Message> messages;
 		th_messages messagesAchievement;
@@ -246,7 +254,6 @@ class GameMenu : public Engine{
 		void selectScalerMode(int);
 		void processKeyUp();
 		void addControlerButtons(Menu*& menuControlesPuerto, int numPlayer);
-		void showScrapProcess(ListMenu &listMenu);
 		void initAchievements();
         std::string encloseWithCharIfSpaces(std::string, std::string);
 		inline void updateAchievementsState(uint32_t currentTicks);
@@ -260,6 +267,7 @@ class GameMenu : public Engine{
 		void drawTitle(ListMenu &listMenu, TTF_Font *fontBig);
 		void drawStatusBar(ListMenu &listMenu);
 		void drawSelectedGameAssets(ListMenu &listMenu, GameFile *game);
+		
 		string getAssetsDir(ConfigEmu *emu);
 		std::string reduceWords(const std::string &sentence1, const std::string &sentence2);
 };

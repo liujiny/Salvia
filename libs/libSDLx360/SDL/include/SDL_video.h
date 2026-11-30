@@ -410,6 +410,11 @@ extern DECLSPEC int   SDL_XBOX_SetExternalGameTexture(void *texture, int width, 
  * implementacion, en SDL_xboxvideo.c. */
 extern DECLSPEC int   SDL_XBOX_CaptureGameTexture(void *dst, int w, int h);
 
+/* Devuelve si el core declara una textura como superficie principal y acepta
+ * el ancho y el alto de esa superficie como parametros a devolver */ 
+extern DECLSPEC int SDL_XBOX_hasExternalGameTexture(int *w, int *h);
+
+
 /*
  * Makes sure the given list of rectangles is updated on the given screen.
  * If 'x', 'y', 'w' and 'h' are all 0, SDL_UpdateRect will update the entire
@@ -454,6 +459,16 @@ extern DECLSPEC void SDLCALL SDL_XBOX_SetDisplayOverflow(int overflow);
  * Use alpha=0x00 for transparent pixels, alpha=0xFF for opaque.
  */
 extern DECLSPEC SDL_Surface* SDLCALL SDL_XBOX_GetOverlay(void);
+
+/* Xbox 360: con defer = 1, el siguiente Present no vuelve a bloquear la textura
+ * del juego ni el overlay; antes de pintar otra vez en ellos hay que llamar a
+ * SDL_XBOX_SyncGameTexture / SDL_XBOX_SyncOverlay (si ya estan bloqueados no
+ * hacen nada).  Las dos esperan, como mucho, a que la GPU haya dibujado el
+ * frame anterior: el Present inserta un fence justo antes (ver
+ * XBOX_EndFrameFence).  Salvia lo usa en su bucle principal. */
+extern DECLSPEC void SDLCALL SDL_XBOX_SetDeferredLock(int defer);
+extern DECLSPEC void SDLCALL SDL_XBOX_SyncOverlay(void);
+extern DECLSPEC void SDLCALL SDL_XBOX_SyncGameTexture(void);
 
 /* Rect de la imagen del juego en pixeles del overlay (ver la implementacion:
  * compone el aspect del quad del juego con el overscan del overlay). */
@@ -507,7 +522,7 @@ extern DECLSPEC void SDL_XBOX_SetPresentInterval(int enabled);
    llega tarde se muestra al momento (D3DRS_PRESENTIMMEDIATETHRESHOLD a 80, con
    tearing en ese frame) en vez de esperar al vblank siguiente; con 0, el valor
    de fabrica del device.  Render state sin Reset, como la de arriba.  La
-   llama Sync::limit_fps al cambiar de modo. */
+   llama Sync::configure al cambiar de modo. */
 extern DECLSPEC void SDL_XBOX_SetAdaptiveVSync(int enabled);
 
 /* Specify the main xbox resolution. w<=0 || h<=0 => "Auto": usa la resolucion
@@ -523,6 +538,20 @@ extern void SDL_XBOX_GetScreenResolution(int *w, int *h);
    declara el core: 59,94 (NTSC) o 50,00 (PAL) frente a, por ejemplo, los 60,13
    del N64.  Esa diferencia es deriva permanente si el pacing no la conoce. */
 extern float SDL_XBOX_GetRefreshRate(void);
+
+/* Solo Xbox 360.  Refresco del panel forzado con VdSetDisplayModeOverride del
+   kernel, con el mismo ancho, alto y barrido que la salida actual: hz > 0 lo
+   fuerza (p. ej. 50 para juegos PAL) y hz = 0 lo quita.  Con reset hace un
+   Reset del device, que es lo que de verdad cambia la salida; sin el solo
+   cambia lo que dice XGetVideoMode (vale antes de lanzar otro XEX, que aplica
+   el modo al crear su device).  El Reset destruye los recursos D3DPOOL_DEFAULT
+   de los cores que dibujan por hardware.  Devuelve 1 si el kernel acepta el
+   modo y 0 si no lo tiene en su tabla. */
+extern DECLSPEC int SDL_XBOX_SetRefreshOverride(float hz, int reset);
+
+/* Solo Xbox 360.  1 si en el panel de control se ha indicado que la pantalla
+   admite 50 Hz (bit 0x400 de XCONFIG_USER_RETAIL_FLAGS). */
+extern DECLSPEC int SDL_XBOX_DisplaySupports50Hz(void);
 
 /* Contadores del reloj de presentacion por HARDWARE, acumulados desde la
    creacion del device: vblanks vistos y swaps que perdieron su vblank

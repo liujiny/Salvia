@@ -26,6 +26,7 @@ public:
 
 	static cfg::t_cfg_props configMain [cfg::MAIN_CFG_MAX];
 	static std::string appliedFileParmsCore;
+	static std::string appliedFileJoystick;
 
 	std::vector<std::unique_ptr<cfg::t_cfg_emu>> emulators;
 	std::map<std::string, std::unique_ptr<cfg::t_emu_props> > startupLibretroParams;
@@ -42,9 +43,23 @@ public:
 	 * elemento es siempre "ninguno".  Runtime, no se persiste: lo que se guarda
 	 * es el indice elegido (cfg::midiSoundfont). */
 	std::vector<std::string> soundfontFiles;
+	/* Si en 'system' hay ROMs del Roland SC-55, findAllSoundfonts lo anade al
+	 * final de soundfontFiles: este es su indice (-1 si no hay) y el directorio
+	 * donde estan.  Va al final para no mover los indices de los .sf2 ya
+	 * guardados en la configuracion. */
+	int sc55ListIndex;
+	std::string sc55RomDir;
+	/* Lo mismo para el Roland MT-32 y el CM-32L (Munt), detras del SC-55. */
+	int mt32ListIndex;
+	std::string mt32RomDir;
+	int cm32lListIndex;
+	std::string cm32lRomDir;
 
 	std::string saveCoreParams();
 	void loadCoreParams();
+	// Sincronizacion efectiva: el override del core (ConfigEmu::syncMode, 0 =
+	// Auto) o, si esta en Auto, la general (configMain[cfg::syncMode]).
+	int effectiveSyncType();
 	// [XBOX360] Opciones del core POR JUEGO: fichero junto al juego con su mismo
 	// nombre base + CORE_OPT_EXT. En la carga, si existe se aplican en lugar de
 	// las generales del core. Ver launchGame (salvia.cpp).
@@ -85,6 +100,7 @@ public:
 	std::vector<FieldIdDesc> idioma;
 	int idxRegion;
 	int idxIdioma;
+	t_scale_props current_video_settings;
 
 private:
 	static const std::string CONFIGFILE; 

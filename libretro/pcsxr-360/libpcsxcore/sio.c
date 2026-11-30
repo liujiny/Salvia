@@ -51,7 +51,15 @@
 
 static unsigned char buf[ BUFFER_SIZE ];
 
-unsigned char cardh[4] = { 0x00, 0x00, 0x5a, 0x5d };
+/* [2026-11-11] Cabecera de la respuesta de la tarjeta como pcsx_rearmed
+ * (sio.c, "tested on real hardware"): 0xFF (alta impedancia) en el byte del
+ * 0x81 y, en el del comando, el FLAG de la tarjeta.  Su bit 3 ("tarjeta
+ * nueva") vale 1 al encenderla o cambiarla y se borra con la primera
+ * escritura.  Antes devolviamos 0x00 / 0x00: la BIOS de Sony no lo mira, pero
+ * el driver de tarjetas de OpenBIOS si (Tomb Raider 3 veia la tarjeta sin
+ * formatear y no podia guardar). */
+static const unsigned char cardh[4] = { 0xff, 0x08, 0x5a, 0x5d };
+static unsigned char McdFlag[2] = { 8, 8 };
 
 // Transfer Ready and the Buffer is Empty
 // static unsigned short StatReg = 0x002b;
@@ -272,6 +280,10 @@ void sioWrite8(unsigned char value) {
 			return;
 		case 5:
 			parp++;
+			if (rdwr == 2 && parp == 129) {
+				/* borra el "tarjeta nueva" (rearmed) */
+				McdFlag[(CtrlReg >> 13) & 1] &= ~8;
+			}
 			if (rdwr == 2) {
 				if (parp < 128) buf[parp + 1] = value;
 			}
@@ -328,6 +340,7 @@ void sioWrite8(unsigned char value) {
 		case 0x81: // start memcard
 			StatReg |= RX_RDY;
 			memcpy(buf, cardh, 4);
+			buf[1] = McdFlag[(CtrlReg >> 13) & 1];
 			parp = 0;
 			bufcount = 3;
 			mcdst = 1;
@@ -351,7 +364,11 @@ void sioWriteMode16(unsigned short value) {
 void sioWriteCtrl16(unsigned short value) {
 	CtrlReg = value & ~RESET_ERR;
 	if (value & RESET_ERR) StatReg &= ~IRQ;
-	if ((CtrlReg & SIO_RESET) || (!CtrlReg)) {
+	/* Como pcsx_rearmed (sioWriteCtrl16): el intercambio se reinicia tambien
+	 * al quitar DTR (deseleccionar el mando), no solo con CtrlReg == 0.  Si se
+	 * deseleccionaba a mitad de un intercambio dejando otros bits puestos,
+	 * padst seguia en 2 y el 0x01 del siguiente se tomaba como un dato. */
+	if ((CtrlReg & SIO_RESET) || !(CtrlReg & DTR)) {
 		padst = 0; mcdst = 0; parp = 0;
 		StatReg = TX_RDY | TX_EMPTY;
 		psxRegs.interrupt &= ~(1 << PSXINT_SIO);
@@ -444,6 +461,10 @@ void sioInterrupt() {
 	PAD_LOG("Sio Interrupt (CP0.Status = %x)\n", psxRegs.CP0.n.Status);
 #endif
 //	SysPrintf("Sio Interrupt\n");
+	/* Como rearmed: la IRQ del SIO se activa en el flanco, no se vuelve a
+	 * poner en I_STAT si la anterior sigue sin reconocer. */
+	if (StatReg & IRQ)
+		return;
 	StatReg |= IRQ;
 //if(use_vm)
 //	psxHu32ref(0x1070) |= SWAPu32(0x80);
@@ -470,6 +491,8 @@ void LoadMcd(int mcd, char *str) {
 
 	if (mcd == 1) data = Mcd1Data;
 	if (mcd == 2) data = Mcd2Data;
+	if (mcd == 1 || mcd == 2)
+		McdFlag[mcd - 1] |= 8;   /* tarjeta (re)insertada: nueva */
 
 	if (*str == 0) {
 		sprintf(str, "memcards/card%d.mcd", mcd);
@@ -875,6 +898,12 @@ int sioFreeze(psxSaveState_t *f, int Mode) {
 	gzfreeze(&adrH, sizeof(adrH));
 	gzfreeze(&adrL, sizeof(adrL));
 	gzfreeze(&padst, sizeof(padst));
+	if (Mode == 0) {
+		/* la tarjeta puede haber cambiado desde que se guardo el estado:
+		 * que el juego lo sepa (rearmed) */
+		McdFlag[0] |= 8;
+		McdFlag[1] |= 8;
+	}
 
 	return 0;
 }

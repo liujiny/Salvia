@@ -8,7 +8,27 @@ call "%VS100COMNTOOLS%\..\..\VC\bin\vcvars32.bat"
 set PLATFORM="Win32"
 set PLATFORM_XBOX="Xbox 360"
 set CONFIG=Release
-if /i "%~1"=="d" set CONFIG=Debug
+
+set SINGLE_COMPILE=
+
+:loop
+if "%~1"=="" goto fin
+
+if /i "%~1"=="-d" (
+    set CONFIG=Debug
+)
+
+if /i "%~1"=="-e" (
+    set "SINGLE_COMPILE=%~2"
+    shift
+)
+
+shift
+goto loop
+
+:fin
+
+
 :: Cambiado a /v:q (Quiet) y añadido /noconlog para evitar banners
 set MS_OPTS=/t:Rebuild /p:Platform=%PLATFORM% /v:q /nologo /clp:NoSummary
 set MS_OPTS_360=/t:Rebuild /p:Platform=%PLATFORM_XBOX% /v:q /nologo /clp:NoSummary
@@ -97,7 +117,7 @@ set MS_OPTS_360=/t:Rebuild /p:Platform=%PLATFORM_XBOX% /v:q /nologo /clp:NoSumma
 	
 	set NAME[16]=pcsxr-360
 	set SLN[16]=pcsxr-360\360\Xdk\pcsxr\pcsxr.sln
-	set PLAT[16]=Xbox360
+	set PLAT[16]=Both
 	set  CFG[16]=%CONFIG%
 	
 	set NAME[17]=3dox
@@ -153,7 +173,7 @@ set MS_OPTS_360=/t:Rebuild /p:Platform=%PLATFORM_XBOX% /v:q /nologo /clp:NoSumma
 	set NAME[27]=px68k
 	set  SLN[27]=px68k\px68k.sln
 	set PLAT[27]=Both
-	set  CFG[27]=%CONFIG%
+	set  CFG[27]=%CONFIG%_runtime_cpu
 	
 	set NAME[28]=cannonball
 	set  SLN[28]=cannonball\cannonball.sln
@@ -172,17 +192,49 @@ set MS_OPTS_360=/t:Rebuild /p:Platform=%PLATFORM_XBOX% /v:q /nologo /clp:NoSumma
 	
 	set NAME[31]=xbox64
 	set  SLN[31]=xbox64\360\Xdk\xbox64\xbox64.sln
-	set PLAT[31]=Xbox360
+	set PLAT[31]=Both
 	set  CFG[31]=%CONFIG%
-
-	for /l %%i in (0,1,31) do (
-		set "_n=!NAME[%%i]!"
-		set "_s=!SLN[%%i]!"
-		set "_p=!PLAT[%%i]!"
-		set "_c=!CFG[%%i]!"
-		call :compile
+	
+	set NAME[32]=mgba
+	set  SLN[32]=mgba\src\platform\xbox360\mgba\mgba.sln
+	set PLAT[32]=Both
+	set  CFG[32]=%CONFIG%
+	
+	set NAME[33]=stella2014
+	set  SLN[33]=stella2014\stella2014\stella2014.sln
+	set PLAT[33]=Both
+	set  CFG[33]=%CONFIG%
+	
+	set NAME[34]=bluemsx
+	set  SLN[34]=blueMSX\vs2010\blueMSX.sln
+	set PLAT[34]=Both
+	set  CFG[34]=%CONFIG%
+	
+	set NAME[35]=scummvm
+	set  SLN[35]=scummvm\backends\platform\xbox360\scummvm\scummvm.sln
+	set PLAT[35]=Both
+	set  CFG[35]=%CONFIG%
+	
+	if "%SINGLE_COMPILE%"=="" (
+		echo "Compilando todos los proyectos"
+		for /l %%i in (0,1,35) do (
+			set "_n=!NAME[%%i]!"
+			set "_s=!SLN[%%i]!"
+			set "_p=!PLAT[%%i]!"
+			set "_c=!CFG[%%i]!"
+			call :compile
+		)
+		goto :done
 	)
-goto :done
+	
+:compile_one
+	echo "Compilando solo !NAME[%SINGLE_COMPILE%]!"
+	set "_n=!NAME[%SINGLE_COMPILE%]!"
+	set "_s=!SLN[%SINGLE_COMPILE%]!"
+	set "_p=!PLAT[%SINGLE_COMPILE%]!"
+	set "_c=!CFG[%SINGLE_COMPILE%]!"
+	call :compile
+	goto :done
 
 :compile
 	if /i "%_p%"=="Win32" goto :compile_win

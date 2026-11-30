@@ -18,7 +18,11 @@
 #include <so/soutils.h>
 #include <cheats/cheatmanager.h>
 #include <video/HLSLBackground.h>
+#include <http/scrapper.h>
+#include <unzip/unziptool.h>
+#include <unzip/sevenzip.h>
 
+#include <http/pugixml.hpp>
 
 SDL_Surface* GestorMenus::imgText;
 
@@ -42,6 +46,14 @@ extern std::string downloadCheatWithProgress();
 extern std::string lastCheatSourceName();
 
 const char *scrapOrigins[] = {"SCREENSCRAPER", "THEGAMESDB", "EMPTY"};
+static const std::string TXT_BIOSFOUND = "menu.updater.bios.found";
+static const std::string TXT_BIOSNOTFOUND = "menu.updater.bios.error.notfound";
+static const std::string TXT_BIOSDOWNLOADED = "menu.updater.bios.downloaded";
+static const std::string TXT_BIOSERRORCRC = "menu.updater.bios.error.crc";
+static const std::string TXT_BIOSERRORDOWNLOAD = "menu.updater.bios.error.download";
+static const std::string TXT_BIOSDOWNLOADING = "menu.updater.bios.downloading";
+static const std::string TXT_BIOSCHECKINGCRC = "menu.updater.bios.checkingcrc";
+static const std::string EXT_7ZIP = ".7z";
 
 GestorMenus::GestorMenus(int screenw, int screenh){
 	face_h_big = Fonts::getLineSkip(Fonts::FONTBIG);
@@ -80,6 +92,8 @@ GestorMenus::GestorMenus(int screenw, int screenh){
 
 	tmpTextOption = NULL;
 	menuLangsIdx = 0;
+	selecAlphaRec = NULL;
+	hBiosDownThread = NULL;
 }
 
 GestorMenus::~GestorMenus() {
@@ -101,6 +115,10 @@ GestorMenus::~GestorMenus() {
 
 	if (tmpTextOption != NULL){
 		SDL_FreeSurface(tmpTextOption);
+	}
+
+	if (selecAlphaRec != NULL){
+		SDL_FreeSurface(selecAlphaRec);
 	}
 
 	imageSavestate.closeImage();
@@ -157,6 +175,8 @@ void GestorMenus::inicializar(CfgLoader *refConfig, Joystick *joystick) {
 	menuScrapper = new Menu(LanguageManager::instance()->get("menu.main.scrapper"), menuRaiz);
 	Menu* menuSearchGamesGuide = new Menu(LanguageManager::instance()->get("menu.guides.title"), face_h_big * 2, this->getW() - marginX, menuRaiz);
 	Menu* parentAchievements = new Menu(LanguageManager::instance()->get("menu.achievement.title"), menuRaiz);
+	Menu* menuUpdater = new Menu(LanguageManager::instance()->get("menu.updater.title"), menuRaiz);
+
 
 	//Rellenamos algunas listas necesarias
 	rellenarVideoShaderStrings();
@@ -174,6 +194,8 @@ void GestorMenus::inicializar(CfgLoader *refConfig, Joystick *joystick) {
 	poblarMenuPad(menuEntrada, refConfig, joystick);
 	//Menu del scrapper que rellena los idiomas y lenguas
 	poblarMenuScrapper(refConfig, menuScrapper);
+	//Menu que rellena las opciones del actualizador
+	poblarMenuUpdater(menuUpdater, refConfig);
 
 	//Poblar menu ask
 	std::vector<std::string> askOptions;
@@ -201,6 +223,7 @@ void GestorMenus::inicializar(CfgLoader *refConfig, Joystick *joystick) {
 	menuRaiz->opciones.push_back(new OpcionSubMenu(LanguageManager::instance()->get("menu.main.scrapper"), menuScrapper, ico_scrapper));
 	menuRaiz->opciones.push_back(new OpcionSubMenu(LanguageManager::instance()->get("menu.achievement.title"), parentAchievements, ico_achievements));
 	menuRaiz->opciones.push_back(submenuSearchGuides);
+	menuRaiz->opciones.push_back(new OpcionSubMenu(LanguageManager::instance()->get("menu.updater.title"), menuUpdater, ico_updater));
 	//Acciones del menu principal para guardar las opciones, volver al juego y salir de Salvia
 	menuRaiz->opciones.push_back(new OpcionExec<CfgLoader>(LanguageManager::instance()->get("menu.main.saveconfig"), &GestorMenus::guardarMainConfig, refConfig, ico_saving, this));
 	menuRaiz->opciones.push_back(new OpcionExec<CONFIG_STATUS>(LanguageManager::instance()->get("menu.main.return"), &GestorMenus::volverEmulacion, &status, ico_resume, this));
@@ -265,7 +288,10 @@ void GestorMenus::poblarMenuEmulacion(Menu* menuEmulation, CfgLoader *refConfig)
 	for (int i=0; i < TOTAL_VIDEO_SYNC; i++){
 		syncvals.push_back(syncOptionsStrings[i]);
 	}
-	menuEmulation->opciones.push_back(new OpcionLista(LanguageManager::instance()->get("menu.options.sync"), syncvals, &refConfig->configMain[cfg::syncMode].getIntRef()));
+	OpcionLista *listaSync = new OpcionLista(LanguageManager::instance()->get("menu.options.sync"), syncvals, &refConfig->configMain[cfg::syncMode].getIntRef());
+	menuEmulation->opciones.push_back(listaSync);
+	listaSync->callback = &GestorMenus::selectSync;
+	listaSync->context  = refConfig;
 	
 	//--------Opcion de fastforward---------
 	menuEmulation->opciones.push_back(new OpcionInt(LanguageManager::instance()->get("menu.options.fastforward"), 
@@ -276,6 +302,9 @@ void GestorMenus::poblarMenuEmulacion(Menu* menuEmulation, CfgLoader *refConfig)
 	
 	//--------Opcion de mostrar emuladores vacios---------
 	menuEmulation->opciones.push_back(new OpcionBool(LanguageManager::instance()->get("menu.video.showempty"), &refConfig->configMain[cfg::showEmptyEmulators].getBoolRef()));
+
+	//--------Opcion de habilitar el suavizado de fuentes y transparencias ---------
+	menuEmulation->opciones.push_back(new OpcionBool(trOrDefault("menu.options.fontsmoothing", "Font smoothing"), &refConfig->configMain[cfg::smoothFonts].getBoolRef()));
 
 	//--------Menu de gestion de discos---------
 	menuDisks = new Menu(LanguageManager::instance()->get("menu.disk.control"), menuEmulation);
@@ -311,6 +340,375 @@ void GestorMenus::poblarMenuEmulacion(Menu* menuEmulation, CfgLoader *refConfig)
 	listaLang->callback = &GestorMenus::selectLang;
 	listaLang->context  = langMenuData;
 
+}
+void GestorMenus::poblarMenuUpdater(Menu* menuEntrada, CfgLoader *refConfig){
+	this->menuUpdaterBios = new Menu(LanguageManager::instance()->get("menu.updater.bios"), menuEntrada);
+	todosLosMenus.push_back(this->menuUpdaterBios);
+	OpcionSubMenu *submenuUpdater = new OpcionSubMenu(LanguageManager::instance()->get("menu.updater.bios"), this->menuUpdaterBios);
+	//Rellenamos el menu en un callback para que no afecte a la velocidad de arranque del emulador
+	submenuUpdater->callback = &GestorMenus::fillBiosMenuAction;
+	submenuUpdater->context = this;	
+	menuEntrada->opciones.push_back(submenuUpdater);
+
+	this->menuUpdaterSbi = new Menu(LanguageManager::instance()->get("menu.updater.sbi"), menuEntrada);
+	todosLosMenus.push_back(this->menuUpdaterSbi);
+	OpcionSubMenu *submenuUpdaterSbi = new OpcionSubMenu(LanguageManager::instance()->get("menu.updater.sbi"), this->menuUpdaterSbi);
+	//Rellenamos el menu en un callback para que no afecte a la velocidad de arranque del emulador
+	submenuUpdaterSbi->callback = &GestorMenus::fillSbiMenuAction;
+	submenuUpdaterSbi->context = this;	
+	menuEntrada->opciones.push_back(submenuUpdaterSbi);
+
+}
+
+std::string GestorMenus::fillSbiMenuAction(void* inst){
+	GestorMenus* gestorMenus = static_cast<GestorMenus*>(inst);
+
+	CurlClient downloader;
+	std::string response;
+	float progress;
+	std::vector<t_bios_data> sbiDatabase;
+
+	if (downloader.fetchUrl("https://psxdatacenter.com/sbifiles.html", response, &progress)){
+		processHtmlSbi("https://psxdatacenter.com", response, sbiDatabase);
+
+		std::string system_path = dirutil::getPathPrefix("system");
+		CrcCache crcCache(system_path + Constant::getFileSep() + "salvia_crc.cache");
+
+		t_biosForSystem *biosForSystem = new t_biosForSystem();
+		biosForSystem->system = "PSX SBI Files";
+		biosForSystem->url = "";			//el elemento a descargar ya tiene la url completa
+		biosForSystem->submenu = NULL;		//No necesitamos un submenu para actualizar su estado
+		biosForSystem->allFound = true;		//Para indicar si se han encontrado todos los ficheros
+		biosForSystem->decompress = true;	//Para descomprimir los ficheros .7z
+
+		gestorMenus->menuUpdaterSbi->opciones.push_back(new OpcionExec<t_biosForSystem>(LanguageManager::instance()->get("menu.updater.bios.sys.save"), 
+			&GestorMenus::downloadBios, biosForSystem, ico_saving, gestorMenus));
+
+		for (std::size_t i=0; i < sbiDatabase[0].listBios.size(); i++){
+			t_bios *bios = new t_bios();
+
+			bios->filepath = sbiDatabase[0].dir + Constant::getFileSep() + sbiDatabase[0].listBios[i].file;
+			bios->urlpath = sbiDatabase[0].listBios[i].url;
+			bios->crc = sbiDatabase[0].listBios[i].crc;
+			if (!checkBiosCRC(crcCache, bios)){
+				biosForSystem->allFound = false;
+			}
+
+			biosForSystem->list.push_back(bios);
+
+			OpcionTxtAndDynProgressValue *option = new OpcionTxtAndDynProgressValue(sbiDatabase[0].listBios[i].file, bios->textFound);
+			option->progress = &bios->progress;
+			option->kb = &bios->kbReceived;
+			option->color = &bios->color;
+
+			gestorMenus->menuUpdaterSbi->opciones.push_back(option);
+		}
+	}
+	return "";
+}
+
+std::string GestorMenus::convertSbiName(const std::string &name){
+	//std::string resp = name;
+	//if (resp.length() == 10){
+		//resp = Constant::replaceAll(resp, "-", "_");
+	std::string resp = Constant::sanitizePathForXbox(name);
+	resp.append(EXT_7ZIP);
+	//}
+	return resp;
+}
+
+void GestorMenus::processHtmlSbi(const std::string &BASE, const std::string &data, std::vector<t_bios_data> &sbiDatabase){
+	std::size_t pos = 0;
+	static const std::string TABLE_LINE = "<td class=\"col2\"";
+	
+	t_bios_data sbiData;
+	sbiData.url = BASE;
+	sbiData.dir = dirutil::getPathPrefix("system\\patches\\psx");
+	LOG_DEBUG("System: %s", sbiData.system.c_str());
+
+	while ((pos = data.find(TABLE_LINE, pos)) != std::string::npos) {
+		pos += TABLE_LINE.size();
+
+		std::size_t NameTagStart = data.find('>', pos);
+		if (NameTagStart == std::string::npos) break;
+		std::size_t NameTagEnd = data.find("</td>", pos);
+		if (NameTagEnd == std::string::npos) break;
+
+		std::string filename = data.substr(NameTagStart + 1, NameTagEnd - NameTagStart - 1);
+
+		std::size_t aOpen = data.find("<a", pos);
+		if (aOpen == std::string::npos) break;
+		std::size_t aTagEnd = data.find('>', aOpen);
+		if (aTagEnd == std::string::npos) break;
+
+		std::string url = CurlClient::getHrefContent(data, aOpen, aTagEnd, BASE);
+		LOG_DEBUG("sbi: %s", url.c_str());
+		
+		std::size_t lastSep = url.find_last_of("/\\");
+		std::size_t startSearch = (lastSep == string::npos) ? 0 : lastSep + 1;
+
+		t_file_url fileOrUrl;
+		//fileOrUrl.file = url.substr(startSearch);
+		fileOrUrl.file = convertSbiName(filename);
+		fileOrUrl.url = CurlClient::escapeFullUrl(url);
+		fileOrUrl.crc = "";
+		sbiData.listBios.push_back(fileOrUrl);
+		pos = aTagEnd;
+	}
+	sbiDatabase.push_back(sbiData);
+}
+
+std::string GestorMenus::fillBiosMenuAction(void* inst){
+	GestorMenus* gestorMenus = static_cast<GestorMenus*>(inst);
+
+	if (!gestorMenus->menuUpdaterBios->opciones.empty()){
+		return "";
+	}
+	
+	std::string systemName;
+	std::vector<t_bios_data> biosDatabase;
+	std::string bios_xml_path = dirutil::getPathPrefix("assets\\extra\\system_bios.xml");
+	std::string system_path = dirutil::getPathPrefix("system");
+	
+	gestorMenus->parse_sysbios_xml(bios_xml_path, biosDatabase);
+	/* CRC de las BIOS con cache: solo se relee un fichero si cambia su tamano o
+	 * su fecha. Se guarda al salir de esta funcion (destructor). */
+	CrcCache crcCache(system_path + Constant::getFileSep() + "salvia_crc.cache");
+	
+	for (std::size_t i=0; i < biosDatabase.size(); i++){
+		systemName = biosDatabase[i].system;
+		Menu* menuBiosForSystem = new Menu(systemName, gestorMenus->menuUpdaterBios);
+		gestorMenus->todosLosMenus.push_back(menuBiosForSystem);
+
+		OpcionSubMenu *itemMenuSistema = new OpcionSubMenu(systemName, menuBiosForSystem, ico_menu_check);
+		gestorMenus->menuUpdaterBios->opciones.push_back(itemMenuSistema);
+	
+		t_biosForSystem *biosForSystem = new t_biosForSystem();
+		biosForSystem->system = systemName;
+		biosForSystem->url = biosDatabase[i].url;
+		biosForSystem->submenu = itemMenuSistema;
+	
+		//Boton para descargar las bios
+		menuBiosForSystem->opciones.push_back(new OpcionExec<t_biosForSystem>(LanguageManager::instance()->get("menu.updater.bios.sys.save"), 
+			&GestorMenus::downloadBios, biosForSystem, ico_saving, gestorMenus));
+	
+		//Add the required bios files for the system
+		for (std::size_t j=0; j < biosDatabase[i].listBios.size(); j++){
+			t_bios *bios = new t_bios();
+			
+			std::string biosFullPath = system_path;
+			std::string biosRelativePath;
+	
+			biosFullPath += Constant::getFileSep();
+			if (!biosDatabase[i].dir.empty()){
+				biosRelativePath += biosDatabase[i].dir + Constant::getFileSep();
+			}
+			biosRelativePath += Constant::replaceAll(biosDatabase[i].listBios[j].file, "/", "\\");
+			biosFullPath += biosRelativePath;
+
+			bios->filepath = biosFullPath;
+			bios->urlpath = biosDatabase[i].listBios[j].url;
+			bios->crc = biosDatabase[i].listBios[j].crc;
+			
+			if (!checkBiosCRC(crcCache, bios)){
+				biosForSystem->allFound = false;
+			}
+			
+			OpcionTxtAndDynProgressValue *option = new OpcionTxtAndDynProgressValue(biosDatabase[i].listBios[j].file, bios->textFound);
+			option->progress = &bios->progress;
+			option->kb = &bios->kbReceived;
+			option->color = &bios->color;
+
+			menuBiosForSystem->opciones.push_back(option);
+			biosForSystem->list.push_back(bios);
+		}
+
+		if (!biosForSystem->allFound){
+			itemMenuSistema->icon = ico_menu_error;
+		}
+	}
+	return "";
+}
+
+bool GestorMenus::checkBiosCRC(CrcCache &crcCache, t_bios *bios){
+	bool found = true;
+
+	if (dirutil::fileExists(bios->filepath.c_str())){
+		uint32_t crc = 0;
+		bios->textFound = LanguageManager::instance()->get(TXT_BIOSCHECKINGCRC);
+
+		crcCache.getCrc(bios->filepath, crc);   // solo lee el fichero si cambio tamano o fecha
+		char buf[11] = {0}; // Zero-initialize for automatic null termination
+		_snprintf_s(buf, sizeof(buf), _TRUNCATE, "%I32u", crc); 
+		
+		if (!bios->crc.empty() && bios->crc.compare(buf) != 0){
+			bios->textFound = LanguageManager::instance()->get(TXT_BIOSERRORCRC);
+			bios->status = BS_ERRORCRC;
+			bios->color = clRed;
+			found = false;
+			LOG_DEBUG("Error CRC: %s=%s", bios->filepath.c_str(), buf);
+		} else {
+			bios->textFound = LanguageManager::instance()->get(TXT_BIOSFOUND);
+			bios->status = BS_FOUND;
+			bios->color = clHighligtOption;
+		}
+	} else {
+		bios->textFound = LanguageManager::instance()->get(TXT_BIOSNOTFOUND);
+		bios->status = BS_NOTFOUND;
+		bios->color = clRed;
+		found = false;
+	}
+
+	return found;
+}
+
+std::string GestorMenus::downloadBios(t_biosForSystem* biosForSystem){
+	DWORD exitCode = 0;
+
+	if (hBiosDownThread != NULL && GetExitCodeThread(hBiosDownThread, &exitCode)){
+		if (exitCode == STILL_ACTIVE)
+			return LanguageManager::instance()->get("menu.updater.bios.msg.activedownload");
+	}
+
+	if (biosForSystem == NULL || this->obtenerMenuActual()->opciones.empty())
+		return "";
+
+	if (biosForSystem->allFound){
+		return LanguageManager::instance()->get("menu.updater.bios.msg.alldownloaded");
+	}
+
+	OpcionExec<t_biosForSystem>* btnExecuted = static_cast<OpcionExec<t_biosForSystem>*>(this->obtenerMenuActual()->opciones.front());
+	hBiosDownThread = CreateThread(NULL, 0, biosDownThread, btnExecuted, CREATE_SUSPENDED, NULL);
+	if (hBiosDownThread) {
+		Constant::setup_and_run_thread(hBiosDownThread, IO_THREAD, false);
+	}
+	return "";
+}
+
+DWORD WINAPI GestorMenus::biosDownThread(LPVOID lpParam) {
+	OpcionExec<t_biosForSystem>* btnExecuted = static_cast<OpcionExec<t_biosForSystem>*>(lpParam);
+
+	if (btnExecuted == NULL)
+		return 1;
+
+	t_biosForSystem *biosForSystem = btnExecuted->data;
+	if (biosForSystem == NULL)
+		return 1;
+
+	LOG_DEBUG("Descargando bios..");
+	LOG_DEBUG("Bios for system: %s with url %s", biosForSystem->system.c_str(), biosForSystem->url.c_str());
+		
+	dirutil dir;
+	CurlClient downloader;
+	float progress = 0.0f;
+	const std::string tempDir = Constant::getTmpDir();
+	const std::string localPath = tempDir + Constant::getFileSep() + "BiosDownload.zip";
+	const std::string system_path = dirutil::getPathPrefix("system");
+	bool ok = true;
+	const std::string btnInitialText = btnExecuted->titulo.getStr().c_str();
+	CrcCache crcCache(system_path + Constant::getFileSep() + "salvia_crc.cache");	
+
+	if (biosForSystem->url.find(".zip") != std::string::npos || biosForSystem->url.find("https://archive.org/compress/") != std::string::npos){
+		if (!dir.fileExists(localPath.c_str())){
+			ok = downloader.fetchFile(biosForSystem->url, localPath, &btnExecuted->titulo);
+			LOG_DEBUG("Download bios %s", ok ? "OK" : "FAILED");
+		}
+	
+		std::vector<string> pathsToExtract;
+		for (std::size_t i=0; i < biosForSystem->list.size(); i++){
+			if (biosForSystem->list[i]->status != BS_FOUND){
+				pathsToExtract.push_back(biosForSystem->list[i]->filepath);
+			}
+		}
+		extractFiles(localPath, pathsToExtract);
+
+	} else {
+		const int MAX_TRIES = 2;
+		for (std::size_t i=0; i < biosForSystem->list.size(); i++){
+			int tries = 0;
+			bool biosOk = false;
+
+			btnExecuted->titulo.setStr(Constant::TipoToStr((int) (100.0 * i / (float) biosForSystem->list.size())) + "%");
+
+			while (tries < MAX_TRIES && !biosOk && !checkBiosCRC(crcCache, biosForSystem->list[i])){
+				//LOG_DEBUG("Downloading url bios: %s", biosForSystem->url + biosForSystem->list[i]->urlpath);
+				std::string dirBios = dir.getFolder(biosForSystem->list[i]->filepath);
+				if (!dir.dirExists(dirBios.c_str()))
+					dir.createDirRecursive(dirBios.c_str());
+
+				biosForSystem->list[i]->color = clWhite;
+				biosForSystem->list[i]->textFound = LanguageManager::instance()->get(TXT_BIOSDOWNLOADING);
+
+				biosOk = downloader.fetchFile(biosForSystem->url + biosForSystem->list[i]->urlpath, 
+					biosForSystem->list[i]->filepath, &(biosForSystem->list[i]->progress), &(biosForSystem->list[i]->kbReceived));
+
+				biosForSystem->list[i]->kbReceived = 0.0f;   // fin de la descarga: el menu vuelve al texto
+
+				if (!biosOk){
+					biosForSystem->list[i]->textFound = LanguageManager::instance()->get(TXT_BIOSERRORDOWNLOAD);
+					biosForSystem->list[i]->status = BS_ERRORDOWNLOAD;
+					biosForSystem->list[i]->color = clRed;
+					SDL_Delay(1000);
+				} else if (checkBiosCRC(crcCache, biosForSystem->list[i])){
+					biosForSystem->list[i]->textFound = LanguageManager::instance()->get(TXT_BIOSDOWNLOADED);
+					biosForSystem->list[i]->status = BS_DOWNLOADED;
+
+					if (biosForSystem->decompress && biosForSystem->list[i]->filepath.find(EXT_7ZIP) != std::string::npos){
+						std::string err;
+						float prog;
+						SevenZip::extract(biosForSystem->list[i]->filepath, dirBios, NULL, &prog, &err);
+					}
+				} 
+				tries++;
+			}
+		}
+	}
+
+	bool allBiosFound = true;
+	for (std::size_t i=0; i < biosForSystem->list.size(); i++){
+		if (!checkBiosCRC(crcCache, biosForSystem->list[i])){
+			allBiosFound = false;
+		}
+	}
+
+	if (biosForSystem->submenu != NULL)
+		biosForSystem->submenu->icon = allBiosFound ? ico_menu_check : ico_menu_error;
+
+	if (ok && !localPath.empty()){
+		dir.borrarArchivo(localPath);
+	}
+
+	btnExecuted->titulo.setStr(btnInitialText);
+	return 0;
+}
+
+inline void GestorMenus::parse_sysbios_xml(const std::string& filepath, std::vector<t_bios_data>& biosDatabase){
+	pugi::xml_document doc;
+	if (!doc.load_file(filepath.c_str())) return;
+	
+	pugi::xml_node mame = doc.child("system");
+	const char* nodeFile = "file";
+	const char* nodeBios = "bios";
+	
+	for (pugi::xml_node game = mame.child(nodeFile); game; game = game.next_sibling(nodeFile)) 
+	{
+		t_bios_data data;
+		data.system = game.attribute("name").value();
+		data.url = game.attribute("url").value();
+		data.dir = game.child_value("dir");
+		LOG_DEBUG("System: %s", data.system.c_str());
+	
+		for (pugi::xml_node bios = game.child(nodeBios); bios; bios = bios.next_sibling(nodeBios)) 
+		{
+			LOG_DEBUG("Bios file: %s", bios.text().get());
+			t_file_url fileOrUrl;
+			fileOrUrl.file = bios.text().get();
+			fileOrUrl.url = bios.attribute("url").value();
+			fileOrUrl.crc = bios.attribute("crc").value();
+			data.listBios.push_back(fileOrUrl);
+		}
+		biosDatabase.push_back(data);
+	}
 }
 
 void GestorMenus::poblarMenuPad(Menu* menuEntrada, CfgLoader *refConfig, Joystick *joystick){
@@ -385,8 +783,10 @@ void GestorMenus::poblarMenuPad(Menu* menuEntrada, CfgLoader *refConfig, Joystic
 		todosLosMenus.push_back(menuControlesPuerto);
 	}
 
+	menuAssignRetro->opciones.push_back(new OpcionTxtAndDynValue(LanguageManager::instance()->get("menu.options.retropadconfig"), CfgLoader::appliedFileJoystick));
 	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.savecoreassign"), &GestorMenus::guardarCoreJoysticks, joystick, ico_saving, this));
 	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.savegameassign"), &GestorMenus::guardarGameJoysticks, joystick, ico_saving, this));
+	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.retropaddefaults"), &GestorMenus::restaurarJoyConfig, joystick, ico_reload, this));
 
 	//Poblar menu hotkeys
 	poblarMenuHotkeys(menuHotkeys, joystick);
@@ -425,6 +825,20 @@ void GestorMenus::rellenarVideoShaderStrings(){
 }
 
 void GestorMenus::poblarMenuVideo(Menu* menuVideo, CfgLoader *refConfig){
+	#ifdef _XBOX
+	/* Panel a 50 Hz para los juegos PAL (ver io/refresco50.h).  Se persiste el
+	 * indice, asi que el orden es el de REFRESH50_MODES.  Se aplica al cargar el
+	 * siguiente juego; ponerla a "No" con el panel a 50 Hz lo devuelve a 60. */
+	{
+		std::vector<std::string> modos50;
+		modos50.push_back(trOrDefault("menu.video.refresh50.no",      "No"));
+		modos50.push_back(trOrDefault("menu.video.refresh50.auto",    "Auto"));
+		modos50.push_back(trOrDefault("menu.video.refresh50.confirm", "Confirm"));
+		menuVideo->opciones.push_back(new OpcionLista(trOrDefault("menu.video.refresh50", "50 Hz for PAL games"),
+			modos50, &refConfig->configMain[cfg::refresh50Hz].getIntRef()));
+	}
+	#endif
+	
 	//Relacion de aspecto
 	std::vector<std::string> aspectRates;
 	for (int i=0; i < TOTAL_VIDEO_RATIO; i++){
@@ -1113,6 +1527,15 @@ std::string GestorMenus::selectResolution(void* inst, void *index, void *values)
 	return "";
 }
 
+std::string GestorMenus::selectSync(void* inst, void *index, void *values) {
+	if (!inst || !index || !values) return "";
+	CfgLoader* cfg = static_cast<CfgLoader*>(inst);
+	const int idx = *static_cast<int*>(index);
+	//Storing the value of the synchronization selected. 
+	cfg->current_video_settings.sync_type = idx;
+	return "";
+}
+
 std::string GestorMenus::setDefaultEmu(void* inst, void *index, void *values) {
 	if (!inst || !index || !values) return "";
 
@@ -1384,7 +1807,7 @@ void GestorMenus::poblarJoystickTypes(Joystick *joystick){
 	t_joyMenuData *menuJoystickRetro = new t_joyMenuData();
 
 	for (int i=0; i < (int)menuAssignRetro->opciones.size(); i++){
-		LOG_DEBUG("%s", menuAssignRetro->opciones[i]->titulo.c_str());
+		LOG_DEBUG("%s", menuAssignRetro->opciones[i]->titulo.getStr().c_str());
 		if (menuAssignRetro->opciones[i]->tipo == OPC_SUBMENU){
 			Menu* submenuJoy = ((OpcionSubMenu*)menuAssignRetro->opciones[i])->destino;
 			int numOpciones = submenuJoy->opciones.size();
@@ -1726,7 +2149,7 @@ void GestorMenus::poblarPartidasGuardadas(CfgLoader *refConfig, std::string romp
 			// Para poder modificar el status si se pulsa este elemento y poder mostrar la emergente
 			opt->status = &this->status; 
 			// Titulo del elemento
-			opt->titulo = LanguageManager::instance()->get("menu.savestate.slot") + " " + (posSlot.empty() ? "0" : posSlot);
+			opt->titulo.setStr(LanguageManager::instance()->get("menu.savestate.slot") + " " + (posSlot.empty() ? "0" : posSlot));
 		}
 	}
 }
@@ -2285,7 +2708,18 @@ void GestorMenus::draw(SDL_Surface *video_page){
     //a letter is not fixed.
     const float pixelsScrollFps = std::max(ceil(face_h / (float)textFps), 1.0f);
 	int listPos = this->iniPos -1;
+	
+	//Create or re-create the alpha rect only when needed
+	SDL_Rect rectSelElem = {0, 0, this->getW() - marginX, face_h};
+	if (selecAlphaRec == NULL){
+		Image::createRectAlphaFilled(selecAlphaRec, rectSelElem, video_page->format, clBkgMenu, true);
+	} else if (selecAlphaRec->w != rectSelElem.w || selecAlphaRec->h != rectSelElem.h){
+		SDL_FreeSurface(selecAlphaRec);
+		selecAlphaRec = NULL;
+		Image::createRectAlphaFilled(selecAlphaRec, rectSelElem, video_page->format, clBkgMenu, true);
+	}
 
+	//Drawing the menu options
 	for (int i=this->iniPos; i < this->endPos && i < (int)this->menuActual->opciones.size(); ++i){
         const auto& option = this->menuActual->opciones.at(i);
 
@@ -2316,35 +2750,62 @@ void GestorMenus::draw(SDL_Surface *video_page){
 			drawImage(listPos, (OpcionImage *) option, video_page);
 			continue;
 		} else if (option->tipo == OPC_BOOLEANA){
-			line = option->titulo;// + " " + std::string(*((OpcionBool *)option)->valor ? "Y" : "N");
+			line = option->titulo.getStr().c_str();// + " " + std::string(*((OpcionBool *)option)->valor ? "Y" : "N");
 		} else if (option->tipo == OPC_LISTA){
 			int indice = *((OpcionLista *)option)->indice;
-			line = option->titulo;
+			line = option->titulo.getStr().c_str();
 			if ((unsigned int)indice < ((OpcionLista *)option)->items.size()){
 				value = "< " + ((OpcionLista *)option)->items.at(indice) + " >";
 			} else {
 				value = "";
 			}
 		} else if (option->tipo == OPC_SUBMENU){
-			line = option->titulo + " >";
+			line = option->titulo.getStr() + " >";
 		} else if (option->tipo == OPC_INT){
-			line = option->titulo;// + " " + ((OpcionInt *)option)->description + Constant::intToString(*((OpcionInt *)option)->valor);
+			line = option->titulo.getStr().c_str();// + " " + ((OpcionInt *)option)->description + Constant::intToString(*((OpcionInt *)option)->valor);
 			value = ((OpcionInt *)option)->description;
 		} else if (option->tipo == OPC_SHOW_TXT_VAL){
-			line = option->titulo;
+			line = option->titulo.getStr().c_str();
 			value = ((OpcionTxtAndValue *)option)->valor;
 			if (((OpcionTxtAndValue *)option)->callback == NULL){
 				valueColor = Constant::colors[clHighligtOption].sdlColor;
 			}
 		} else if (option->tipo == OPC_SHOW_DYNTXT_VAL){
-			line = option->titulo;
-			value = *((OpcionTxtAndDynValue *)option)->valor;
+			line = option->titulo.getStr().c_str();
+			OpcionTxtAndDynValue *OptVal = static_cast<OpcionTxtAndDynValue *>(option);
+			if (OptVal != NULL){
+				value = *(OptVal->valor);
+				if (OptVal->callback == NULL){
+					valueColor = Constant::colors[clHighligtOption].sdlColor;
+				}
+			}
+		} else if (option->tipo == OPC_SHOW_DYNTXT_PROG_VAL){
+			line = option->titulo.getStr().c_str();
+			OpcionTxtAndDynProgressValue *OptVal = static_cast<OpcionTxtAndDynProgressValue *>(option);
+			if (OptVal != NULL){
+				if (OptVal->progress != NULL && *(OptVal->progress) > 0.0f && *(OptVal->progress) < 1.0f){
+					char buffer[32];
+					sprintf_s(buffer, sizeof(buffer), "%.0f%%", *(OptVal->progress) * 100.0f);
+					value = buffer;
+				} else if (OptVal->kb != NULL && *(OptVal->kb) > 0.0f){
+					/* Descarga sin tamano conocido (servidor sin Content-Length): se
+					 * muestran los KB recibidos (en MB con un decimal a partir de 1000 KB). */
+					char buffer[32];
+					if (*(OptVal->kb) >= 1024.0f)
+						sprintf_s(buffer, sizeof(buffer), "%.1f MB", *(OptVal->kb) / 1024.0f);
+					else
+						sprintf_s(buffer, sizeof(buffer), "%.0f KB", *(OptVal->kb));
+					value = buffer;
+				} else {
+					value = *(OptVal->valor);
+				}
 
-			if (((OpcionTxtAndDynValue *)option)->callback == NULL){
-				valueColor = Constant::colors[clHighligtOption].sdlColor;
+				if (OptVal->callback == NULL && OptVal->color != NULL && *OptVal->color < clTotalColors){
+					valueColor = Constant::colors[*OptVal->color].sdlColor;
+				}
 			}
 		} else {
-			line = option->titulo;
+			line = option->titulo.getStr().c_str();
 		}
 
 		const int screenPos = listPos - this->iniPos;
@@ -2356,14 +2817,15 @@ void GestorMenus::draw(SDL_Surface *video_page){
         //Drawing a faded background selection rectangle
         if (listPos == this->curPos){
             int y = this->getY() + fontHeightRect;
-            //Gaining some extra fps when the screen resolution is low
 			SDL_Rect rectElem = {this->getX(), y, this->getW() - marginX, face_h};
+			
             if (video_page->h >= 480){
-				DrawRectAlpha(video_page, rectElem, Constant::colors[clBkgMenu].sdlColor, 190);
+				SDL_BlitSurface(selecAlphaRec, NULL, video_page, &rectElem);
             } else {
+				//Gaining some extra fps when the screen resolution is low
                 lineTextColor = Constant::colors[clWhite].sdlColor;
+				rect(video_page, rectElem.x - 1, rectElem.y - 1, rectElem.x + rectElem.w, rectElem.y + rectElem.h, Constant::colors[clBkgMenu].sdlColor);
             }
-			rect(video_page, rectElem.x - 1, rectElem.y - 1, rectElem.x + rectElem.w, rectElem.y + rectElem.h, Constant::colors[clBkgMenu].sdlColor);
         }
         
 		int marginIco = 0;
@@ -2593,7 +3055,7 @@ void GestorMenus::drawAskMenu(SDL_Surface *video_page) {
     rect(video_page, thumbRect.x - 1, thumbRect.y - 1, thumbRect.x + thumbRect.w + 1, thumbRect.y + thumbRect.h + 1, Constant::colors[clAskLine].sdlColor);
 
     Opcion* opt = menuAskSavestates->opciones[0];
-    Fonts::drawTextTransparent(video_page, fontMenu, opt->titulo.c_str(), 
+    Fonts::drawTextTransparent(video_page, fontMenu, opt->titulo.getStr().c_str(), 
                                  titleRect.x + marginTitle, titleRect.y + (titleRect.h - face_h_big) / 2, Constant::colors[clAskText].sdlColor, 0);
 
     if (opt->tipo == OPC_LISTA) {
@@ -2793,7 +3255,7 @@ void GestorMenus::drawSavestateWithImage(int i, OpcionSavestate *opcion, SDL_Sur
     const int fontHeightRect = screenPos * face_h_big;
     const int lineBackground = -1;
     SDL_Color lineTextColor = i == this->curPos ? Constant::colors[clBlack].sdlColor : Constant::colors[clWhite].sdlColor;
-	const std::string line = opcion->titulo;
+	const std::string line = opcion->titulo.getStr().c_str();
 	std::string rutaSelected;
 
 	drawSelectionBox(i, video_page, lineTextColor);
@@ -2819,13 +3281,8 @@ void GestorMenus::drawSavestateWithImage(int i, OpcionSavestate *opcion, SDL_Sur
 	
 	//Drawing the image
 	if (!rutaSelected.empty() && lastImagePath != rutaSelected){
-
 		std::string rutaImg = opcion->file.dir + Constant::getFileSep() + opcion->file.filename + STATE_IMG_EXT;
-		#ifdef _XBOX
-		//Filtramos nombres largos o caracteres extranyos
-		rutaImg = Constant::checkPath(rutaImg);
-		#endif
-		imageSavestate.loadImage(rutaImg);
+		imageSavestate.loadImage(rutaImg, video_page->format);
 		lastImagePath = opcion->file.filename;
 	}
 
@@ -3069,6 +3526,12 @@ std::string GestorMenus::restaurarCoreConfig(CfgLoader *refConfig){
 	return LanguageManager::instance()->get("menu.core.options.restore.applied");
 }
 
+std::string GestorMenus::restaurarJoyConfig(Joystick* joy){
+	LOG_DEBUG("Restaurando opciones del joystick a sus valores por defecto");
+	joy->clearRetroJoyIni();
+	return "";
+}
+
 std::string GestorMenus::guardarMainConfig(CfgLoader *refConfig){
 	LOG_DEBUG("Guardando valores principales de configuracion");
 	return refConfig->saveMainParams();
@@ -3095,6 +3558,27 @@ std::string GestorMenus::startScrapping(CONFIG_STATUS *st){
 		someSelected = scrapSelection[i].selected;
 	}
 
+	SCRAP_FROM origin = static_cast<SCRAP_FROM>(CfgLoader::configMain[cfg::scrapOrigin].valueInt);
+
+	if (origin == SC_SCREENCSRAPER){
+		if (Scrapper::isScrapping())
+			return LanguageManager::instance()->get("msg.scrapinprogress");
+		
+		InterlockedExchange(&CurlClient::g_abortScrapping, 0);
+
+		if (CfgLoader::configMain[cfg::scrapUser].valueStr.empty() || CfgLoader::configMain[cfg::scrapPass].valueStr.empty()){
+			return LanguageManager::instance()->get("msg.scrap.error.credentials.empty");
+		}
+
+		if (!Scrapper::userAuthenticated()){
+			return LanguageManager::instance()->get("msg.scrap.error.credentials.wrong");
+		}
+	} else if (origin == SC_THEGAMESDB){
+		if (CfgLoader::configMain[cfg::apikeytgdb].valueStr.empty()){
+			return LanguageManager::instance()->get("msg.scrap.error.api.empty");
+		}
+	}
+
 	if (someSelected){
 		*st = START_SCRAPPING;
 		if (menuScrapper->opciones.size() > 0) {
@@ -3102,7 +3586,7 @@ std::string GestorMenus::startScrapping(CONFIG_STATUS *st){
 			auto* baseOpt = menuScrapper->opciones.back();
 			OpcionExec<CONFIG_STATUS>* opcion = static_cast<OpcionExec<CONFIG_STATUS>*>(baseOpt);
 			if (opcion != nullptr) {
-				opcion->titulo = LanguageManager::instance()->get("menu.scrap.stop");
+				opcion->titulo.setStr(LanguageManager::instance()->get("menu.scrap.stop"));
 				opcion->execfunc = &GestorMenus::stopScrapping;
 			}
 		}
@@ -3122,8 +3606,9 @@ std::string GestorMenus::stopScrapping(CONFIG_STATUS *st){
 		auto* baseOpt = menuScrapper->opciones.back();
 		OpcionExec<CONFIG_STATUS>* opcion = static_cast<OpcionExec<CONFIG_STATUS>*>(baseOpt);
 		if (opcion != nullptr) {
-			InterlockedExchange(&CurlClient::g_abortScrapping, 1);
-			opcion->titulo = LanguageManager::instance()->get("menu.scrap.start");
+			if (Scrapper::isScrapping())
+				InterlockedExchange(&CurlClient::g_abortScrapping, 1);
+			opcion->titulo.setStr(LanguageManager::instance()->get("menu.scrap.start"));
 			opcion->execfunc = &GestorMenus::startScrapping;
 		}
 	}

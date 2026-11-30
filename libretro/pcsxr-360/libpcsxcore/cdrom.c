@@ -26,7 +26,7 @@
  * C linkage (C2894/C2733). Incluir <xtl.h> aqui, en contexto C++ puro (fuera de
  * cualquier extern "C"), asienta sus include-guards antes de que plugins.h lo
  * reintente dentro de extern "C". */
-#ifdef _XBOX
+#if defined(_XBOX) || defined(PCSXR360_WIN32)
 #include <xtl.h>
 #endif
 
@@ -36,6 +36,19 @@
 #include "misc.h"
 #include "ppf.h"
 #include "psxdma.h"
+
+/* [2026-11-04] PaRappa the Rapper (SCPS18002): el video de los creditos no
+ * arranca (el MDEC no recibe nada).  Durante un volcado L3+R3 se registra cada
+ * sector leido y lo que el juego saca por DMA3. */
+#include "gpu.h"   /* PCSXR_DIAG_INSTRUMENTATION */
+#if PCSXR_DIAG_INSTRUMENTATION
+extern volatile int g_duck_dump_active;
+extern void pcsxr_log();
+extern void mdec_diag_snapshot(void);
+/* Ademas del volcado: los 80 sectores que siguen a cada ReadN/ReadS. */
+volatile int g_cd_trace_left = 0;
+#define CD_TRACE_ON() (g_duck_dump_active || g_cd_trace_left > 0)
+#endif
 
 /* logging: desactivado en este port. Ademas evita el ##__VA_ARGS__ (GNU)
  * y define log_unhandled(), que no existe en este fork. */
@@ -437,6 +450,25 @@ static void setIrq(u8 irq, int log_cmd)
 #endif
 }
 
+#if PCSXR_DIAG_INSTRUMENTATION
+static u32 s_irq1_cyc;
+static void cd_diag_irq1(const char *tag)
+{
+	if (!CD_TRACE_ON())
+		return;
+	pcsxr_log(1, "[CD-IRQ1] %s dt=%u pc=%08X sr=%08X istat=%04X imask=%04X irqstat=%02X\n",
+		tag, (unsigned)(psxRegs.cycle - s_irq1_cyc), (unsigned)psxRegs.pc,
+		(unsigned)psxRegs.CP0.n.Status,
+		(unsigned)SWAP32(psxHu32ref_2(0x1070)), (unsigned)SWAP32(psxHu32ref_2(0x1074)),
+		(unsigned)cdr.IrqStat);
+}
+#define CD_DIAG_IRQ1_SET() (s_irq1_cyc = psxRegs.cycle)
+#define CD_DIAG_IRQ1(t) cd_diag_irq1(t)
+#else
+#define CD_DIAG_IRQ1_SET() ((void)0)
+#define CD_DIAG_IRQ1(t) ((void)0)
+#endif
+
 // timing used in this function was taken from tests on real hardware
 // (yes it's slow, but you probably don't want to modify it)
 void cdrLidSeekInterrupt(void)
@@ -742,6 +774,20 @@ static int cdrSeekTime(unsigned char *target)
 	if (cdr.DriveState == DRIVESTATE_PAUSED || cyclesSinceRS < cdReadTime *3/2)
 		seekTime += cdReadTime;
 
+	/* [2026-11-04] Con el motor parado (tras CdlStop) hay que arrancarlo
+	 * antes de buscar: ~1 s, como SwanStation (GetTicksForSeek suma
+	 * GetTicksForSpinUp() si !motor_on).  pcsx_rearmed no lo modela.
+	 * PaRappa the Rapper (Japon, SCPS18002): tras el video del logo para el
+	 * CD, arranca el XA+video de los creditos (Setloc/Setfilter/ReadS),
+	 * pone su contador de sectores a -16 y, tras preparar la escena, espera
+	 * (hasta 60 s) a que ese contador este en [0,150): o sea, a que llegue el
+	 * PRIMER sector.  Sin el arranque del motor los sectores llegaban en
+	 * seguida, el contador pasaba de 150 antes de que la escena empezara a
+	 * mirarlo y se quedaba esperando hasta el limite: pantalla en blanco con
+	 * el audio y luego el menu. */
+	if (cdr.DriveState == DRIVESTATE_STOPPED)
+		seekTime += PSXCLK;
+
 	//seekTime = MIN_VALUE(seekTime, PSXCLK * 2 / 3);
 	CDR_LOG("seek: %02d:%02d:%02d %.2f %.2f (%.2f) st %d di %d\n",
 		target[0], target[1], target[2], (float)seekTime / PSXCLK,
@@ -932,6 +978,7 @@ void cdrInterrupt(void) {
 		 * setIrq(), asi que la condicion evaluaba siempre sobre 0 y NUNCA se
 		 * entregaba DiskError (siempre DataReady).  Testear primero. */
 		setIrq((cdr.Irq1Pending & STATUS_ERROR) ? DiskError : DataReady, 0x1003);
+		CD_DIAG_IRQ1_SET();
 		cdr.Irq1Pending = 0;
 		return;
 	}
@@ -1423,12 +1470,31 @@ void cdrInterrupt(void) {
 				goto set_error;
 			}
 
+			/* [2026-11-11] Mismo destino con la busqueda aun en marcha: se
+			 * deja seguir, como DuckStation (GetTicksForSeek suma lo que le
+			 * queda a la busqueda en curso y la distancia es 0).  El menu del
+			 * CD de Tomb Raider 3 repite Setloc+Setmode+ReadS cada frame hasta
+			 * que llega el XA de la musica; cada ReadS reiniciaba la busqueda
+			 * con el tiempo de giro (hasta 8 medios sectores) y la lectura de
+			 * 1 sector, mas de un frame: no terminaba nunca y no sonaba. */
+			if (cdr.SetlocPending && cdr.Reading && cdr.DriveState == DRIVESTATE_SEEK &&
+			    (psxRegs.interrupt & (1 << PSXINT_CDREAD)) && memcmp(cdr.SetSector, cdr.SetSectorPlay, 3) == 0) {
+				cdr.SetlocPending = 0;
+				cdr.FileChannelSelected = 0;
+				cdr.AdpcmActive = 0;
+				SetPlaySeekRead(cdr.StatP, STATUS_SEEK);
+				start_rotating = 1;
+				break;
+			}
+
 			StopCdda();
 			if (cdr.SetlocPending) {
 				seekTime = cdrSeekTime(cdr.SetSector);
 				memcpy(cdr.SetSectorPlay, cdr.SetSector, 4);
 				cdr.SetlocPending = 0;
 			}
+			else if (cdr.DriveState == DRIVESTATE_STOPPED)
+				seekTime = PSXCLK;   /* [2026-11-04] arranque del motor: ver cdrSeekTime */
 			cdr.Reading = 1;
 			cdr.FileChannelSelected = 0;
 			cdr.AdpcmActive = 0;
@@ -1505,6 +1571,7 @@ static void cdrReadInterruptSetResult(unsigned char result)
 		CDR_LOG_I("%d:%02d:%02d irq miss, cmd=%02x irqstat=%02x\n",
 			cdr.SetSectorPlay[0], cdr.SetSectorPlay[1], cdr.SetSectorPlay[2],
 			cdr.CmdInProgress, cdr.IrqStat);
+		CD_DIAG_IRQ1("miss");
 		cdr.Irq1Pending = result;
 		// F1 2000 timing hack :(
 		// compensate for some csum func @80014380 taking too long
@@ -1515,6 +1582,7 @@ static void cdrReadInterruptSetResult(unsigned char result)
 	SetResultSize(1);
 	cdr.Result[0] = result;
 	setIrq((result & STATUS_ERROR) ? DiskError : DataReady, 0x1004);
+	CD_DIAG_IRQ1_SET();
 }
 
 static void cdrUpdateTransferBuf(const u8 *buf)
@@ -1630,6 +1698,14 @@ static void cdrReadInterrupt(void)
 	Sim Theme Park - no adpcm at all (zero)
 	*/
 
+#if PCSXR_DIAG_INSTRUMENTATION
+	if (g_cd_trace_left > 0)
+		g_cd_trace_left--;
+	if (CD_TRACE_ON())
+		pcsxr_log(1, "[CD-RD] %02X:%02X:%02X m%u f=%02X c=%02X sm=%02X ci=%02X entrega=%d irq=%02X pend=%02X modo=%02X\n",
+			buf[0], buf[1], buf[2], buf[3], subhdr->file, subhdr->chan, subhdr->mode, subhdr->coding,
+			deliver_data, cdr.IrqStat, cdr.Irq1Pending, cdr.Mode);
+#endif
 	if (deliver_data)
 		cdrReadInterruptSetResult(cdr.StatP);
 
@@ -1709,6 +1785,25 @@ void cdrWrite1(unsigned char rt) {
 	SysPrintf(" @%08x\n", psxRegs.pc);
 #endif
 
+#if PCSXR_DIAG_INSTRUMENTATION
+	/* [2026-11-04] PaRappa (Japon): cada comando del CD (salvo los de sondeo
+	 * 01/10/11), con sus parametros, el sector por el que va y si el
+	 * controlador estaba ocupado.  Hasta 400. */
+	{
+		static unsigned s_cd_cmd_log = 0;
+		if (rt == 0x06 || rt == 0x1B)
+			g_cd_trace_left = 80;
+		if (rt != 0x01 && rt != 0x10 && rt != 0x11 && s_cd_cmd_log < 400u) {
+			s_cd_cmd_log++;
+			pcsxr_log(1, "[CD-CMD] %02X p%u=%02X %02X %02X %02X en=%02X:%02X:%02X ocupado=%03X modo=%02X estado=%02X cyc=%u pc=%08X\n",
+				rt, (unsigned)cdr.ParamC, cdr.Param[0], cdr.Param[1], cdr.Param[2], cdr.Param[3],
+				cdr.SetSectorPlay[0], cdr.SetSectorPlay[1], cdr.SetSectorPlay[2], (unsigned)cdr.CmdInProgress,
+				cdr.Mode, cdr.StatP, (unsigned)psxRegs.cycle, (unsigned)psxRegs.pc);
+		}
+	}
+
+#endif
+
 	cdr.ResultReady = 0;
 	cdr.Ctrl |= 0x80;
 
@@ -1782,6 +1877,8 @@ void cdrWrite3(unsigned char rt) {
 	case 0:
 		break; // transfer
 	case 1:
+		if ((cdr.IrqStat & rt & 7) == DataReady)
+			CD_DIAG_IRQ1("ack");
 		if (cdr.IrqStat & rt) {
 			u32 nextCycle = psxRegs.intCycle[PSXINT_CDR].sCycle
 				+ psxRegs.intCycle[PSXINT_CDR].cycle;
@@ -1886,6 +1983,16 @@ void psxDma3(u32 madr, u32 bcr, u32 chcr) {
 			size = DATA_SIZE - cdr.FifoOffset;
 			if (size > (int)cdsize)
 				size = cdsize;
+#if PCSXR_DIAG_INSTRUMENTATION
+			if (CD_TRACE_ON()) {
+				const u8 *t = cdr.Transfer;
+				const u8 *d = cdr.Transfer + cdr.FifoOffset;
+				mdec_diag_snapshot();
+				pcsxr_log(1, "[CD-DMA] %02X:%02X:%02X sm=%02X off=%u n=%u fifo=%u datos=%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+					t[0], t[1], t[2], t[6], (unsigned)cdr.FifoOffset, (unsigned)cdsize, (unsigned)cdr.FifoSize,
+					d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]);
+			}
+#endif
 			if (size > 0)
 			{
 				memcpy(ptr, cdr.Transfer + cdr.FifoOffset, size);
@@ -1898,12 +2005,27 @@ void psxDma3(u32 madr, u32 bcr, u32 chcr) {
 			psxCpu->Clear(madr, cdsize / 4);
 
 			cycles = (cdsize / 4) * 24;
-			set_event(PSXINT_CDRDMA, cycles);
 
 			HW_DMA3_CHCR_2 &= SWAPu32(~0x10000000);
 			if (chcr & 0x100) {
+				set_event(PSXINT_CDRDMA, cycles);
 				HW_DMA3_MADR_2 = SWAPu32(madr + cdsize);
 				HW_DMA3_BCR_2 &= SWAPu32(0xffff0000);
+			}
+			else {
+				/* [2026-11-04] Sin "chopping" la DMA del CD DETIENE la CPU hasta
+				 * terminar: cuando el juego vuelve a ejecutar, ya ha acabado y su
+				 * IRQ esta levantada.  Upstream lo hace saltando el reloj
+				 * (psxRegs.cycle += cycles - 20), que aqui se quito por el ritmo
+				 * de frames (ver abajo).  Sin ese salto, la DMA seguia "en curso"
+				 * (cdsize/4)*24 ciclos con la CPU ya corriendo: PaRappa the
+				 * Rapper (Japon) lee el ultimo bloque de cada frame STR con la IRQ
+				 * del canal 3 activada y la vuelve a apagar enseguida; la IRQ
+				 * llegaba tarde, con el canal ya apagado, el frame no quedaba
+				 * marcado como completo y el video de los creditos no arrancaba
+				 * nunca.  Se termina aqui mismo: lo que ve la CPU es lo de upstream
+				 * y el reloj no salta. */
+				cdrDmaInterrupt();
 			}
 			/* Port 360: el cdrom.c moderno hacia aqui
 			 *     else { psxRegs.cycle += cycles - 20; }

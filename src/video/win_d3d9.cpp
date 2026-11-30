@@ -7,7 +7,8 @@
  *   - La textura del juego es DYNAMIC + DEFAULT y se sube por frame
  *     (1 memcpy) en lugar del zero-copy con lock permanente de Xenon.
  *   - Vertices con la regla del medio pixel de D3D9 PC (-0.5 en x/y).
- *   - Manejo basico de device-lost (reset de recursos DEFAULT).
+ *   - Manejo basico de device-lost (reset de recursos DEFAULT).  Con D3D9Ex
+ *     (Vista+) el device no se pierde y nada se recrea: ver g_d3dEx.
  *
  * Los shaders (HLSL ps_3_0) son identicos a los de Xbox.
  */
@@ -51,6 +52,16 @@ typedef struct { float x, y, z, rhw; float u, v; } VTX;
 /* ---- Estado del modulo ---- */
 static LPDIRECT3D9            g_d3d        = NULL;
 static LPDIRECT3DDEVICE9      g_dev        = NULL;
+/* [xbox64, 2026-10-27] Las mismas dos, vistas como D3D9Ex (Vista+), o NULL si
+ * el sistema no lo tiene y se va por el camino clasico.  Con un device Ex el
+ * device no se pierde al cambiar de pantalla o de modo y los recursos
+ * D3DPOOL_DEFAULT sobreviven, que es lo que necesita un core que dibuja en
+ * NUESTRO device (xbox64: render target, Z INTZ, vertex buffers, texturas...):
+ * con el device clasico el Reset falla mientras esos recursos sigan vivos y la
+ * imagen se queda congelada.  g_d3d/g_dev apuntan al MISMO objeto: un solo
+ * Release.  Ver WinD3D9_Init. */
+static IDirect3D9Ex*          g_d3dEx      = NULL;
+static IDirect3DDevice9Ex*    g_devEx      = NULL;
 static D3DPRESENT_PARAMETERS  g_pp;
 static int                    g_bbw = 0, g_bbh = 0;     /* backbuffer */
 
@@ -59,6 +70,16 @@ static SDL_Surface*           g_game_surf  = NULL;       /* fuente CPU (core res
 static int                    g_tex_w = 0, g_tex_h = 0;
 static D3DFORMAT              g_tex_fmt    = D3DFMT_X8R8G8B8;
 static int                    g_tex_bpp    = 32;
+
+/* [xbox64, 2026-10-26] Textura de un core que renderiza con D3D (env 30003),
+ * como g_extGameTex en SDL_xboxvideo.c.  NO es nuestra: no se libera ni se
+ * recrea aqui.  Mientras esta puesta manda ella en s0, y SUS dimensiones en
+ * el quad y en c1; g_game_tex/g_game_surf se quedan como estaban para cuando
+ * se retire.  GAME_W/GAME_H dan el tamano de la que alimenta el quad. */
+static LPDIRECT3DTEXTURE9     g_ext_tex    = NULL;
+static int                    g_ext_w = 0, g_ext_h = 0;
+#define GAME_W (g_ext_tex ? g_ext_w : g_tex_w)
+#define GAME_H (g_ext_tex ? g_ext_h : g_tex_h)
 
 static LPDIRECT3DVERTEXBUFFER9 g_vb        = NULL;       /* 3 verts: triangulo fullscreen */
 static VTX                    g_verts[3];
@@ -288,8 +309,8 @@ void HLSLBackground::draw() {
 	 * resolucion del backbuffer, al volver del menu el efecto muestrea con
 	 * offsets erroneos y "desaparece". El fondo debe ser transparente al
 	 * pipeline del juego. */
-	if (g_tex_w > 0) {
-		float cGameDims[4] = { (float)g_tex_w, (float)g_tex_h, 0, 0 };
+	if (GAME_W > 0) {
+		float cGameDims[4] = { (float)GAME_W, (float)GAME_H, 0, 0 };
 		m_dev->SetPixelShaderConstantF(1, cGameDims, 1);
 	}
 }
@@ -362,11 +383,19 @@ static LPDIRECT3DTEXTURE9 CreateLUT(const SalviaShaderLut* src)
 
     if (!src || !src->pixels || src->width <= 0 || src->height <= 0) return NULL;
 
-    if (FAILED(g_dev->CreateTexture(src->width, src->height, 1, 0, D3DFMT_A8R8G8B8,
-                                    D3DPOOL_MANAGED, &tex, NULL)) || !tex)
+    /* [xbox64] Con D3D9Ex no existe D3DPOOL_MANAGED (CreateTexture falla): ahi
+     * va DYNAMIC en DEFAULT, que con Ex tambien sobrevive a todo. */
+    if (g_devEx)
+    {
+        if (FAILED(g_dev->CreateTexture(src->width, src->height, 1, D3DUSAGE_DYNAMIC,
+                                        D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)) || !tex)
+            return NULL;
+    }
+    else if (FAILED(g_dev->CreateTexture(src->width, src->height, 1, 0, D3DFMT_A8R8G8B8,
+                                         D3DPOOL_MANAGED, &tex, NULL)) || !tex)
         return NULL;
 
-    if (FAILED(tex->LockRect(0, &lr, NULL, 0))) { tex->Release(); return NULL; }
+    if (FAILED(tex->LockRect(0, &lr, NULL, g_devEx ? D3DLOCK_DISCARD : 0))) { tex->Release(); return NULL; }
     for (y = 0; y < src->height; y++)
         memcpy((unsigned char*)lr.pBits + y * lr.Pitch,
                src->pixels + (size_t)y * src->pitch, (size_t)src->width * 4);
@@ -607,7 +636,7 @@ void XBOX_SelectEffect(int effectID)
     /* 2. c1 = textureDims, SIEMPRE. Antes habia efectos que no lo escribian;
           ponerlo de mas es inocuo (cuesta 4 floats por cambio de efecto, no
           por frame) y elimina la casuistica. */
-    dims[0] = (float)g_tex_w; dims[1] = (float)g_tex_h; dims[2] = 0; dims[3] = 0;
+    dims[0] = (float)GAME_W; dims[1] = (float)GAME_H; dims[2] = 0; dims[3] = 0;
     g_dev->SetPixelShaderConstantF(1, dims, 1);
 
     /* 3. Sampler s0: filtro y wrap SIEMPRE. Escribir el wrap incondicionalmente
@@ -635,8 +664,8 @@ void XBOX_SelectEffect(int effectID)
         g_dev->SetSamplerState(s, D3DSAMP_ADDRESSV, MapWrap(pass->luts[i].wrap));
     }
 
-    if (!g_fullscreen && g_tex_w > 0)
-        UpdateVertexBuffer(g_tex_w, g_tex_h, g_aspect);
+    if (!g_fullscreen && GAME_W > 0)
+        UpdateVertexBuffer(GAME_W, GAME_H, g_aspect);
 }
 
 /* =====================================================================
@@ -774,7 +803,7 @@ static void DrawOverlay(void)
      * Se usa g_activePS -el puntero ya validado por SelectEffect- y NO
      * g_compiled[g_current_effect]: esto corre cada frame con el menu abierto,
      * y un NULL aqui seria pantalla negra en Xenon. */
-    g_dev->SetTexture(0, g_game_tex);
+    g_dev->SetTexture(0, g_ext_tex ? g_ext_tex : g_game_tex);
     g_dev->SetStreamSource(0, g_vb, 0, sizeof(VTX));
     g_dev->SetPixelShader(g_activePS ? g_activePS : g_fallbackPS);
     g_dev->SetSamplerState(0, D3DSAMP_MINFILTER, g_current_filter);
@@ -844,19 +873,196 @@ SDL_Surface* WinD3D9_SetGameMode(int width, int height, int bpp)
 }
 
 /* =====================================================================
+ * [xbox64, 2026-10-26] Cores que renderizan con Direct3D (env 30002/30003
+ * de salvia.cpp).  Port de lo mismo en SDL_xboxvideo.c; el porque largo esta
+ * alli y en salvia.cpp.
+ * =================================================================== */
+
+/* NUESTRO PIPELINE, NO EL QUE DEJE EL CORE (XBOX_SetupQuadState).  Un core
+ * que comparte el device deja puestos su vertex shader y su declaracion, su
+ * viewport, la Z, el scissor y el blend, sus constantes c0..c7 (c1 es el
+ * textureDims de nuestros presets) y texturas en s1..s3 (las LUT).  El render
+ * target y la Z ya los devuelve el core al acabar su frame
+ * (xenon64_video_frame_end).  Para los cores que entregan pixeles esto pone
+ * los valores que ya tenian; el SelectEffect, que rehace c1 y los samplers,
+ * solo con textura externa, como en la Xbox. */
+static void SetupQuadState(void)
+{
+    D3DVIEWPORT9 vp;
+
+    g_dev->SetVertexShader(NULL);
+    g_dev->SetFVF(VTX_FVF);   /* y fuera la declaracion de vertices del core */
+    g_dev->SetStreamSource(0, g_vb, 0, sizeof(VTX));
+
+    /* Al tamano del back buffer: el core deja el suyo (640x480 del N64). */
+    vp.X = 0;
+    vp.Y = 0;
+    vp.Width  = g_pp.BackBufferWidth;
+    vp.Height = g_pp.BackBufferHeight;
+    vp.MinZ = 0.0f;
+    vp.MaxZ = 1.0f;
+    g_dev->SetViewport(&vp);
+
+    g_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    g_dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    g_dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    g_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    g_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    g_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0000000F);
+    g_dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    g_dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+
+    g_dev->SetPixelShader(g_activePS ? g_activePS : g_fallbackPS);
+    g_dev->SetSamplerState(0, D3DSAMP_MINFILTER, g_current_filter);
+    g_dev->SetSamplerState(0, D3DSAMP_MAGFILTER, g_current_filter);
+    g_dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+
+    if (g_ext_tex)
+        XBOX_SelectEffect(g_current_effect);
+}
+
+void* SDL_XBOX_GetD3DDevice(void)
+{
+    return (void *)g_dev;
+}
+
+int SDL_XBOX_SetExternalGameTexture(void *texture, int width, int height)
+{
+    if (!g_dev) return 0;
+
+    if (g_cs_init) EnterCriticalSection(&g_cs);
+
+    if (!texture || width <= 0 || height <= 0) {
+        /* Vuelta al camino normal: el core va a liberar la suya. */
+        g_ext_tex = NULL;
+        g_ext_w = 0;
+        g_ext_h = 0;
+        g_dev->SetTexture(0, g_game_tex);
+    } else {
+        g_ext_tex = (LPDIRECT3DTEXTURE9)texture;
+        g_ext_w = width;
+        g_ext_h = height;
+        g_dev->SetTexture(0, g_ext_tex);
+    }
+    /* El quad (letterbox, escalado entero) y c1 con el tamano que manda. */
+    if (GAME_W > 0)
+        UpdateVertexBuffer(GAME_W, GAME_H, g_aspect);
+    XBOX_SelectEffect(g_current_effect);
+
+    if (g_cs_init) LeaveCriticalSection(&g_cs);
+    return 1;
+}
+
+bool SDL_XBOX_hasExternalGameTexture(int *w, int *h){
+	*w = g_ext_w;
+	*h = g_ext_h;
+	return g_ext_tex && g_ext_w > 0 && g_ext_h > 0;
+}
+
+/* La miniatura del savestate cuando la imagen la pinta el core.  En PC no hay
+ * tileado: GetRenderTargetData a una superficie SYSTEMMEM (por eso la textura
+ * del core es D3DUSAGE_RENDERTARGET) y, si el tamano pedido es otro, D3DX la
+ * escala en CPU.  Una vez por savestate. */
+int SDL_XBOX_CaptureGameTexture(void *dst, int w, int h)
+{
+    static LPDIRECT3DSURFACE9 s_sys = NULL;   /* SYSTEMMEM, del tamano de la del core */
+    static int                s_sysW = 0, s_sysH = 0;
+    static D3DFORMAT          s_sysFmt = D3DFMT_UNKNOWN;
+
+    LPDIRECT3DSURFACE9 src = NULL;
+    LPDIRECT3DSURFACE9 fin = NULL;
+    D3DSURFACE_DESC    desc;
+    D3DLOCKED_RECT     lr;
+    HRESULT            hr;
+    int                y;
+
+    if (!dst || w <= 0 || h <= 0 || !g_dev || !g_ext_tex)
+        return 0;
+
+    if (g_cs_init) EnterCriticalSection(&g_cs);
+
+    if (FAILED(g_ext_tex->GetSurfaceLevel(0, &src)) || !src) {
+        if (g_cs_init) LeaveCriticalSection(&g_cs);
+        return 0;
+    }
+    src->GetDesc(&desc);
+
+    if (s_sys && (s_sysW != (int)desc.Width || s_sysH != (int)desc.Height || s_sysFmt != desc.Format)) {
+        s_sys->Release();
+        s_sys = NULL;
+    }
+    if (!s_sys) {
+        if (FAILED(g_dev->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format,
+                                                      D3DPOOL_SYSTEMMEM, &s_sys, NULL))) {
+            s_sys = NULL;
+            src->Release();
+            if (g_cs_init) LeaveCriticalSection(&g_cs);
+            return 0;
+        }
+        s_sysW = (int)desc.Width;
+        s_sysH = (int)desc.Height;
+        s_sysFmt = desc.Format;
+    }
+
+    hr = g_dev->GetRenderTargetData(src, s_sys);
+    src->Release();
+    if (FAILED(hr)) {
+        if (g_cs_init) LeaveCriticalSection(&g_cs);
+        return 0;
+    }
+
+    /* Tal cual si ya es lo pedido en 32 bits; si no, D3DX escala y convierte. */
+    if (w == s_sysW && h == s_sysH &&
+        (s_sysFmt == D3DFMT_A8R8G8B8 || s_sysFmt == D3DFMT_X8R8G8B8)) {
+        fin = s_sys;
+        fin->AddRef();
+    } else {
+        if (FAILED(g_dev->CreateOffscreenPlainSurface(w, h, D3DFMT_A8R8G8B8,
+                                                      D3DPOOL_SYSTEMMEM, &fin, NULL))) {
+            if (g_cs_init) LeaveCriticalSection(&g_cs);
+            return 0;
+        }
+        if (FAILED(D3DXLoadSurfaceFromSurface(fin, NULL, NULL, s_sys, NULL, NULL,
+                                              D3DX_FILTER_LINEAR, 0))) {
+            fin->Release();
+            if (g_cs_init) LeaveCriticalSection(&g_cs);
+            return 0;
+        }
+    }
+
+    if (FAILED(fin->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
+        fin->Release();
+        if (g_cs_init) LeaveCriticalSection(&g_cs);
+        return 0;
+    }
+    /* Fila a fila: el pitch de la superficie no tiene por que ser w*4. */
+    for (y = 0; y < h; ++y)
+        memcpy((unsigned char *)dst + (size_t)y * (size_t)w * 4,
+               (unsigned char *)lr.pBits + (size_t)y * (size_t)lr.Pitch,
+               (size_t)w * 4);
+    fin->UnlockRect();
+    fin->Release();
+
+    if (g_cs_init) LeaveCriticalSection(&g_cs);
+    return 1;
+}
+
+/* =====================================================================
  * Ajustes en caliente (mismos nombres que en Xbox).
  * =================================================================== */
 void SDL_XBOX_SetDisplaySize(float aspect_ratio)
 {
     g_aspect = aspect_ratio;
-    UpdateVertexBuffer(g_tex_w, g_tex_h, aspect_ratio);
+    UpdateVertexBuffer(GAME_W, GAME_H, aspect_ratio);
     if (g_dev) g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
 }
 
 void SDL_XBOX_SetDisplayFullscreen(int fullscreen)
 {
     g_fullscreen = fullscreen;
-    UpdateVertexBuffer(g_tex_w, g_tex_h, g_aspect);
+    UpdateVertexBuffer(GAME_W, GAME_H, g_aspect);
     if (g_dev) g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
 }
 
@@ -864,14 +1070,14 @@ void SDL_XBOX_SetDisplayOverflow(int type)
 {
     g_scale_type = type;
     g_overflow   = (type != 0);   /* reduce(0) recorta a pantalla; increase y 1x-5x pueden salirse */
-    UpdateVertexBuffer(g_tex_w, g_tex_h, g_aspect);
+    UpdateVertexBuffer(GAME_W, GAME_H, g_aspect);
     if (g_dev) g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
 }
 
 void SDL_XBOX_SetRotation(int rotation)
 {
     g_rotation = (rotation >= 0 && rotation <= 3) ? rotation : 0;
-    UpdateVertexBuffer(g_tex_w, g_tex_h, g_aspect);
+    UpdateVertexBuffer(GAME_W, GAME_H, g_aspect);
     if (g_dev) g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
 }
 
@@ -973,7 +1179,7 @@ static int RecreateDefaultResources(void)
         if (FAILED(g_dev->CreateTexture(g_tex_w, g_tex_h, 1, D3DUSAGE_DYNAMIC,
                                         fmt, D3DPOOL_DEFAULT, &g_game_tex, NULL)))
             return 0;
-        UpdateVertexBuffer(g_tex_w, g_tex_h, g_aspect);
+        UpdateVertexBuffer(GAME_W, GAME_H, g_aspect);
         g_dev->SetTexture(0, g_game_tex);
         g_dev->SetStreamSource(0, g_vb, 0, sizeof(VTX));
         g_dev->SetFVF(VTX_FVF);
@@ -991,15 +1197,40 @@ static int RecreateDefaultResources(void)
     return 1;
 }
 
+/* [xbox64, 2026-10-27] El Reset del device Ex: ResetEx CONSERVA los recursos
+ * (los nuestros y los del core), asi que no se suelta ni se recrea nada.  Lo
+ * que si se pierde es el estado del device: el del quad lo repone
+ * SetupQuadState en cada Present, y el del core lo repone su propio bind al
+ * empezar cada pasada.  0 si no hay device Ex o el ResetEx falla. */
+static int ResetExConservando(void)
+{
+    if (!g_devEx) return 0;
+    if (FAILED(g_devEx->ResetEx(&g_pp, NULL))) {
+        OutputDebugStringA("WinD3D9: ResetEx fallo\n");
+        return 0;
+    }
+    if (g_game_tex) g_dev->SetTexture(0, g_game_tex);
+    if (g_vb) {
+        g_dev->SetStreamSource(0, g_vb, 0, sizeof(VTX));
+        g_dev->SetFVF(VTX_FVF);
+    }
+    XBOX_SelectEffect(g_current_effect);
+    g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
+    return 1;
+}
+
 /* Contrapartida de la version de Xbox 360, donde el intervalo de presentacion
  * es un render state (D3DRS_PRESENTINTERVAL) y se cambia sin Reset.
  *
  * En D3D9 de escritorio ese render state NO existe: el intervalo vive en los
- * present parameters y cambiarlo exige un Reset del device, que es justo lo que
- * hay que evitar (invalida los recursos D3DPOOL_DEFAULT que el core tiene en el
- * device compartido).  Asi que aqui es un no-op deliberado: la build de Windows
- * es de desarrollo y se queda con el vsync que pidio el usuario.  El vsync
- * adaptativo de Sync solo actua en la consola, que es donde el core no llega.
+ * present parameters y cambiarlo exige un Reset del device.  Con el device
+ * clasico ese Reset invalida los recursos D3DPOOL_DEFAULT que el core tiene en
+ * el device compartido; con el Ex (ResetExConservando) ya no, pero sigue
+ * siendo un Reset entero y el vsync adaptativo de Sync lo pediria a menudo.
+ * Asi que aqui sigue siendo un no-op deliberado: la build de Windows es de
+ * desarrollo y se queda con el vsync que pidio el usuario (SDL_XBOX_SetVSync).
+ * El vsync adaptativo de Sync solo actua en la consola, que es donde el core
+ * no llega.
  *
  * Si algun dia hace falta en Windows, la via seria una cadena de swap propia
  * (IDirect3DSwapChain9) o D3DPRESENT_DONOTWAIT en el Present, no un Reset. */
@@ -1073,6 +1304,14 @@ void SDL_XBOX_SetVSync(int enable)
     g_vsync = enable ? 1 : 0;
     g_pp.PresentationInterval = g_vsync ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE;
 
+    /* [xbox64] Con device Ex: ResetEx sin soltar nada (ver ResetExConservando).
+     * Lo de abajo es el camino del device clasico. */
+    if (g_devEx) {
+        ResetExConservando();
+        if (g_cs_init) LeaveCriticalSection(&g_cs);
+        return;
+    }
+
     /* Liberar recursos GPU del HLSL background ANTES del Reset.
      * m_vb y los pixel shaders son D3DPOOL_DEFAULT y se destruyen
      * con el Reset; sin esto quedan como dangling pointers. */
@@ -1121,7 +1360,7 @@ void SDL_XBOX_SetVSync(int enable)
         g_dev->SetFVF(VTX_FVF);
     }
     XBOX_SelectEffect(g_current_effect);
-    UpdateVertexBuffer(g_tex_w, g_tex_h, g_aspect);
+    UpdateVertexBuffer(GAME_W, GAME_H, g_aspect);
 
     /* Recrear recursos GPU del overlay (g_ovl_surf preservado) */
     if (g_ovl_surf) InitOverlay();
@@ -1154,14 +1393,17 @@ void WinD3D9_Present(void)
     D3DLOCKED_RECT lr;
     HRESULT hr;
 
-    if (!g_dev || !g_game_tex || !g_game_surf) return;
+    if (!g_dev || !g_vb) return;
+    /* [xbox64] Con textura externa la imagen ya esta en la GPU (la pinta el
+     * core) y g_game_tex/g_game_surf no participan. */
+    if (!g_ext_tex && (!g_game_tex || !g_game_surf)) return;
 
     if (g_cs_init) EnterCriticalSection(&g_cs);
 
     /* Subir el frame del core (g_game_surf) a la textura dinamica. Copiamos
        exactamente w*bpp por fila (los pitches de origen y destino pueden
        diferir por padding). */
-    if (SUCCEEDED(g_game_tex->LockRect(0, &lr, NULL, D3DLOCK_DISCARD))) {
+    if (!g_ext_tex && SUCCEEDED(g_game_tex->LockRect(0, &lr, NULL, D3DLOCK_DISCARD))) {
         int y;
         int rb = g_game_surf->w * g_game_surf->format->BytesPerPixel;
         if (rb > lr.Pitch) rb = lr.Pitch;
@@ -1173,10 +1415,14 @@ void WinD3D9_Present(void)
 
     if (g_ovl_enabled) UploadOverlay();
 
+    /* [xbox64] Nuestro pipeline, no el del core.  ANTES del Clear, para que
+     * el scissor apagado le deje borrar el back buffer entero. */
+    SetupQuadState();
+
     g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
 
     if (SUCCEEDED(g_dev->BeginScene())) {
-        g_dev->SetTexture(0, g_game_tex);
+        g_dev->SetTexture(0, g_ext_tex ? g_ext_tex : g_game_tex);
         g_dev->SetStreamSource(0, g_vb, 0, sizeof(VTX));
         g_dev->SetFVF(VTX_FVF);
         DrawMainQuad();
@@ -1189,7 +1435,23 @@ void WinD3D9_Present(void)
     }
 
     hr = g_dev->Present(NULL, NULL, NULL, NULL);
-    if (hr == D3DERR_DEVICELOST)
+    if (g_devEx) {
+        /* [xbox64] Device Ex: S_PRESENT_OCCLUDED / S_PRESENT_MODE_CHANGED son
+         * exitos (ventana tapada, cambio de modo o de pantalla) y no hay que
+         * hacer nada.  Si aun asi llega un "perdido", ResetEx sin soltar
+         * recursos.  DEVICEREMOVED/HUNG (driver reiniciado, GPU quitada) exige
+         * recrear el device entero: no se hace, solo se avisa una vez. */
+        if (hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICENOTRESET)
+            ResetExConservando();
+        else if (hr == D3DERR_DEVICEREMOVED || hr == D3DERR_DEVICEHUNG) {
+            static int avisado = 0;
+            if (!avisado) {
+                avisado = 1;
+                OutputDebugStringA("WinD3D9: device Ex quitado o colgado (driver reiniciado?)\n");
+            }
+        }
+    }
+    else if (hr == D3DERR_DEVICELOST)
         HandleDeviceLost();
 
     if (g_cs_init) LeaveCriticalSection(&g_cs);
@@ -1206,7 +1468,21 @@ int WinD3D9_Init(HWND hwnd, int bbw, int bbh)
     if (g_dev) return 1; /* ya inicializado */
     if (!hwnd || bbw <= 0 || bbh <= 0) return 0;
 
-    g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    /* [xbox64, 2026-10-27] D3D9Ex si el sistema lo tiene (Vista+): ver g_d3dEx.
+     * Por GetProcAddress para no depender del simbolo al enlazar; sin el (XP)
+     * se sigue por Direct3DCreate9 y el device clasico de siempre. */
+    {
+        typedef HRESULT (WINAPI *PFN_Direct3DCreate9Ex)(UINT, IDirect3D9Ex **);
+        HMODULE hd3d9 = GetModuleHandleA("d3d9.dll");
+        PFN_Direct3DCreate9Ex crearEx = hd3d9
+            ? (PFN_Direct3DCreate9Ex)GetProcAddress(hd3d9, "Direct3DCreate9Ex") : NULL;
+        if (crearEx && SUCCEEDED(crearEx(D3D_SDK_VERSION, &g_d3dEx)) && g_d3dEx)
+            g_d3d = g_d3dEx;   /* el mismo objeto visto como IDirect3D9 */
+        else
+            g_d3dEx = NULL;
+    }
+    if (!g_d3d)
+        g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
     if (!g_d3d) return 0;
 
     if (FAILED(g_d3d->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &dm)))
@@ -1215,7 +1491,7 @@ int WinD3D9_Init(HWND hwnd, int bbw, int bbh)
     if (SUCCEEDED(g_d3d->GetDeviceCaps(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &caps))) {
         if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0)) {
             OutputDebugStringA("WinD3D9: GPU sin soporte ps_3_0\n");
-            g_d3d->Release(); g_d3d = NULL;
+            g_d3d->Release(); g_d3d = NULL; g_d3dEx = NULL;
             return 0;
         }
     }
@@ -1234,11 +1510,31 @@ int WinD3D9_Init(HWND hwnd, int bbw, int bbh)
     /* MULTITHREADED: el watcher thread (th_printLoading) puede llamar a
        WinD3D9_Present. FPU_PRESERVE: que D3D no cambie la FPU a precision
        simple y rompa el timing/matematicas del resto de Salvia. */
-    if (FAILED(g_d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
-            D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE,
-            &g_pp, &g_dev))) {
-        g_d3d->Release(); g_d3d = NULL;
-        return 0;
+    {
+        const DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED |
+                            D3DCREATE_FPU_PRESERVE;
+
+        /* [xbox64] Device Ex (en ventana, sin modo de pantalla).  Si falla, se
+         * suelta el objeto Ex y se vuelve al camino clasico entero: un
+         * CreateDevice desde un IDirect3D9Ex tambien sigue las reglas de Ex
+         * (sin D3DPOOL_MANAGED), y lo de abajo las da por no puestas. */
+        if (g_d3dEx) {
+            if (SUCCEEDED(g_d3dEx->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+                                                  flags, &g_pp, NULL, &g_devEx)) && g_devEx) {
+                g_dev = g_devEx;   /* el mismo objeto visto como IDirect3DDevice9 */
+                OutputDebugStringA("WinD3D9: device D3D9Ex\n");
+            } else {
+                g_devEx = NULL;
+                g_d3d->Release(); g_d3d = NULL; g_d3dEx = NULL;
+                g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
+                if (!g_d3d) return 0;
+            }
+        }
+        if (!g_dev && FAILED(g_d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+                                                 flags, &g_pp, &g_dev))) {
+            g_d3d->Release(); g_d3d = NULL;
+            return 0;
+        }
     }
 
     g_bbw = bbw; g_bbh = bbh;
@@ -1275,8 +1571,11 @@ void WinD3D9_Shutdown(void)
     g_hlslBkg.shutdown();
     if (g_vb) { g_vb->Release(); g_vb = NULL; }
     DestroyShaders();
+    /* g_devEx/g_d3dEx son los mismos objetos: un solo Release (ver g_d3dEx). */
     if (g_dev) { g_dev->Release(); g_dev = NULL; }
     if (g_d3d) { g_d3d->Release(); g_d3d = NULL; }
+    g_devEx = NULL;
+    g_d3dEx = NULL;
 
     if (g_cs_init) {
         LeaveCriticalSection(&g_cs);

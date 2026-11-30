@@ -19,6 +19,7 @@ I had grown weary of juggling a multitude of different emulators, each requiring
 * **Cheats support** with automatic cheats download from [libretro database](https://github.com/libretro/libretro-database)
 * Image and description **scraper** from screenscraper.fr
 * **F.A.Q and Walktrough** viewer from gamefaqs.gamespot.com
+* **Bios anb sbi** files downloader for each core
 * **Fast forward**
 * **Navigate zipped files** and load contained games directly (they need to have a symbol @ as the first letter to be opened. Search "htgdb-gamepacks" in archive.org and you will thank me XD)
 * **Disc control** to change disks on PSX, SegaCD, PC Engine CD and multi-disk Commodore 64 / Amiga / Atari 
@@ -32,7 +33,7 @@ I had grown weary of juggling a multitude of different emulators, each requiring
 * Game **library search filters** (for FBNeo, FBANext and Mame 2003 plus)
 * **Per-core** libretro configuration
 * **Background music** for each system
-
+* **Menu Languages**: Spanish, English, Italian, French, German, Portuguese, Polish, Russian, Swedish, Turkish, Norwegian, Dutch, Japanese, Korean, Traditional Chinese, Simplified Chinese
 
 ## Emulators
 Salvia provides the following emulators from the latests releases:
@@ -51,6 +52,7 @@ Salvia provides the following emulators from the latests releases:
   - gambatte
 * Game Boy Advance
   - vba-next
+  - mgba (with d3d acceleration!)
 * Nintendo 64
   - xbox64 (port of wii64 with GLideN64 improvements) 
 * PC Engine/Turbografx-16/PC Engine CD
@@ -77,10 +79,14 @@ Salvia provides the following emulators from the latests releases:
   - mame-2003-plus
 * MSX
   - FBNeo
+* MSX/MSX2/MSX2+
+  - blueMSX
 * Spectrum  
   - FBNeo
 * MS-DOS
   - dosbox-pure (with dynamic powerpc recompiler working)
+* SCUMMVM
+  - scummvm 2026.4.1.git
 * Commodore 64
   - frodo
 * Sharp X68000
@@ -88,6 +94,8 @@ Salvia provides the following emulators from the latests releases:
 * Amiga 500/1200/CD32
   - puae2021
   - puae
+* Atari 2600
+  - stella2014
 * Atari 5200 and Atari 8-bit computers (400/800/XL/XE)
   - atari800
 * Quake
@@ -105,137 +113,25 @@ Salvia can be installed into any directory (HDD or USB). As a suggestion, I like
 <img width="694" height="527" alt="image" src="https://github.com/user-attachments/assets/2e667993-959c-4f28-8117-97db79dd522b" />
 
 ### Bios
-The only thing needed for the emulators to work, is to provide the proper bios, as usual on every retroarch frontend. All the files needed can be downloaded from the RetroPie zip of [https://github.com/Abdess/retrobios](https://github.com/Abdess/retrobios/releases) .
-The system directory should have the following files:
+The only thing needed for the emulators to work is to provide the proper BIOS files, as usual with any RetroArch frontend. All the required files can be downloaded from the RetroPie zip at [https://github.com/Abdess/retrobios](https://github.com/Abdess/retrobios/releases) and placed into the system directory.
 
-```
-system/
-├── 3do_arcade_saot.bin
-├── 3do_devkit_1.0fc2.bin
-├── 32X_G_BIOS.BIN
-├── 32X_M_BIOS.BIN
-├── 32X_S_BIOS.BIN
-├── 5200.rom
-├── ATARIBAS.ROM
-├── ATARIOSA.ROM
-├── ATARIOSB.ROM
-├── ATARIXL.ROM
-├── BB01R4_OS.ROM
-├── bios_CD_E.bin
-├── bios_CD_J.bin
-├── bios_CD_U.bin
-├── bios_MD.bin
-├── disksys.rom
-├── gba_bios.bin
-├── goldstar.bin
-├── kick33180.A500
-├── kick34005.A500
-├── kick34005.CDTV
-├── kick37175.A500
-├── kick37350.A600
-├── kick39106.A1200
-├── kick39106.A4000
-├── kick40060.CD32
-├── kick40060.CD32.ext
-├── kick40063.A600
-├── kick40068.A1200
-├── kick40068.A4000
-├── WHDLoad.prefs
-├── WHDLoad.prefs_backup
-├── lynxboot.img
-├── NstDatabase.xml
-├── panafz1-kanji.bin
-├── panafz1.bin
-├── panafz10-norsa.bin
-├── panafz10-patched.bin
-├── panafz10.bin
-├── panafz10e-anvil-norsa.bin
-├── panafz10e-anvil-patched.bin
-├── panafz10e-anvil.bin
-├── panafz10ja-anvil-kanji.bin
-├── panafz1j-kanji.bin
-├── panafz1j-norsa.bin
-├── panafz1j.bin
-├── prboom.wad
-├── sanyotry.bin
-├── SCPH1001.BIN
-├── scph101.bin
-├── scph5500.bin
-├── scph5501.bin
-├── scph5502.bin
-├── scph7001.bin
-├── scph7502.bin
-├── syscard1.pce
-├── syscard2.pce
-├── syscard3.pce
-├── XEGAME.ROM
-├── RiceVideo.cfg
-├── RiceVideoLinux.ini
-├── mupen64plus.ini
-├── keropi/
-│   ├── cgrom.dat
-│   ├── iplrom.dat
-│   ├── iplrom30.dat
-│   ├── iplromco.dat
-│   └── iplromxv.dat
-├── fbneo/
-│   ├── blend/ (Not needed really but nice to have)
-│   │   ├── 1941.bld ... zupapan.bld (110 .bld files)
-│   │   └── ...
-│   ├── cheats/
-│   │   └── cheat.dat
-│   ├── samples/
-│   │   ├── paprium/ (52 .wav files)
-│   │   ├── blockade.zip ... zerohour.zip (samples .zip files)
-│   │   └── ...
-│   ├── bubsys.zip
-│   ├── cchip.zip
-│   ├── channelf.zip
-│   ├── cnebula.zip
-│   ├── coleco.zip
-│   ├── decocass.zip
-│   ├── fdsbios.zip
-│   ├── hiscore.dat
-│   ├── isgsm.zip
-│   ├── midssio.zip
-│   ├── msx.zip
-│   ├── namcoc69.zip
-│   ├── namcoc70.zip
-│   ├── namcoc75.zip
-│   ├── neocdz.zip
-│   ├── neogeo.zip
-│   ├── ngp.zip
-│   ├── nmk004.zip
-│   ├── pgm.zip
-│   ├── skns.zip
-│   ├── spec128.zip
-│   ├── spec1282a.zip
-│   ├── spectrum.zip
-│   └── ym2608.zip
-└── mame2003-plus/
-│   ├── artwork/
-│   ├── samples/
-│   └── hiscore.dat
-└── patches/
-    └── psx/
-       └── SCES_003.11.sbi ... SLES_329.69.sbi (197 .sbi files)
+Starting from version 1.1.2, there is a built-in BIOS downloader available under "Options > Online updates > Bios Updater". With this utility, you can download all the required BIOS files to play every system. No proprietary BIOS files are hosted by Salvia; they are all hosted on external GitHub repositories or on archive.org
 
-```
 ### Roms
 **On Xbox 360**, the configuration files are preconfigured to read games from the "roms" directory wich can be copied at the root of your USB drive (usb:\roms) or at the same level of all the .xex files (game:\roms). To begin, simply extract the "Roms" directory from the release archive and move it to the root of your USB device or leave it as is.
 
-**On Windows**, the system utilizes the default "Roms" directory. You only need to copy your ROMs directly into that folder.
+**On Windows**, the system uses the default "Roms" directory. You only need to copy your ROMs directly into that folder.
 
 You are now ready to place your backup games into their respective directories:
 
 ```
 Usb0:\Roms
-├── 32x\                 (Sega 32x --> 32x zip)
 ├── 3do\                 (3DO --> iso bin cue chd)
 ├── amiga500\            (Amiga 500 -> adf adz dms fdi raw ipf hdf hdz lha slave info cue ccd nrg mds iso chd uae m3u zip 7z)
 ├── amiga1200\           (Amiga 1200 -> adf adz dms fdi raw ipf hdf hdz lha slave info cue ccd nrg mds iso chd uae m3u zip 7z)
 ├── amigacd32\           (Amiga CD32 -> adf adz dms fdi raw ipf hdf hdz lha slave info cue ccd nrg mds iso chd uae m3u zip 7z)
 ├── atari800\            (Atari 8-bit --> xfd atr dcm cas bin a52 zip atx car rom com xex m3u)
+├── atari2600\           (Atari 2600 --> a26 bin mvz zip)
 ├── atari5200\           (Atari 5200 --> xfd atr dcm cas bin a52 zip atx car rom com xex m3u)
 ├── atarilynx\           (Atari Lynx --> lnx lyx bll o zip)
 ├── c64\                 (Commodore 64 --> d64 t64 x64 p00 lnx lyx zip prg m3u)
@@ -253,6 +149,7 @@ Usb0:\Roms
 │   └── roms\            
 ├── megacd\              (Sega CD --> m3u bin cue iso chd zip)
 ├── msx\                 (FBNeo MSX --> zip)
+├── msx2\                (Bluemsx MSX/MSX2/MSX2+ --> zip rom ri mx1 mx2 dsk col sg sc sf cas m3u)
 ├── n64\                 (Nintendo 64 --> zip n64 z64)
 ├── nes\                 (Nintendo Nes/Famicom --> nes fds unf unif zip)
 ├── ngp\                 (FBNeo NeoGeo Pocket --> zip)
@@ -263,6 +160,8 @@ Usb0:\Roms
 ├── prboom\              (Doom Engine --> wad)
 ├── psx\                 (Play Station 1 --> iso chd bin cue m3u img mdf pbp cbn)
 ├── quake\               (Quake 1 Engine -> pak)
+├── scummvm\             (SCUMMVM --> scummvm svm)
+├── sega32x\             (Sega 32x --> 32x zip)
 ├── sms\                 (Master System/SG-1000 --> sms bms sg zip)
 ├── snes\                (Super Nintendo/Super Famicom --> zip sfc smc fig gd3 gd7 dx2 bsx swc)
 ├── spectrum\            (FBNeo ZX Spectrum --> zip)
@@ -276,7 +175,7 @@ To change this paths, you can manually modify the **roms_path** field within the
 <img width="1275" height="301" alt="image" src="https://github.com/user-attachments/assets/8272f1bb-9f65-4e78-aba9-409f8715476c" />
 
 ### Mouse support in XBOX 360
-To enable mouse support, it's mandatory for your consele to have the last kernel available 17559, and a DashLaunch plugin must be installed. Inside the salvia-360.zip archive you downloaded previously, you will find a "plugins" directory with a file named hidmouse.xex. Copy that file to the internal hdd of your console or whatever you want, open the dashlaunch utility and add it into the plugins section. 
+To enable mouse support, it's mandatory for your console to have the last kernel available 17559, and a DashLaunch plugin must be installed. Inside the salvia-360.zip archive you downloaded previously, you will find a "plugins" directory with a file named hidmouse.xex. Copy that file to the internal hdd of your console or whatever you want, open the dashlaunch utility and add it into the plugins section. 
 
 <img width="1124" height="677" alt="image" src="https://github.com/user-attachments/assets/fb0c8cac-4b5e-43d9-84e5-0c9f70c6f9cc" />
 
@@ -286,6 +185,13 @@ After saving and rebooting the console, once you launch Salvia, you will find an
 
 > Note that for the plugin to detect the mouse, the console must be booted without the mouse plugged in. Once the Salvia frontend is launched, you can plug the mouse in
 
+#### Lightgun support
+Once you have the mouse plugin configured in the step above, a lightgun can be activated for certain cores: PSX, Megadrive, Nes...
+To enable the lightgun, it must be selected directly within the Options menu:
+Options > Input > Retropad assignments > Port Controller 1 > Joystick type
+
+Just cycle through the options until you see a text like "lightgun", "guncon", etc.
+
 ### Hotkeys
 Hotkeys can be accessed via the menu: Options > Input > Hotkeys. By default, the SELECT button acts as the primary hotkey enabler and must be pressed first, followed by the corresponding function button to execute the desired action. For instance, the 'SELECT + START' combination exits the emulation, returning you to the game selection screen. Another essential shortcut is 'SELECT + Y', which brings up an overlay containing the options menu or returns to the game emulation if pressed again. The remaining options are fairly self-explanatory.
 
@@ -294,16 +200,18 @@ Hotkeys can be accessed via the menu: Options > Input > Hotkeys. By default, the
 ## Core Configurations
 
 ### PSX
-The psx core needs some .sbi files to work properly with certain PAL titles. If your game hangs or is unable to boot, it's likely to need it. The .sbi files must be copied into the directory system\patches\psx, or alternatively, renamed with the same name as the cd file loaded, but mantaining the .sbi extension in the same directory.
-
-This files can be downloaded from [psxdatacenter.com](https://psxdatacenter.com/sbifiles.html). You can use the Firefox plugin [DownThemAll](https://www.downthemall.net/) to download them easily:
-
-<img width="985" height="458" alt="image" src="https://github.com/user-attachments/assets/782e1da3-6ca9-492e-a2e2-2b3d5e7daf8e" />
-
 Certain games are only compatible with a DualShock controller. If required by the title, this can be configured directly within the Options menu:
 Options > Input > Retropad assignments > Port Controller 1 > Joystick type
 
 <img width="1279" height="276" alt="image" src="https://github.com/user-attachments/assets/ce5e9684-40be-452d-8cf4-2a0ce7ded53f" />
+
+This core is also compatible with lightgun. Select the controller type to 'guncon' like prevously mentioned, and a cursor will appear to games like time crisis. It can be controlled by a mouse or a Sinden Lightgun.
+
+The psx core needs some .sbi files to work properly with certain PAL titles. If your game hangs or is unable to boot, it's likely to need it. The .sbi files must be copied into the directory system\patches\psx, or alternatively, renamed with the same name as the cd file loaded, but mantaining the .sbi extension in the same directory.
+
+Starting from version 1.1.2, there is a built-in SBI downloader available under "Options > Online updates > PSX sbi Updater". With this utility, you can download all the required sbi files to play every pal game. This files can be downloaded from [psxdatacenter.com](https://psxdatacenter.com/sbifiles.html). You can use the Firefox plugin [DownThemAll](https://www.downthemall.net/) to download them easily:
+
+<img width="985" height="458" alt="image" src="https://github.com/user-attachments/assets/782e1da3-6ca9-492e-a2e2-2b3d5e7daf8e" />
 
 ### DOSBOX-PURE
 This core can load games from a compressed .zip file, but if the game is too big or demanding, it can introduce slowdowns. For this games (like Duke Nukem 3D) it's better to load them uncompressed from a directory
@@ -316,6 +224,24 @@ Options > Input > Retropad assignments > Port Controller 1 > Joystick type
 This core features a built-in virtual keyboard, which is activated by pressing the L3 stick by default. Once the window appears, you can cycle through the various options using the L and R buttons. This interface allows you to both use the keyboard and map or modify specific keys to the controller buttons.
 
 <img width="1278" height="721" alt="image" src="https://github.com/user-attachments/assets/4f5a428b-fc2f-46d2-8ed6-3debee99cdbe" />
+
+### SCUMMVM
+This core needs a file with the extension svm or scummvm to be able to load a game. For example, for the game Monkey island, a file named "The Secret of Monkey Island.scummvm" should be created and its contents must specify the id of the game:
+```
+thesecret
+```
+These files can be created from the main scummvm gui. This are the steps to create them:
+  
+  * Firstly, import all the games with the option "Mass Add..." located in the arrow to the right of the button "Add Game"
+  * Once all the games are imported, select the option **One in each game folder** in the ‘Hooks location’ setting of the button "Global Options...", to have one ‘.scummvm’ created for each game
+  * Check the ‘Playlist version’ setting. JSON format should be selected, 6-lines format is deprecated and provided for backwards compatibility only
+  * Select the ‘Clear existing hooks’ checkbox to remove any existing ‘.scummvm’ file in the working folders
+  * Press the ‘Generate playlist’ button
+
+If for some reason you can't access to the scummvm gui, **it can be run launching the file @bios-only.scummvm** located in the main scummvm roms directory, or alternatively, from the options menu: Options > Emulation > Discs control > Load bios/OS
+
+This core also features a built-in virtual keyboard, which is activated by pressing the L3 stick by default.
+It also support **Roland MT-32** emulation!
 
 ### COMMODORE 64 (frodo)
 Just select a game and it boots and runs on its own — Salvia auto-types `LOAD"*",8,1` + `RUN` for you once the C64 reaches the `READY.` prompt. Supported formats: `d64`, `t64`, `x64`, `p00`, `prg`, `lnx`, `m3u` and `zip`.
@@ -362,7 +288,7 @@ When the game ask you to change disk, it can be done easily cycling diskettes wi
 ### FBNEO and FBANext
 For this core, there are two subdirectories available **neocd** (to load neogeo cd games) and  **megadrive** (it can load megadrive games for the fbneo core, but its main purpose is to load the game Paprium as Genesis-plus-gx is the gold standard for megadrive)
 
-Some games should run fullspeed but the fbneo team introduced some changes that make them slower than it should be (Altered Beast for example). For these game, use the alternative emulator FBANext
+Some games should run fullspeed but the fbneo team introduced some changes that make them slower than it should be. For these games, use the alternative emulator FBANext
 
 ### MAME 2003 Plus
 For the games that need a chd file to work, they should be placed in the same folder as the roms directory. Example for the game Killer Instinct (sad example because in XBOX 360 runs terribly slow):
@@ -404,7 +330,7 @@ Usb0:\Roms
         └── paprium.zip  (Paprium game containing 'Paprium (World)(2020)(WaterMelon).bin')
 ```
 #### Other FBNEO cores
-The MSX, ZX-Spectrum and NeoGeo Pocket (ngp now supported also by beetle-ngp) rely on FBNEO. Search a compatible romset for these cores.
+The MSX, ZX-Spectrum and NeoGeo Pocket (ngp now supported also by beetle-ngp and MSX also supported by bluemsx) rely on FBNEO. Search a compatible romset for these cores.
 For MSX and ZX Spectrum cores, an on-screen overlay keyboard is available and can be enabled by pressing the default shortcut SELECT + X
 
 <img width="1281" height="722" alt="image" src="https://github.com/user-attachments/assets/01e73cc0-96b4-4e67-82e5-b78738a58989" />
@@ -432,13 +358,14 @@ Usb0:\Roms
     ├── DOOM.WAD
     ├── DOOM2.WAD
     ├── PLUTONIA.WAD
-    ├── SIGIL.WAD
+    ├── SIGIL_COMPAT.WAD
     └── TNT.WAD
 ```
 ## Retroachievements
 To be able to load achievements for your local games, you must first register into the following link: [retroachievements.org](https://retroachievements.org/createaccount.php)
 
 Once you are registered, you must enter your username and password using the menu: Options > Achievements > User | Password
+No hardcore mode is supported at this time.
 
 ## Cheats
 
@@ -525,11 +452,41 @@ Options > Audio
 | Option | What it does |
 | --- | --- |
 | **MIDI synthesizer** | Turns it on or off |
-| **SoundFont (.sf2)** | Which bank to use, from the ones found in `system` |
+| **SoundFont (.sf2)** | Which bank to use, from the ones found in `system`. It also lists **Roland SC-55**, **Roland MT-32** and **Roland CM-32L** when their ROMs are found (see below) |
 | **MIDI volume** | Music volume, in 10% steps |
 | **MIDI module** | Leave it on *Auto-detect*. See the MT-32 note below |
 
 On Xbox 360 prefer a small bank. A SoundFont takes about **twice its file size in RAM** while you play, so a 50 MB one costs around 100 MB. It is only loaded when a game actually needs MIDI, so it costs nothing for the rest of the systems.
+
+### Roland SC-55
+Instead of a SoundFont, Salvia can emulate a real **Roland SC-55** sound module (Nuked-SC55). It runs the unit's original firmware, so the music sounds like the real hardware, GS effects and custom setups included. You need the dumps of the unit's ROMs; the frontend does not include them. Use the same file names as px68k, prboom and DOSBox-Pure:
+
+| Model | Files |
+| --- | --- |
+| SC-55mkII | `rom1.bin` `rom2.bin` `rom_sm.bin` `waverom1.bin` `waverom2.bin` |
+| SC-55 | `sc55_rom1.bin` `sc55_rom2.bin` `sc55_waverom1.bin` `sc55_waverom2.bin` `sc55_waverom3.bin` |
+
+Copy them into `system`, or into one of these subfolders of it: `sc55`, `SC-55`, `roland`, `nuked`, `prboom`, `prboom/sc55`, `prboom/SC-55`, `prboom/roland` or `prboom/nuked`. If a complete set is found, **Roland SC-55** or **Roland SC-55mkII** appears in the **SoundFont (.sf2)** list, next to your `.sf2` files.
+
+A few things to know:
+- The module gets the game's MIDI stream untouched, exactly like a real one plugged in. The **MIDI module** option and the MT-32 translation described below only apply to SoundFonts.
+- Emulating the unit is much heavier than a SoundFont, so it runs on its own CPU thread and never slows the emulator down. If that thread cannot keep up, you will hear gaps in the music, not a slower game.
+- If you change the option while a song is playing, the module picks up the song where it was.
+
+### Roland MT-32 / CM-32L
+Salvia can also emulate a real **Roland MT-32** or **CM-32L** (Munt, the same emulator the px68k core uses). This is the module most X68000 games and many DOS games were written for, so with it they sound like the original hardware, custom instruments included, instead of being translated to General MIDI. As with the SC-55, you need the dumps of the unit's ROMs; the frontend does not include them. Use the same file names as px68k:
+
+| Model | Files |
+| --- | --- |
+| MT-32 | `MT32_CONTROL.ROM` `MT32_PCM.ROM` |
+| CM-32L | `CM32L_CONTROL.ROM` `CM32L_PCM.ROM` |
+
+Lowercase names and the `.BIN` extension also work. Copy them into `system`, or into one of these subfolders of it: `mt32`, `cm32l`, `cm64`, `roland`, `munt` or `prboom`. Each complete pair adds **Roland MT-32** or **Roland CM-32L** to the **SoundFont (.sf2)** list, after the SC-55. Only full ROM images are accepted, not dumps split into several files.
+
+A few things to know:
+- Like the SC-55, the module gets the game's MIDI stream untouched and runs on its own CPU thread, and it picks up the song where it was if you change the option while it plays.
+- The game has to be set up for an MT-32 (in DOS games, choose *Roland MT-32*, *LAPC-1* or *CM-32L* in the game's sound setup). A game that sends General MIDI will play the wrong instruments, just like on the real module.
+- Pick the CM-32L for games that use its extra sound effects; otherwise both play the same music.
 
 ### Turning it on in each core
 
@@ -548,9 +505,9 @@ The synthesizer is only half of it: each core has to be told to send its music o
 **DOS (DOSBox-Pure)** — set its `MIDI Output` core option to `Frontend MIDI driver`. Careful: if you leave it on a `.sf2`, it uses its own synthesizer instead of Salvia's, which also works fine.
 
 ### A note about MT-32 games
-Most X68000 games, and many DOS ones, were written for a **Roland MT-32**, which is a different kind of synthesizer, not a General MIDI one. Salvia detects those games and translates their instruments to the closest General MIDI equivalents, so the music plays correctly and in tune, but it will not sound exactly like a real MT-32. Games that load their own custom instruments will differ the most.
+Most X68000 games, and many DOS ones, were written for a **Roland MT-32**, which is a different kind of synthesizer, not a General MIDI one. With a SoundFont, Salvia detects those games and translates their instruments to the closest General MIDI equivalents, so the music plays correctly and in tune, but it will not sound exactly like a real MT-32. Games that load their own custom instruments will differ the most. For the real sound, use the **Roland MT-32** or **Roland CM-32L** entry described above.
 
-If a game sounds wrong and you know which module it expects, you can force it with the **MIDI module** option.
+If a game sounds wrong with a SoundFont and you know which module it expects, you can force it with the **MIDI module** option.
 
 ## Games artwork and titles
 ### Built-in scraper

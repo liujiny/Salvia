@@ -20,6 +20,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <retro_posix_source.h>
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -348,7 +350,7 @@ size_t utf8cpy(char *s, size_t len, const char *in, size_t chars)
    if (!in || !len)
       return 0;
 
-   while (*sb && chars-- > 0)
+   while ((size_t)(sb - sb_org) < len - 1 && *sb && chars-- > 0)
    {
       /* Stepping over continuation bytes stops at the terminator by
        * itself, so a truncated sequence cannot overrun the buffer. */
@@ -738,6 +740,25 @@ static char *mb_to_mb_string_alloc(const char *str,
 
    return NULL;
 }
+#endif
+
+
+
+/**
+ * utf8_to_local_string_alloc:
+ *
+ * @return Returned pointer MUST be freed by the caller if non-NULL.
+ **/
+char* utf8_to_local_string_alloc(const char *str)
+{
+   if (str && *str)
+#if defined(_WIN32) && !defined(_XBOX) && !defined(UNICODE)
+      return mb_to_mb_string_alloc(str, CODEPAGE_UTF8, CODEPAGE_LOCAL);
+#else
+      return strdup(str); /* Assume string needs no modification if not on Windows */
+#endif
+   return NULL;
+}
 
 /**
  * local_to_utf8_string:
@@ -765,25 +786,6 @@ bool local_to_utf8_string(const char *in, char *s, size_t len)
    strlcpy(s, in, len);
 #endif
    return true;
-}
-#endif
-
-
-
-/**
- * utf8_to_local_string_alloc:
- *
- * @return Returned pointer MUST be freed by the caller if non-NULL.
- **/
-char* utf8_to_local_string_alloc(const char *str)
-{
-   if (str && *str)
-#if defined(_WIN32) && !defined(_XBOX) && !defined(UNICODE)
-      return mb_to_mb_string_alloc(str, CODEPAGE_UTF8, CODEPAGE_LOCAL);
-#else
-      return strdup(str); /* Assume string needs no modification if not on Windows */
-#endif
-   return NULL;
 }
 
 /**

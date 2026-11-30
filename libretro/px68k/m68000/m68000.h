@@ -12,14 +12,31 @@
 #include <stdint.h>
 #include "common.h"
 
+/* IRQ line states used by the MAME-derived interrupt handling code.  These are
+ * part of the m68000 wrapper API, so define them here for every CPU backend
+ * instead of relying on a particular core's header. */
+#ifndef IRQ_LINE_STATE
+#define IRQ_LINE_STATE
+#define CLEAR_LINE      0       /* clear (a fired, held or pulsed) line */
+#define ASSERT_LINE     1       /* assert an interrupt immediately */
+#define HOLD_LINE       2       /* hold interrupt line until acknowledged */
+#define PULSE_LINE      3       /* pulse interrupt line for one instruction */
+#define IRQ_LINE_NMI    127     /* IRQ line for NMIs */
+#endif
+
 #if defined (HAVE_CYCLONE)
 #include "cyclone.h"
-#elif defined (HAVE_C68K)
+#endif
+#if defined (HAVE_C68K)
 #include "c68k/c68k.h"
-#elif defined (HAVE_MUSASHI)
+#endif
+#if defined (HAVE_M68000)
+#include "m68k/c68k.h"
+#endif
+#if defined (HAVE_MUSASHI)
 #include "musashi/m68k.h"
 #include "musashi/m68kcpu.h"
-#endif /* HAVE_C68K */ /* HAVE_MUSASHI */
+#endif
 
 /* MAME�ߴ��Υ쥸�����ֹ� (����̤�б�) */
 enum
@@ -35,6 +52,8 @@ extern	int	m68000_ICountBk;
 extern	int	ICount;
 
 void m68000_init(void);
+void m68000_set_emulation(int use_musashi);
+int  m68000_get_emulation(void);
 void m68000_reset(void);
 void m68000_exit(void);
 int  m68000_execute(int cycles);

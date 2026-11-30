@@ -300,8 +300,28 @@ static __inline void ICInvalidateRange(void *startaddr, unsigned int len)
 static __inline void DCFlushRange(void *a, unsigned int n) { (void)a; (void)n; }
 static __inline void DCStoreRange(void *a, unsigned int n) { (void)a; (void)n; }
 static __inline void DCInvalidateRange(void *a, unsigned int n) { (void)a; (void)n; }
-static __inline void DCZeroRange(void *a, unsigned int n) { (void)a; (void)n; }
+/* [Windows, 2026-10-26] El rango SI se pone a cero: es lo que pide el plugin
+ * (ver la nota de la rama de Xbox); lo que sobra en PC es volcar la cache. */
+static __inline void DCZeroRange(void *a, unsigned int n)
+{
+    unsigned char *p = (unsigned char *)a;
+    unsigned int i;
+    for (i = 0; i < n; i++) p[i] = 0;
+}
 static __inline void ICInvalidateRange(void *a, unsigned int n) { (void)a; (void)n; }
+
+/* [Windows] Lo mismo que en la rama de Xbox, y por lo mismo: ver alli. */
+#define GX_DCBZ32(p)  ((void)0)
+#define GX_DCBF32(p)  ((void)0)
+
+#if defined(_MSC_VER)
+#ifndef memalign
+#define memalign(align, size) _aligned_malloc((size), (align))
+#endif
+#ifndef lrint
+#define lrint(x) ((long)((x) >= 0.0 ? ((x) + 0.5) : ((x) - 0.5)))
+#endif
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -825,6 +845,11 @@ void GXD3D_SetBlenderNiebla(u8 on, GXColor fog);
  * para el blender del N64 `CLR_IN * A_SHADE + CLR_FOG * (1 - A_SHADE)`, donde
  * A_SHADE = 1 es SIN niebla (Nightmare Creatures, blender 0x0AF0). */
 void GXD3D_SetNieblaInversa(u8 on);
+/* ★ EXTENSION DEL SHIM, NO ES GX.  [Top Gear Rally] La prueba de alfa del RDP
+ * con UMBRAL ALEATORIO por pixel del N64 (pasa con probabilidad = alfa), en
+ * lugar de la de GX_SetAlphaCompare, mientras `on` = 1.  Usa el hash y la
+ * semilla de GXD3D_SetRuido. */
+void GXD3D_SetAlfaAleatoria(u8 on);
 /* ★ EXTENSION DEL SHIM, NO ES GX.  La entrada NOISE del combinador, como
  * GLideN64 (snoise(), glsl_CombinerProgramBuilderCommon.cpp:1004-1022): las
  * entradas GXD3D_CC_RUIDO / GXD3D_CA_RUIDO del TEV valen
@@ -968,6 +993,10 @@ void GX_CopyTex(void *dest, u8 clear);
 void GX_CopyDisp(void *dest, u8 clear);
 /* [Xbox360] GX_CopyDisp que borra el color y CONSERVA el Z (ver gx_d3d9.cpp). */
 void GXD3D_CopyDispConservaZ(void *dest);
+/* [Xbox360] [Mario Tennis] Color de destino: 1 = la mascara (render target
+ * propio), 0 = el EFB.  -1 sin superficie, 1 = repintar la mascara (ver
+ * gx_d3d9.cpp). */
+int GXD3D_SetDestinoColor(int masc);
 void GX_PixModeSync(void);
 
 /* -- sincronizacion --------------------------------------------------------- */

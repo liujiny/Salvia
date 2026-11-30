@@ -143,8 +143,12 @@
  * instrumentacion de PEOPS_GPUwriteDataMem (counters per-cmd + QPC
  * bracket) se elimina por completo del binario.  Coste runtime cero
  * en release.  Para enable: /D PCSXR_DIAG_INSTRUMENTATION=1. */
+/* OJO: TIENE QUE VALER LO MISMO QUE EN libpcsxcore/gpu.h: alli se USAN los
+ * contadores que aqui se DEFINEN.  Si uno vale 1 y el otro 0 -> LNK2001
+ * g_xbox_soft_* al enlazar Salvia.  Este fichero no incluye aquella cabecera
+ * (tiene su propio gpu.h), asi que al cambiarlo hay que cambiar los dos. */
 #ifndef PCSXR_DIAG_INSTRUMENTATION
-#define PCSXR_DIAG_INSTRUMENTATION 0
+#define PCSXR_DIAG_INSTRUMENTATION 1
 #endif
 
 /* Sub-interruptor: cronometrar CADA primitiva GP0 con QueryPerformanceCounter.
@@ -163,7 +167,7 @@
 #define PCSXR_DIAG_PRIMFUNC_TIMING 1
 #endif
 
-#if defined(_XBOX) && PCSXR_DIAG_INSTRUMENTATION
+#if (defined(_XBOX) || defined(PCSXR360_WIN32)) && PCSXR_DIAG_INSTRUMENTATION
 #include <xtl.h>  /* LARGE_INTEGER, QueryPerformanceCounter */
 
 /* Contadores globales para diagnostico desde libpcsxcore/gpu.c
@@ -184,6 +188,7 @@ volatile uint64_t     g_xbox_soft_qpc_freq = 0;
 #endif
 #include "../gpu_duck/gpu_duck_c_api.h"
 #include "../gpu_unai/gpu_unai_c_api.h"
+#include "../../libpcsxcore/pgxp.h"
 #include "peops_prof.h"
 
 ////////////////////////////////////////////////////////////////////////
@@ -206,7 +211,7 @@ static char *libraryInfo      = "P.E.Op.S. SoftGL Driver V1.16\nCoded by Pete Be
 static char *libraryName      = "P.E.Op.S. SoftX Driver";
 static char *libraryInfo      = "P.E.Op.S. SoftX Driver V1.18\nCoded by Pete Bernert and the P.E.Op.S. team\n";
 #else
-#ifdef _XBOX
+#if defined(_XBOX) || defined(PCSXR360_WIN32)
 static char *libraryName      = "P.E.Op.S. XBOX Soft Driver";
 static char *libraryInfo      = "P.E.Op.S. XBOX Soft Driver V1.18";
 #else
@@ -244,6 +249,11 @@ char              szDebugText[512];
 unsigned long     ulStatusControl[256];      
 
 static unsigned   long gpuDataM[256];
+/* [PGXP] Direccion de RAM de la que vino cada palabra de gpuDataM
+ * (0xFFFFFFFF = no vino de RAM: escritura de la CPU al puerto GP0).  La
+ * lee el driver de SwanStation para buscar la posicion con decimales de cada
+ * vertice (pgxp.c, PGXP_GetPreciseVertex).  Solo se rellena con PGXP. */
+unsigned int g_gpu_data_addr[256];
 static unsigned   char gpuCommand = 0;
 static long       gpuDataC = 0;
 static long       gpuDataP = 0;
@@ -343,7 +353,7 @@ void CALLBACK GPUdebugSetPC(unsigned long addr)
 #include <time.h>
 time_t tStart;
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 void CALLBACK GPUdisplayText(char * pText)             // some debug func
 #else 
 void PEOPS_GPUdisplayText(char * pText)             // some debug func
@@ -444,7 +454,7 @@ void DoTextSnapShot(int iNum)
 {
  FILE *txtfile;char szTxt[256];char * pB;
 
-#ifdef _XBOX
+#if defined(_XBOX) || defined(PCSXR360_WIN32)
  sprintf(szTxt,"SNAP\\PEOPSSOFT%03d.txt",iNum);
 #else
  sprintf(szTxt,"%s/peopssoft%03d.txt",getenv("HOME"),iNum);
@@ -507,7 +517,7 @@ void CALLBACK GPUmakeSnapshot(void)                    // snapshot of whole vram
  do
   {
    snapshotnr++;
-#ifdef _XBOX
+#if defined(_XBOX) || defined(PCSXR360_WIN32)
    sprintf(filename,"SNAP\\PEOPSSOFT%03d.bmp",snapshotnr);
 #else
    sprintf(filename,"%s/peopssoft%03ld.bmp",getenv("HOME"),snapshotnr);
@@ -545,7 +555,7 @@ void CALLBACK GPUmakeSnapshot(void)                    // snapshot of whole vram
 // INIT, will be called after lib load... well, just do some var init...
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 long CALLBACK GPUinit()                                // GPU INIT
 #else 
 long PEOPS_GPUinit()                                // GPU INIT
@@ -679,7 +689,7 @@ long CALLBACK GPUopen(HWND hwndGPU)                    // GPU OPEN
 
 #else
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 long GPUopen(unsigned long * disp,char * CapText,char * CfgFile)
 #else 
 long PEOPS_GPUopen(unsigned long * disp,char * CapText,char * CfgFile)
@@ -716,7 +726,7 @@ long PEOPS_GPUopen(unsigned long * disp,char * CapText,char * CfgFile)
 // time to leave...
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 long CALLBACK GPUclose()                               // GPU CLOSE
 #else 
 long PEOPS_GPUclose()
@@ -742,7 +752,7 @@ long PEOPS_GPUclose()
 // I shot the sheriff
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 long CALLBACK GPUshutdown()                            // GPU SHUTDOWN
 #else 
 long PEOPS_GPUshutdown()
@@ -902,6 +912,9 @@ void ChangeDispOffsetsY(void)                          // Y CENTER
 
 // new
 
+ /* [2026-11-04] Con la VRAM de 512 la salida da la vuelta: ver GP1(05). */
+ if(iGPUHeight==512) PreviousPSXDisplay.DisplayModeNew.y=0;
+ else
  if((PreviousPSXDisplay.DisplayModeNew.x+PSXDisplay.DisplayModeNew.y)>iGPUHeight)
   {
    int dy1=iGPUHeight-PreviousPSXDisplay.DisplayModeNew.x;
@@ -1027,7 +1040,7 @@ void CALLBACK GPUcursor(int iPlayer,int x,int y)
 // update lace is called evry VSync
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 void CALLBACK GPUupdateLace(void)                      // VSYNC
 #else 
 void PEOPS_GPUupdateLace(void)
@@ -1084,7 +1097,7 @@ if(RECORD_RECORDING)
 // process read request from GPU status register
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 unsigned long CALLBACK GPUreadStatus(void)             // READ STATUS
 #else 
 unsigned long PEOPS_GPUreadStatus(void)
@@ -1299,8 +1312,16 @@ void PEOPS_GPUdiagVramStats(unsigned int *nonzero, unsigned int *total)
 
 /* Mitad de GEOMETRIA.  La ejecuta el CONSUMIDOR cuando el ring llega a la
  * posicion en la que el juego escribio el registro. */
+/* [2026-11-04] Street Fighter: Real Battle on Film (la imagen tiembla):
+ * durante un volcado L3+R3 se registran los GP1 de geometria (05..08). */
+extern volatile int g_duck_dump_active;
+extern void pcsxr_log(int level, const char *fmt, ...);
+
+
 void PEOPS_GPUsetDisplayState(unsigned long gdata)
 {
+ if (g_duck_dump_active)
+  pcsxr_log(1, "[DISP] GP1 %02lX %06lX\n", (gdata >> 24) & 0xff, gdata & 0xffffff);
  switch((gdata>>24)&0xff)
   {
    //--------------------------------------------------//
@@ -1335,6 +1356,15 @@ void PEOPS_GPUsetDisplayState(unsigned long gdata)
      // store the same val in some helper var, we need it on later compares
      PreviousPSXDisplay.DisplayModeNew.x=PSXDisplay.DisplayPosition.y;
 
+     /* [2026-11-04] Street Fighter: Real Battle on Film alterna el inicio de
+      * la imagen entre y=232 e y=504 (504..511 y luego 0..: la imagen de y=0
+      * sale 8 lineas mas abajo, igual que la de y=240 mostrada desde 232).
+      * PEOPS no daba la vuelta: con y=504 mostraba desde y=0 y recortaba la
+      * altura, y la imagen saltaba 8 lineas en cada frame.  Las salidas (los
+      * BlitScreen de draw_ok.c y el renderizador HW) leen ahora con la vuelta
+      * vertical, asi que con la VRAM de 512 se deja tal cual. */
+     if(iGPUHeight==512) PreviousPSXDisplay.DisplayModeNew.y=0;
+     else
      if((PSXDisplay.DisplayPosition.y+PSXDisplay.DisplayMode.y)>iGPUHeight)
       {
        int dy1=iGPUHeight-PSXDisplay.DisplayPosition.y;
@@ -1598,7 +1628,7 @@ void PEOPS_GPUsetDisplayStatusBits(unsigned long gdata)
 // these are always single packet commands.
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 void CALLBACK GPUwriteStatus(unsigned long gdata)      // WRITE STATUS
 #else 
 void PEOPS_GPUwriteStatus(unsigned long gdata)
@@ -1638,6 +1668,15 @@ void PEOPS_GPUwriteStatus(unsigned long gdata)
     if(PSXDisplay.Disabled) 
          lGPUstatusRet|=GPUSTATUS_DISPLAYDISABLED;
     else lGPUstatusRet&=~GPUSTATUS_DISPLAYDISABLED;
+    /* [2026-11-11] Al encender o apagar la pantalla hay que volver a
+     * presentar, como gpulib de pcsx_rearmed (GP1 03: fb_dirty si cambia
+     * blanked).  updateLace solo presenta con bDoVSyncUpdate, y una imagen
+     * fija subida con la pantalla apagada (creditos de X-Men Mutant Academy,
+     * Japon: carga a VRAM, GP1 03=0 y luego solo espera) no ponia nada mas
+     * que lo activara: se quedaba el negro del borrado de cuando estaba
+     * apagada.  Vale para Duck HW y Unai, que presentan por aqui. */
+    if(PSXDisplay.Disabled != PreviousPSXDisplay.Disabled)
+     bDoVSyncUpdate=TRUE;
     return;
 
    //--------------------------------------------------//
@@ -1701,6 +1740,18 @@ void PEOPS_GPUwriteStatus(unsigned long gdata)
 
 __inline void FinishedVRAMWrite(void)
 {
+ /* [2026-10-30] SwanStation HW: la carga (LoadImage) acaba de escribir el
+  * rectangulo en psxVuw; subirlo a la VRAM de la GPU, con la mascara vigente.
+  *
+  * OJO: aqui tambien se llega SIN LoadImage.  GP1(04)=2 (direccion de DMA
+  * CPU->GPU) pone DataWriteMode=DR_VRAMTRANSFER con VRAMWrite a cero, y el
+  * siguiente bloque de DMA acaba en FinishedVRAMWrite sin escribir nada.
+  * Antes un ancho/alto 0 se tomaba como 1024x512 y se subia la psxVuw entera
+  * (vieja) encima de todo lo dibujado por la GPU, dos veces por frame:
+  * pantalla negra.  Con 0 no se sube nada (xbox_soft tampoco copia nada). */
+ if (duck_hw_enabled && VRAMWrite.Width > 0 && VRAMWrite.Height > 0)
+  duck_hw_upload_rect((unsigned)VRAMWrite.x, (unsigned)VRAMWrite.y,
+                      (unsigned)VRAMWrite.Width, (unsigned)VRAMWrite.Height, 1);
 /*
 // NEWX
  if(!PSXDisplay.Interlaced && UseFrameSkip)            // stupid frame skipping
@@ -1746,7 +1797,7 @@ __inline void FinishedVRAMRead(void)
 // core read from vram
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 void CALLBACK GPUreadDataMem(unsigned long * pMem, int iSize)
 #else 
 void PEOPS_GPUreadDataMem(unsigned long * pMem, int iSize)
@@ -1814,7 +1865,7 @@ ENDREAD:
 
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 unsigned long CALLBACK GPUreadData(void)
 #else 
 unsigned long PEOPS_GPUreadData(void)
@@ -1900,7 +1951,54 @@ const unsigned char primTableCX[256] =
     0,0,0,0,0,0,0,0
 };
 
-#ifndef _XBOX
+/* [2026-11-04] GP1(10h) 02..05 devuelve el entorno de dibujo (ventana de
+ * textura, area de dibujo y desplazamiento) desde lGPUInfoVals, que solo
+ * rellenan los handlers de PEOPS (prim.c: cmdTextureWindow, cmdDrawAreaStart,
+ * cmdDrawAreaEnd, cmdDrawOffset).  gpu_duck y gpu_unai traen su propia tabla
+ * para E2..E5 y no los tocaban: el juego que guarda el entorno preguntandolo
+ * a la GPU y luego lo repone leia ceros.  Air Grave (pantalla de titulo):
+ * repone un area de dibujo (0,0)-(0,0) y desaparecen las nubes, el letrero y
+ * "Press Start Button" (quedaban los rectangulos planos de debajo).  Mismas
+ * mascaras que prim.c. */
+static void peops_note_draw_env(unsigned long cmd, unsigned long gdata)
+{
+ switch(cmd)
+  {
+   case 0xE2: lGPUInfoVals[INFO_TW]=gdata&0xFFFFF; break;
+   case 0xE3: lGPUInfoVals[INFO_DRAWSTART]=(dwGPUVersion==2)?(gdata&0x3FFFFF):(gdata&0xFFFFF); break;
+   case 0xE4: lGPUInfoVals[INFO_DRAWEND]=(dwGPUVersion==2)?(gdata&0x3FFFFF):(gdata&0xFFFFF); break;
+   case 0xE5: lGPUInfoVals[INFO_DRAWOFF]=(dwGPUVersion==2)?(gdata&0x7FFFFF):(gdata&0x3FFFFF); break;
+   default: break;
+  }
+}
+
+/* [2026-11-04] Tomb Raider 2 (agua y Lara de un azul plano): GPUSTAT bits
+ * 0..10 (pagina de textura, ABR, profundidad, dither, dibujar en display) y
+ * 11..12 (mascara) los mantienen cmdTexturePage / UpdateGlobalTP / cmdSTP de
+ * PEOPS, pero gpu_duck y gpu_unai traen su propia tabla para E1, E6 y los
+ * poligonos texturizados y no los tocaban: GPUSTAT se quedaba con la
+ * pagina 0.  El PutDrawEnv del juego rehace el E1 a partir de GPUSTAT, asi
+ * que machacaba la pagina (960,256)/15 bits que acababa de poner por un
+ * E1 000000, y el sprite que genera las paletas "bajo el agua" leia la
+ * pagina 0 en 4 bits: paletas de un unico azul.  Mismo criterio que gpulib
+ * (pcsx_rearmed): status 0..10 = E1 & 0x7ff, 11..12 = E6 & 3, y la tpage de
+ * un poligono texturizado actualiza los bits 0..8. */
+static void peops_note_status(unsigned long cmd, const unsigned long *d)
+{
+ unsigned long gdata = GETLE32(&d[0]);
+ if (cmd == 0xE1)
+  lGPUstatusRet = (lGPUstatusRet & ~0x7ffL) | (gdata & 0x7ff);
+ else if (cmd == 0xE6)
+  lGPUstatusRet = (lGPUstatusRet & ~0x1800L) | ((gdata & 3) << 11);
+ else if ((cmd >= 0x24 && cmd < 0x28) || (cmd >= 0x2C && cmd < 0x30) ||
+          (cmd >= 0x34 && cmd < 0x38) || (cmd >= 0x3C && cmd < 0x40))
+  {
+   unsigned long tp = GETLE32(&d[(cmd & 0x10) ? 5 : 4]) >> 16;
+   lGPUstatusRet = (lGPUstatusRet & ~0x1ffL) | (tp & 0x1ff);
+  }
+}
+
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 void CALLBACK GPUwriteDataMem(unsigned long * pMem, int iSize)
 #else
 void PEOPS_GPUwriteDataMem(unsigned long * pMem, int iSize)
@@ -1909,7 +2007,7 @@ void PEOPS_GPUwriteDataMem(unsigned long * pMem, int iSize)
  unsigned char command;
  unsigned long gdata=0;
  int i=0;
-#if defined(_XBOX) && PCSXR_DIAG_INSTRUMENTATION && PCSXR_DIAG_PRIMFUNC_TIMING
+#if (defined(_XBOX) || defined(PCSXR360_WIN32)) && PCSXR_DIAG_INSTRUMENTATION && PCSXR_DIAG_PRIMFUNC_TIMING
  /* Per-comando timing: QPC bracket alrededor de primFunc[cmd].
   * Declarado aqui (top del bloque) para C89 strict de VS2010. */
  LARGE_INTEGER prof_t0, prof_t1;
@@ -2003,7 +2101,7 @@ STARTVRAM:
          * antes de hacer el check. */
         if (VRAMWrite.ImagePtr >= psxVuw_eom)
          VRAMWrite.ImagePtr -= iGPUHeight*1024;
-#if defined(_XBOX) && PCSXR_DIAG_INSTRUMENTATION
+#if (defined(_XBOX) || defined(PCSXR360_WIN32)) && PCSXR_DIAG_INSTRUMENTATION
         g_xbox_soft_fastpath_words += (unsigned int)fast_words;
 #endif
        }
@@ -2016,7 +2114,7 @@ STARTVRAM:
       {
        if(i>=iSize) {goto ENDVRAM;}
        i++;
-#if defined(_XBOX) && PCSXR_DIAG_INSTRUMENTATION
+#if (defined(_XBOX) || defined(PCSXR360_WIN32)) && PCSXR_DIAG_INSTRUMENTATION
        g_xbox_soft_slow_pixel_words++;
 #endif
 
@@ -2097,6 +2195,7 @@ ENDVRAM:
          gpuDataC = primTableCX[command];
          gpuCommand = command;
          PUTLE32(&gpuDataM[0], gdata);
+         if (g_pgxp_enabled) g_gpu_data_addr[0] = PGXP_RamAddrOf(pMem - 1);
          gpuDataP = 1;
         }
        else continue;
@@ -2104,6 +2203,7 @@ ENDVRAM:
      else
       {
        PUTLE32(&gpuDataM[gpuDataP], gdata);
+       if (g_pgxp_enabled) g_gpu_data_addr[gpuDataP & 255] = PGXP_RamAddrOf(pMem - 1);
        if(gpuDataC>128)
         {
          if((gpuDataC==254 && gpuDataP>=3) ||
@@ -2133,7 +2233,7 @@ ENDVRAM:
 	DEBUG_print("close",DBG_SDGECKOCLOSE);
 #endif //PEOPS_SDLOG
        gpuDataC=gpuDataP=0;
-#if defined(_XBOX) && PCSXR_DIAG_INSTRUMENTATION && PCSXR_DIAG_PRIMFUNC_TIMING
+#if (defined(_XBOX) || defined(PCSXR360_WIN32)) && PCSXR_DIAG_INSTRUMENTATION && PCSXR_DIAG_PRIMFUNC_TIMING
        /* Per-comando profiling de Unai + PEOPS + cualquier primTable.
         * QPC wraps primFunc independientemente de PCSXR_PERF_ENABLED
         * (que solo cubre PEOPS).  Lazy init de la frecuencia QPC.
@@ -2163,6 +2263,12 @@ ENDVRAM:
 #else
        primFunc[gpuCommand]((unsigned char *)gpuDataM);
 #endif
+       /* [2026-11-04] duck/unai: lo que GP1(10h) tiene que devolver (ver
+        * peops_note_draw_env).  PEOPS ya lo hace en prim.c. */
+       if(primFunc!=primTableJ && gpuCommand>=0xE2 && gpuCommand<=0xE5)
+        peops_note_draw_env(gpuCommand,GETLE32(&gpuDataM[0]));
+       if(primFunc!=primTableJ && primFunc!=primTableSkip)
+        peops_note_status(gpuCommand,(const unsigned long *)gpuDataM);
 
        /* "Se ha dibujado algo" para los renderers ALTERNATIVOS.
         *
@@ -2198,7 +2304,7 @@ ENDVRAM:
           (gpuCommand == 0x02 ||
            (gpuCommand >= 0x20 && gpuCommand <= 0x9F)))
         bDoVSyncUpdate = TRUE;
-#if defined(_XBOX) && PCSXR_DIAG_INSTRUMENTATION
+#if (defined(_XBOX) || defined(PCSXR360_WIN32)) && PCSXR_DIAG_INSTRUMENTATION
        /* Los CONTADORES se quedan siempre: el watchdog de libpcsxcore/gpu.c
         * mira g_xbox_soft_primfunc_calls para saber si el consumidor avanza. */
        g_xbox_soft_primfunc_calls++;
@@ -2226,7 +2332,7 @@ ENDVRAM:
 
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 void CALLBACK GPUwriteData(unsigned long gdata)
 #else
 void PEOPS_GPUwriteData(unsigned long gdata)
@@ -2312,7 +2418,7 @@ __inline BOOL CheckForEndlessLoop(unsigned long laddr)
  return FALSE;
 }
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 long CALLBACK GPUdmaChain(unsigned long * baseAddrL, unsigned long addr)
 #else 
 long PEOPS_GPUdmaChain(unsigned long * baseAddrL, unsigned long addr)
@@ -2414,7 +2520,7 @@ typedef struct GPUFREEZETAG
 
 ////////////////////////////////////////////////////////////////////////
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
 long CALLBACK GPUfreeze(unsigned long ulGetFreezeData,GPUFreeze_t * pF)
 #else 
 long PEOPS_GPUfreeze(unsigned long ulGetFreezeData,GPUFreeze_t * pF)
@@ -2438,6 +2544,9 @@ long PEOPS_GPUfreeze(unsigned long ulGetFreezeData,GPUFreeze_t * pF)
   {
    pF->ulStatus=lGPUstatusRet;
    memcpy(pF->ulControl,ulStatusControl,256*sizeof(unsigned long));
+   /* [2026-10-30] SwanStation HW: la VRAM buena esta en la GPU. */
+   if (duck_hw_enabled)
+    duck_hw_readback_rect(0, 0, 1024, 512);
    memcpy(pF->psxVRam,  psxVub,         1024*iGPUHeight*2); //done in Misc.c
 
    return 1;
@@ -2448,10 +2557,14 @@ long PEOPS_GPUfreeze(unsigned long ulGetFreezeData,GPUFreeze_t * pF)
  lGPUstatusRet=pF->ulStatus;
  memcpy(ulStatusControl,pF->ulControl,256*sizeof(unsigned long));
  memcpy(psxVub,         pF->psxVRam,  1024*iGPUHeight*2); //done in Misc.c
+ /* [2026-10-30] SwanStation HW: subir la VRAM cargada a la GPU (sin mascara:
+  * los pixeles traen su propio bit). */
+ if (duck_hw_enabled)
+  duck_hw_upload_rect(0, 0, 1024, 512, 0);
 
 // RESET TEXTURE STORE HERE, IF YOU USE SOMETHING LIKE THAT
 
-#ifndef _XBOX
+#if !defined(_XBOX) && !defined(PCSXR360_WIN32)
  GPUwriteStatus(ulStatusControl[0]);
  GPUwriteStatus(ulStatusControl[1]);
  GPUwriteStatus(ulStatusControl[2]);
@@ -3167,7 +3280,7 @@ void CALLBACK GPUsetframelimit(unsigned long option)
 {
  bInitCap = TRUE;
 
-#ifdef _XBOX
+#if defined(_XBOX) || defined(PCSXR360_WIN32)
  if(option==1)
   {
    UseFrameLimit=1;UseFrameSkip=0;iFrameLimit=2;

@@ -5,16 +5,9 @@
 #include <io/keyboard.h>
 #include <video/HLSLBackground.h>
 
-#ifdef WIN
-	#include <video/win_d3d9.h>
-#endif
-
-#ifdef _XBOX
-	extern "C" struct IDirect3DDevice9* D3D_Device;
-#endif
-
 extern int launchGame(std::string rompath, bool tmpDelete=true);
 extern t_rom_paths romPaths;
+extern GameMenu *gameMenu;
 std::vector<struct MenuStatus> historyNavigation;
 
 /**
@@ -32,8 +25,8 @@ bool processActions(GameMenu*& gameMenu, t_option_action &optionAction){
 			switch(optionAction.action){
 				case ASK_CARGAR:
 					LOG_DEBUG("Peticion cargar Partida: %s", filepath);
-					g_currentSlot = iPosSlot;
-					if (!loadState()) break;
+					gameMenu->statesSram.saveContext.g_currentSlot = iPosSlot;
+					gameMenu->statesSram.loadState();
 					gameMenu->setEmuStatus(EMU_STARTED);
 					gameMenu->configMenus->resetStatus();
 					gameMenu->clearOverlay();
@@ -41,7 +34,9 @@ bool processActions(GameMenu*& gameMenu, t_option_action &optionAction){
 					break;
 				case ASK_GUARDAR:
 					LOG_DEBUG("Peticion guardar Partida: %s", filepath);
-					if (!requestSaveState(iPosSlot)) break;
+					gameMenu->statesSram.saveContext.g_currentSlot = iPosSlot;
+					gameMenu->statesSram.saveContext.action_postponed.cycles = 1;
+					gameMenu->statesSram.saveContext.action_postponed.action = SAVE_STATE;
 					gameMenu->setEmuStatus(EMU_STARTED);
 					gameMenu->configMenus->resetStatus();
 					gameMenu->clearOverlay();
@@ -557,7 +552,7 @@ int processInputs(GameMenu*& gameMenu, ListMenu &listMenu, bool generalConfig){
 /**
  * Shows the background and all the menu elements
  */
-void updateMenuScreen(TileMap &tileMap, GameMenu*& gameMenu, ListMenu &listMenu){
+void updateMenuScreen(TileMap*& tileMap, GameMenu*& gameMenu, ListMenu &listMenu){
 	static uint32_t lastTime = SDL_GetTicks();
 	cfg::t_cfg_props* cfg = gameMenu->getCfgLoader()->configMain;
 	ConfigEmu *emu = gameMenu->getCfgLoader()->getCfgEmu();
@@ -572,9 +567,9 @@ void updateMenuScreen(TileMap &tileMap, GameMenu*& gameMenu, ListMenu &listMenu)
 			//redibujar el menu con transparencia sobre el fondo GPU.
 			gameMenu->clearOverlay();
 		} else if (listMenu.animateBkg && bgType == BG_TILES){
-			tileMap.draw(gameMenu->overlay);
+			tileMap->draw(gameMenu->overlay);
 			if (SDL_GetTicks() - lastTime > bkgFrameTimeTick && (lastTime = SDL_GetTicks()) > 0){
-				tileMap.incSpeed();
+				tileMap->incSpeed();
 			}
 		} else if (bgType == BG_IMAGE && gameMenu->bg_image.hasImage()){
 			gameMenu->bg_image.printImage(gameMenu->overlay);
@@ -605,6 +600,7 @@ void updateMenuOverlay(GameMenu*& gameMenu, ListMenu &listMenu){
 			SDL_BlitSurface(gameMenu->bg_screenshot, NULL, gameMenu->overlay, NULL);
 		} 
 		gameMenu->configMenus->draw(gameMenu->overlay);
+		gameMenu->showScrapProcess(listMenu);
 	}
 }	
 

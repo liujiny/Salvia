@@ -74,12 +74,28 @@ f32 identityMatrix[4][4] =
 };
 
 
+/* [Xbox360] EL MODO DE GEOMETRIA SE REINICIA EN CADA DISPLAY LIST Y AL CARGAR
+ * UN MICROCODIGO, como GLideN64 (c57909e2 "Fixed culling issue in Triple Play
+ * 2000", 3d74542d "Fixed glitches in Dark Rift": hoy RSP.cpp:141 y
+ * gSP.cpp:142).  En la consola el microcodigo recarga su segmento de datos en
+ * cada tarea, y el modo de geometria vive ahi; glN64 lo conservaba de una lista
+ * a la siguiente.  Portado durante el caso de Chopper Attack, pero NO era su
+ * causa (sonda [GEOM0], logs (9), retirada: ningun modo heredado llevaba
+ * G_TEXTURE_GEN; la causa fue el texgen con lookat de gSPProcessVertex).  Se
+ * deja por ser lo de la referencia. */
+void gSPReiniciaGeometria()
+{
+	gSP.geometryMode = 0;
+	gSP.changed |= CHANGED_GEOMETRYMODE;
+}
+
 void gSPLoadUcodeEx( u32 uc_start, u32 uc_dstart, u16 uc_dsize )
 {
 	gSP.matrix.modelViewi = 0;
 	gSP.changed |= CHANGED_MATRIX;
 	gSP.status[0] = gSP.status[1] = gSP.status[2] = gSP.status[3] = 0;
 	gSP.objRendermode = 0;
+	gSPReiniciaGeometria();	// [Xbox360] como GLideN64 c57909e2; ver arriba
 
 	if ((((uc_start & 0x1FFFFFFF) + 4096) > RDRAMSize) || (((uc_dstart & 0x1FFFFFFF) + uc_dsize) > RDRAMSize))
 	{
@@ -120,10 +136,37 @@ void gSPLoadUcodeEx( u32 uc_start, u32 uc_dstart, u16 uc_dsize )
 }
 
 #ifdef __GX__
+
 static void _gSPUpdateCombW()
 {
 	if (OGL.numTriangles)
 		OGL_DrawTriangles();
+
+	/* [Xbox360] ★ [Micro Machines 64 Turbo, la chaqueta del personaje que
+	 * aparece al animarse y desaparece quieto, 2026-10-26] UNA PROYECCION
+	 * ORTOGRAFICA NO TIENE combW.  combW reconstruye la z como a*w + b; con la
+	 * columna w de la combinada CONSTANTE (C[0..2][3] = 0) no hay tal relacion,
+	 * y en aritmetica exacta los dos tests de abajo lo rechazan: la inversa da
+	 * I[2][3] = 0 y las columnas C[k][3] = 0.  Pero con la z casi aplastada la
+	 * inversa no es exacta.  MEDIDO ([COMBWORTO], logs (17)): w = (0,0,0,1),
+	 * z = (0,0,-0.000248,0.675), I[2][3] = 8.8e-8 de redondeo -> la rama de la
+	 * inversa la aceptaba con combW[2][3] = 5.6e6 y la GPU calculaba una
+	 * profundidad disparatada: la chaqueta detras de todo.  Segun la pose el
+	 * redondeo pasaba o no ([CHAQ]: cw 0/1 alternando con la misma z/w).  Solo
+	 * para el caso EXACTO (la w no depende del vertice): ninguna perspectiva
+	 * cambia.  Sin combW va por el camino de la CPU, como cuando el test fallaba.
+	 * Confirmado (logs (18), sondas retiradas): rechazo ejecutado, cw=0 siempre
+	 * y la chaqueta visible quieta y animada. */
+	{
+		f32 (*Cw)[4] = gSP.matrix.combined;   /* solo se lee */
+		if (Cw[0][3] == 0.0f && Cw[1][3] == 0.0f && Cw[2][3] == 0.0f)
+		{
+			OGL.GXcombWok = false;
+			OGL.GXuseCombW = false;
+			OGL.GXupdateMtx = true;
+			return;
+		}
+	}
 
 	guMtx44Inverse( gSP.matrix.combined, OGL.GXprojTemp );
 
@@ -372,6 +415,12 @@ void gSPProcessVertex( u32 v )
 
 	if (gSP.geometryMode & G_LIGHTING)
 	{
+		/* [Xbox360] [Chopper Attack] La normal del MODELO, sin transformar ni
+		 * normalizar, para el texgen con lookat (ver abajo).  Viene en s8. */
+		const f32 nModelo[3] = { gSP.vertices[v].nx * (1.0f / 128.0f),
+		                         gSP.vertices[v].ny * (1.0f / 128.0f),
+		                         gSP.vertices[v].nz * (1.0f / 128.0f) };
+
 		TransformVector( &gSP.vertices[v].nx, gSP.matrix.modelView[gSP.matrix.modelViewi] );
 #ifndef __GX__
 		Normalize( &gSP.vertices[v].nx );
@@ -512,14 +561,43 @@ void gSPProcessVertex( u32 v )
 			{
 				f32 x, y;
 
+				/* [Xbox360] ★ [Chopper Attack, cristales con grano fino, 2026-10-26]
+				 * EL TEXGEN CON LOOKAT COMO GLideN64 (gSP.cpp:1200-1202, con
+				 * gSPUpdateLookatVectors): el lookat se lleva al espacio del MODELO
+				 * (InverseTransformVectorNormalize: M por el vector, normalizado) y
+				 * se multiplica por la normal del modelo TAL CUAL, sin normalizar.
+				 * glN64 usaba la normal ya pasada al ojo y NORMALIZADA, asi que x e
+				 * y llegaban siempre a +-1.  Con una normal corta en el modelo (o un
+				 * modelview con escala) la referencia da un rango menor.  Chopper
+				 * Attack pide escala 0.5 (gSPTexture 0x8000) en sus cristales: con
+				 * x a +-1 eran 16 repeticiones de la textura de 32 ([TEXGEN], logs
+				 * (7)-(9)); angrylion y GLideN64 la pintan una vez.  MEDIDO
+				 * ([TEXGENL], logs (10), sondas retiradas): normales del modelo de
+				 * longitud 0.05-0.11, x e y de +-0.04; cristal y logo SETA bien
+				 * (usuario).  El juego no manda lookat: usa el de defecto.  Sin lookat
+				 * (rama de abajo) GLideN64 SI normaliza: se queda como estaba. */
 				if (gSP.lookat.enable)
 				{
-					x = gSP.vertices[v].nx * gSP.lookat.xyz[0][0] +
-						gSP.vertices[v].ny * gSP.lookat.xyz[0][1] +
-						gSP.vertices[v].nz * gSP.lookat.xyz[0][2];
-					y = gSP.vertices[v].nx * gSP.lookat.xyz[1][0] +
-						gSP.vertices[v].ny * gSP.lookat.xyz[1][1] +
-						gSP.vertices[v].nz * gSP.lookat.xyz[1][2];
+					f32 (*mv)[4] = gSP.matrix.modelView[gSP.matrix.modelViewi];
+					f32 il[2][3];
+					int k;
+					for (k = 0; k < 2; k++)
+					{
+						const f32 *L = gSP.lookat.xyz[k];
+						f32 len;
+						il[k][0] = mv[0][0] * L[0] + mv[0][1] * L[1] + mv[0][2] * L[2];
+						il[k][1] = mv[1][0] * L[0] + mv[1][1] * L[1] + mv[1][2] * L[2];
+						il[k][2] = mv[2][0] * L[0] + mv[2][1] * L[1] + mv[2][2] * L[2];
+						len = sqrtf( il[k][0] * il[k][0] + il[k][1] * il[k][1] + il[k][2] * il[k][2] );
+						if (len > 0.0f)
+						{
+							il[k][0] /= len;
+							il[k][1] /= len;
+							il[k][2] /= len;
+						}
+					}
+					x = nModelo[0] * il[0][0] + nModelo[1] * il[0][1] + nModelo[2] * il[0][2];
+					y = nModelo[0] * il[1][0] + nModelo[1] * il[1][1] + nModelo[2] * il[1][2];
 				}
 				else
 				{
@@ -865,10 +943,11 @@ void gSPLightCBFD( u32 l, s32 n )
 		guVecNormalize((guVector*) &gSP.lights[n].x,(guVector*) &gSP.lights[n].x );
 #endif //__GX__
 
-		gSP.lights[n].posx = (f32)(((s16*)RDRAM)[(address >> 1) + 16]);
-		gSP.lights[n].posy = (f32)(((s16*)RDRAM)[(address >> 1) + 17]);
-		gSP.lights[n].posz = (f32)(((s16*)RDRAM)[(address >> 1) + 18]);
-		gSP.lights[n].ca   = (f32)RDRAM[address + 12] / 16.0f;
+		/* [Windows] Los ^1 / ^3 de GLideN64 en little-endian (0 en la Xbox). */
+		gSP.lights[n].posx = (f32)(((s16*)RDRAM)[((address >> 1) + 16) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].posy = (f32)(((s16*)RDRAM)[((address >> 1) + 17) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].posz = (f32)(((s16*)RDRAM)[((address >> 1) + 18) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].ca   = (f32)RDRAM[(address + 12) ^ N64_BYTE_XOR] / 16.0f;
 	}
 }
 
@@ -887,16 +966,18 @@ void gSPLightAcclaim( u32 l, s32 n )
 
 	if (n >= 0 && n < 8)
 	{
+		/* [Windows] GLideN64 lleva aqui ^1 en los u16 y ^3 en los bytes; Wii64
+		 * los dejo a ^0 (big-endian).  Las macros valen 0 en la Xbox. */
 		const u32 addrShort = addrByte >> 1;
-		gSP.lights[n].posx = (f32)(((s16*)RDRAM)[(addrShort + 0) ^ 0]);
-		gSP.lights[n].posy = (f32)(((s16*)RDRAM)[(addrShort + 1) ^ 0]);
-		gSP.lights[n].posz = (f32)(((s16*)RDRAM)[(addrShort + 2) ^ 0]);
-		gSP.lights[n].ca   = (f32)(((s16*)RDRAM)[(addrShort + 5) ^ 0]);
-		gSP.lights[n].la   = _FIXED2FLOAT( ((u16*)RDRAM)[(addrShort + 6) ^ 0], 16 );
-		gSP.lights[n].qa   = (f32)(((u16*)RDRAM)[(addrShort + 7) ^ 0]);
-		gSP.lights[n].r = GXcastu8f32( RDRAM[(addrByte + 6) ^ 0] );
-		gSP.lights[n].g = GXcastu8f32( RDRAM[(addrByte + 7) ^ 0] );
-		gSP.lights[n].b = GXcastu8f32( RDRAM[(addrByte + 8) ^ 0] );
+		gSP.lights[n].posx = (f32)(((s16*)RDRAM)[(addrShort + 0) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].posy = (f32)(((s16*)RDRAM)[(addrShort + 1) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].posz = (f32)(((s16*)RDRAM)[(addrShort + 2) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].ca   = (f32)(((s16*)RDRAM)[(addrShort + 5) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].la   = _FIXED2FLOAT( ((u16*)RDRAM)[(addrShort + 6) ^ N64_HALFIDX_XOR], 16 );
+		gSP.lights[n].qa   = (f32)(((u16*)RDRAM)[(addrShort + 7) ^ N64_HALFIDX_XOR]);
+		gSP.lights[n].r = GXcastu8f32( RDRAM[(addrByte + 6) ^ N64_BYTE_XOR] );
+		gSP.lights[n].g = GXcastu8f32( RDRAM[(addrByte + 7) ^ N64_BYTE_XOR] );
+		gSP.lights[n].b = GXcastu8f32( RDRAM[(addrByte + 8) ^ N64_BYTE_XOR] );
 		gSP.lights[n].r2 = gSP.lights[n].r;
 		gSP.lights[n].g2 = gSP.lights[n].g;
 		gSP.lights[n].b2 = gSP.lights[n].b;
@@ -1100,12 +1181,14 @@ void gSPNIVertex( u32 v, u32 n, u32 v0 )
 			gSP.vertices[i].s = _FIXED2FLOAT( vertex->s, 5 );
 			gSP.vertices[i].t = _FIXED2FLOAT( vertex->t, 5 );
 
-			u8 *color = &RDRAM[gSP.vertexColorBase + (i << 1)];
+			const u32 colorDir = gSP.vertexColorBase + (i << 1);
 
 			if (gSP.geometryMode & G_LIGHTING)
 			{
-				gSP.vertices[i].nx = (s8)color[0];
-				gSP.vertices[i].ny = (s8)color[1];
+				/* [Windows] Bytes de la RDRAM: ^3 en little-endian, como en
+				 * GLideN64 (0 en la Xbox). */
+				gSP.vertices[i].nx = (s8)RDRAM[(colorDir + 0) ^ N64_BYTE_XOR];
+				gSP.vertices[i].ny = (s8)RDRAM[(colorDir + 1) ^ N64_BYTE_XOR];
 				gSP.vertices[i].nz = (s8)vertex->flag;
 				gSP.vertices[i].a = GXcastu8f32( vertex->color.a );
 			}
@@ -2567,7 +2650,7 @@ static void BgRect1CycStripped( u32 bgAddr )
 		};
 		const u16 *aFormat16 = (const u16*)aFormat;
 
-		u16 L = aFormat16[objBg.imageFmt];
+		u16 L = aFormat16[objBg.imageFmt ^ N64_HALFIDX_XOR];   /* [Windows] el ^1 de GLideN64 */
 		u32 M = aSize[objBg.imageSiz];
 		u16 N = ((objBg.frameW * objBg.scaleW) >> 7) + (K << 5);
 		u16 O = N;
@@ -2895,9 +2978,10 @@ static void BgRectCopyStripped( u32 bgAddr )
 	const u16 *aSize16 = (const u16*)aSize;
 	const u16 imageSzIdx = objBg.imageSiz << 2;
 
-	u16 N0 = aSize16[0 + imageSzIdx];
-	u16 N1 = aSize16[1 + imageSzIdx];
-	u16 N2 = aSize16[2 + imageSzIdx];
+	/* [Windows] El ^1 de GLideN64: la tabla son u32 leidos como u16. */
+	u16 N0 = aSize16[(0 + imageSzIdx) ^ N64_HALFIDX_XOR];
+	u16 N1 = aSize16[(1 + imageSzIdx) ^ N64_HALFIDX_XOR];
+	u16 N2 = aSize16[(2 + imageSzIdx) ^ N64_HALFIDX_XOR];
 
 	G = (G * 0x4000) >> 16;
 
@@ -3413,13 +3497,16 @@ struct S2DEXCoordCorrector
 		const s16 *A01 = (const s16*)CorrectorsA01;
 		const s16 *A23 = (const s16*)CorrectorsA23;
 
+		/* [Windows, 2026-10-26] GLideN64 indexa estas tablas (u32 leidos como
+		 * s16) con ^1, que es lo que Wii64 quito al "adaptarlas a big endian":
+		 * en little-endian vuelve con N64_HALFIDX_XOR (0 en la Xbox). */
 		const u32 O1 = (gSP.objRendermode & (G_OBJRM_SHRINKSIZE_1 | G_OBJRM_SHRINKSIZE_2 | G_OBJRM_WIDEN)) >> 3;
-		A0 = A01[0 + O1];
-		A1 = A01[1 + O1];
+		A0 = A01[(0 + O1) ^ N64_HALFIDX_XOR];
+		A1 = A01[(1 + O1) ^ N64_HALFIDX_XOR];
 
 		const u32 O2 = (gSP.objRendermode & (G_OBJRM_SHRINKSIZE_1 | G_OBJRM_BILERP)) >> 2;
-		A2 = A23[0 + O2];
-		A3 = A23[1 + O2];
+		A2 = A23[(0 + O2) ^ N64_HALFIDX_XOR];
+		A3 = A23[(1 + O2) ^ N64_HALFIDX_XOR];
 
 		if (S2DEX_GetVersion() == S2DEX_VER_1_3)
 		{
@@ -3435,11 +3522,11 @@ struct S2DEXCoordCorrector
 			};
 			const s16 *B = (const s16*)CorrectorsB03_v1_3;
 			const u32 O3 = (_SHIFTL( gSP.objRendermode, 3, 16 ) & (G_OBJRM_SHRINKSIZE_1 | G_OBJRM_SHRINKSIZE_2 | G_OBJRM_WIDEN)) >> 1;
-			B0 = B[0 + O3];
-			B2 = B[2 + O3];
-			B3 = B[3 + O3];
-			B5 = B[5 + O3];
-			B7 = B[7 + O3];
+			B0 = B[(0 + O3) ^ N64_HALFIDX_XOR];
+			B2 = B[(2 + O3) ^ N64_HALFIDX_XOR];
+			B3 = B[(3 + O3) ^ N64_HALFIDX_XOR];
+			B5 = B[(5 + O3) ^ N64_HALFIDX_XOR];
+			B7 = B[(7 + O3) ^ N64_HALFIDX_XOR];
 		}
 		else
 		{
@@ -3448,9 +3535,9 @@ struct S2DEXCoordCorrector
 			};
 			const s16 *B = (const s16*)CorrectorsB03;
 			const u32 O3 = (gSP.objRendermode & G_OBJRM_BILERP) >> 1;
-			B0 = B[0 + O3];
-			B2 = B[2 + O3];
-			B3 = B[3 + O3];
+			B0 = B[(0 + O3) ^ N64_HALFIDX_XOR];
+			B2 = B[(2 + O3) ^ N64_HALFIDX_XOR];
+			B3 = B[(3 + O3) ^ N64_HALFIDX_XOR];
 			B5 = 0;
 			B7 = 0;
 		}
@@ -3606,9 +3693,11 @@ static void _drawYUVImageToFrameBuffer( f32 fUlx, f32 fUly, f32 fLrx, f32 fLry )
 			const u8 y1 = (u8)((t >> 16) & 0xFF);
 			const u8 u  = (u8)((t >> 24) & 0xFF);
 
-			dst[w] = _YUVtoRGBA( y0, u, v );
+			/* [Windows] Indice de u16 ABSOLUTO en la RDRAM con su ^1 en
+			 * little-endian (ulx puede ser impar); en la Xbox es dst[w]. */
+			((u16*)RDRAM)[((rowDst >> 1) + w) ^ N64_HALFIDX_XOR] = _YUVtoRGBA( y0, u, v );
 			if ((w + 1) < width)
-				dst[w + 1] = _YUVtoRGBA( y1, u, v );
+				((u16*)RDRAM)[((rowDst >> 1) + w + 1) ^ N64_HALFIDX_XOR] = _YUVtoRGBA( y1, u, v );
 		}
 	}
 }

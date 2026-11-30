@@ -778,6 +778,13 @@ void OGL_UpdateStates()
 
 	if (gDP.changed & CHANGED_RENDERMODE)
 	{
+		/* [Xbox360] [Episode I Racer, 2026-10-27] PROBADO Y DESHECHO: la funcion
+		 * de Z por ZMODE de GLideN64 (OPA/XLU = LESS; 6ea36941, 2910417f).  Con
+		 * la camara cercana ~10.000 triangulos/s salen a profundidad 0
+		 * ([NONCERCA] cerca3, logs (12)) y con LESS todo lo que empata despues
+		 * desaparece: el usuario vio el coche mas recortado y sin piloto.  Si
+		 * GLideN64 usa LESS y se ve bien, alli esos triangulos NO estan todos
+		 * a 0: el problema es la profundidad, no la funcion. */
 		if (gDP.otherMode.depthCompare)
 //			glDepthFunc( GL_LEQUAL );
 			GXZfunc = GX_LEQUAL;
@@ -874,6 +881,10 @@ void OGL_UpdateStates()
 		u8 GXalphaFunc, GXalphaRef;
 //		u8 GXZcompLoc = GX_FALSE; //do Z compare after texturing (GX_FALSE)
 		OGL.GXuseAlphaCompare = true;
+		/* [Xbox360] [Top Gear Rally] La prueba aleatoria la pone solo el texrect
+		 * del polvo (OGL_DrawTexturedRect, hack_alfaAleatoria) y dura ese
+		 * dibujo: cualquier otro vuelve a la de aqui. */
+		GXD3D_SetAlfaAleatoria( 0 );
 		/* [Xbox360] ★ [Mario Tennis, bob-ombs] Sin alpha test en FILL, como
 		 * GLideN64 (UAlphaTestInfo, glsl_CombinerProgramUniformFactoryCommon.cpp:
 		 * 445: `cycleType == G_CYC_FILL` -> uEnableAlphaTest 0).  Un relleno de
@@ -890,7 +901,18 @@ void OGL_UpdateStates()
 		{
 //			glEnable( GL_ALPHA_TEST );
 //			glAlphaFunc( (gDP.blendColor.a > 0.0f) ? GL_GEQUAL : GL_GREATER, gDP.blendColor.a );
-			GXalphaFunc = (gDP.blendColor.a > 0.0f) ? GX_GEQUAL : GX_GREATER;
+			/* [Xbox360] ★ [Top Gear Rally, los menus no se borran y dejan
+			 * estela, 2026-10-25] SIEMPRE "PASA SI ALFA >= UMBRAL", como la
+			 * consola (angrylion blender.c alpha_compare: comb_alpha >=
+			 * threshold) y GLideN64 (ShaderAlphaTest: `if (alphaValue <
+			 * alphaTestValue) discard`).  glN64 cambiaba a "MAYOR QUE" con el
+			 * umbral a 0, y eso tiraba todo lo de alfa 0.  MEDIDO ([RECT1C], sonda retirada,
+			 * logs (14)): el juego borra el menu y hace la cortinilla con
+			 * rellenos de 1 ciclo de color PRIM negro de alfa 0, blender 0F0A
+			 * (clr_in) y umbral con el blend color a 0: en la consola pasan y
+			 * borran; aqui se descartaban enteros y quedaba la estela (tambien
+			 * sin emulacion de framebuffer). */
+			GXalphaFunc = GX_GEQUAL;
 			GXalphaRef = GXcastf32u8(gDP.blendColor.a);
 		}
 		// Used in TEX_EDGE and similar render modes
@@ -1665,8 +1687,9 @@ void OGL_UpdateStates()
 }
 
 #ifdef __GX__
-// [Xbox360] The pending triangles need GXD3D_SetDepthClamp; see OGL_AddTriangle.
-static BOOL s_gxZClamp = FALSE;
+// [Xbox360] The pending triangles need GXD3D_SetDepthClamp (0 off, 1 normal,
+// 2 with a vertex behind the eye); see OGL_AddTriangle.
+static u8 s_gxZClamp = 0;
 #endif // __GX__
 
 /* [Xbox360] ★ [Mario Tennis, marcador: la franja de abajo corrida a la
@@ -1775,8 +1798,18 @@ void OGL_AddTriangle( SPVertex *vertices, int v0, int v1, int v2, bool primShade
 	 * (logs 38-39): pidiendola tambien para esos, aparecian huecos en el
 	 * escenario de escenas concretas; sin ellos, ningun hueco y la N entera, y
 	 * `tri` 200-3300/s con `detras = 0` en la escena.  Esos triangulos siguen
-	 * como antes: los recorta D3D en el plano cercano. */
-	BOOL zClamp = FALSE;
+	 * como antes: los recorta D3D en el plano cercano.
+	 *
+	 * ★ [Episode I Racer, 2026-10-27] YA NO: VAN EN EL MODO 2.  Los huecos de
+	 * aquel A/B eran de la forma de sujetar (`max(z, 0)` con w < 0, ver el
+	 * vertex shader en gx_d3d9.cpp), no de sujetarlos.  Dejarlos al plano
+	 * cercano cuesta caro cuando el juego lo pone lejos: en EP1 esta en w ~5
+	 * ([ZRECON], logs (13)) y con la camara cercana se perdia el suelo de
+	 * alrededor -- "se ve por debajo del suelo", 100-2.000 triangulos/s en
+	 * `corta` de [NONCERCA] --.  El modo 2 los recorta por el plano del OJO,
+	 * como GL con GL_DEPTH_CLAMP.  Con los TRES detras no se pide: no se ve
+	 * nada y D3D los tira enteros. */
+	u8 zClamp = 0;
 
 	if (OGL.GXcombWok && GBI_IsNoN())
 	{
@@ -1794,10 +1827,31 @@ void OGL_AddTriangle( SPVertex *vertices, int v0, int v1, int v2, bool primShade
 				behind++;
 			else if ((-OGL.GXcombW[2][2] + (OGL.GXcombW[2][3] / pv.w)) < -1.0f)
 				tooNear++;
+			/* [Episode I Racer, 2026-10-27] MEDIDO con la sonda [ZRECON] (logs
+			 * (13), retirada): la z que rehace combW desde la w es la del
+			 * vertice (diferencia < 0,01 salvo con w ~0,001), y por delante del
+			 * cercano salen los MISMOS vertices con las dos.  Con la camara
+			 * cercana el cercano del juego esta en w ~5 y la carroceria y el
+			 * piloto en w 0,001-3: estan de verdad por delante del cercano, y su
+			 * Z sujeta queda POR DEBAJO de MinZ (en PC hace falta el viewport en
+			 * [0, 1]: ver GXD3D_SetDepthClamp). */
 		}
 
-		const BOOL useCombW =
-			(onNear == 3 || (behind == 0 && tooNear == 3)) ? FALSE : TRUE;
+		/* [Xbox360] ★ [Episode I Racer, tiras de la carroceria que no encajan
+		 * con la camara cercana, 2026-10-26] LOS TRES VERTICES POR DELANTE DEL
+		 * PLANO CERCANO TAMBIEN VAN EN combW, con la profundidad sujeta (abajo).
+		 * glN64 los mandaba por el camino sin combW (`tooNear == 3`): posiciones
+		 * divididas por w en la CPU y proyeccion ortografica identidad, o sea
+		 * w = 1 en la GPU y la textura interpolada SIN PERSPECTIVA.  En un
+		 * triangulo grande pegado a la camara la textura se tuerce y no encaja
+		 * con sus bordes; de lejos no se nota.  La Wii no tenia otra forma de no
+		 * recortarlos; aqui esta GXD3D_SetDepthClamp (el GL_DEPTH_CLAMP de
+		 * GLideN64, que dibuja asi TODO triangulo NoN).  MEDIDO: `nocombw`
+		 * 10.000-29.000 triangulos/s en carrera (logs (12)); Rice, sin NoN,
+		 * recorta justo esa parte del coche.  Confirmado (logs (13), sondas
+		 * [NONCERCA]/[CARRO] retiradas): triangulos con w 4-5 por delante del
+		 * cercano en combW, carroceria bien; MM, Conker y 1080 de control. */
+		const BOOL useCombW = (onNear == 3) ? FALSE : TRUE;
 		if (useCombW != OGL.GXuseCombW)
 		{
 			if (OGL.numTriangles)
@@ -1806,7 +1860,15 @@ void OGL_AddTriangle( SPVertex *vertices, int v0, int v1, int v2, bool primShade
 			OGL.GXupdateMtx = TRUE;
 		}
 
-		zClamp = (useCombW && tooNear != 0 && behind == 0) ? TRUE : FALSE;
+		if (useCombW && behind == 0 && tooNear != 0)
+			zClamp = 1;
+#if !defined(_XBOX)
+		/* [Windows] Solo en PC: arreglo el suelo cortado de EP1 en PC; en la
+		 * Xbox no se ha probado y alli queda como estaba.  Ver la nota del
+		 * vertex shader en gx_d3d9.cpp. */
+		else if (useCombW && behind != 0 && behind < 3)
+			zClamp = 2;
+#endif
 	}
 
 	if (zClamp != s_gxZClamp)
@@ -2114,7 +2176,7 @@ void OGL_DrawTriangles()
 	 * OGL_AddTriangle).  Se apaga al cerrarlo: asi ningun otro dibujo -- VI,
 	 * rects, FrameBuffer -- la hereda, y el shim vacia el lote al cambiar. */
 	if (s_gxZClamp && OGL.GXuseCombW)
-		GXD3D_SetDepthClamp( 1 );
+		GXD3D_SetDepthClamp( s_gxZClamp );
 	{
 		const int nv = (int)OGL.numVertices;
 		GXD3DVertex *dst = gxd3d_lote_abrir( nv );
@@ -2706,6 +2768,75 @@ void OGL_DrawDepthFill( int ulx, int uly, int lrx, int lry, float depth )
 #endif // __GX__
 }
 
+/* [Xbox360] ★ [Top Gear Hyper-Bike, checkpoints y bola a traves de las
+ * montanas, la moto por encima del piloto, 2026-10-29] EL Z DE LA ESCENA, DE
+ * VUELTA tras la pasada de la sombra.  Un rect que cubre TODO el render target
+ * en el modo 3 de GXD3D_SetRenderToDepth (el de Mario Golf): profundidad = el
+ * Z guardado en ese pixel, en ALWAYS con escritura y sin color.  Ver
+ * hack_zAuxAparte (Config.h) y gDPFillRectangle / gDPSetColorImage. */
+void OGL_RestauraZ( u32 dir )
+{
+#ifdef __GX__
+	if (OGL.numTriangles)
+		OGL_DrawTriangles();
+	OGL_ApplyPendingClears();
+	if (!GXD3D_UsaZGuardada( dir ))
+		return;
+	OGL_UpdateStates();
+
+	GXD3D_SetDecalN64( 0 );
+	GXD3D_SetRenderToDepth( 3 );
+	GX_SetColorUpdate(GX_DISABLE);
+	GX_SetAlphaUpdate(GX_DISABLE);
+	GX_SetZMode(GX_ENABLE, GX_ALWAYS, GX_TRUE);
+
+	GX_SetNumChans(1);
+	GX_SetNumTexGens(0);
+	GX_SetNumTevStages(1);
+	GX_SetTevOp (GX_TEVSTAGE0, GX_PASSCLR);
+	GX_SetTevOrder (GX_TEVSTAGE0, GX_TEXMAP_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+	GX_SetZTexture(GX_ZT_DISABLE,GX_TF_Z8,0);
+	GX_SetZCompLoc(GX_TRUE);
+	GX_SetAlphaCompare(GX_ALWAYS,0,GX_AOP_AND,GX_ALWAYS,0);
+	GX_SetFog(GX_FOG_NONE,0.1,1.0,0.0,1.0,GXCOL_BLACK);   /* [Xbox360] literal compuesto */
+	/* El render target entero, en pixeles, como FrameBuffer_RestoreBuffer. */
+	GX_SetViewport((f32) 0,(f32) 0,(f32) OGL.width,(f32) OGL.height, 0.0f, 1.0f);
+	GX_SetScissor((u32) 0,(u32) 0,(u32) OGL.width,(u32) OGL.height);
+	GX_SetCullMode (GX_CULL_NONE);
+	Mtx44 GXprojection;
+	guOrtho(GXprojection, 0, OGL.height, 0, OGL.width, 0.0f, 1.0f);
+	GX_LoadProjectionMtx(GXprojection, GX_ORTHOGRAPHIC);
+	GX_LoadPosMtxImm(OGL.GXmodelViewIdent,GX_PNMTX0);
+
+	GX_ClearVtxDesc();
+	GX_SetVtxDesc(GX_VA_PTNMTXIDX, GX_PNMTX0);
+	GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+		GX_Position3f32(0.0f, 0.0f, 0.0f);
+		GX_Color4u8(0, 0, 0, 0);
+		GX_Position3f32((f32) OGL.width, 0.0f, 0.0f);
+		GX_Color4u8(0, 0, 0, 0);
+		GX_Position3f32((f32) OGL.width, (f32) OGL.height, 0.0f);
+		GX_Color4u8(0, 0, 0, 0);
+		GX_Position3f32(0.0f, (f32) OGL.height, 0.0f);
+		GX_Color4u8(0, 0, 0, 0);
+	GX_End();
+
+	GXD3D_SetRenderToDepth( 0 );
+	GX_SetColorUpdate(GX_ENABLE);
+	GX_SetAlphaUpdate(GX_ENABLE);
+	OGL.GXupdateMtx = true;
+	OGL.GXupdateFog = true;
+	OGL_UpdateCullFace();
+	OGL_UpdateViewport();
+	gDP.changed |= CHANGED_SCISSOR | CHANGED_COMBINE | CHANGED_RENDERMODE;
+#endif // __GX__
+}
+
 void OGL_DrawTexturedRect( float ulx, float uly, float lrx, float lry, float uls, float ult, float lrs, float lrt, bool flip, const float *colorOverride )
 {
 	GLN64_PROF_SCOPE(rect);    /* [Xbox360] sonda temporal, xenon/gln64_prof.h */
@@ -2754,6 +2885,27 @@ void OGL_DrawTexturedRect( float ulx, float uly, float lrx, float lry, float uls
 		{ lrx, lry, gDP.otherMode.depthSource == G_ZS_PRIM ? gDP.primDepth.z : gSP.viewport.nearz, 1.0f, { /*gDP.blendColor.r, gDP.blendColor.g, gDP.blendColor.b, gDP.blendColor.a*/0.0f, 0.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, lrs, lrt, lrs, lrt, 0.0f },
 	};
 
+	/* [Xbox360] ★ [Bottom of the 9th, la intro en negro y la reticula del
+	 * lanzador, 2026-10-26] hack_texrectShadeAlpha, el hack_texrect_shade_alpha
+	 * de GLideN64 (d506d613, 769e474e; activado para este juego en 74c0980d,
+	 * #1888 "no more intro and main title gfx"): si el combinador de alfa es SOLO
+	 * SHADE (mA0 = 0, aA0 = SHADE), el alfa de vertice del texrect vale 1.  El
+	 * juego compone la intro en buffers auxiliares (328 de ancho, logs (24)) con
+	 * texrects asi; con SHADE = 0 quedaban con alfa 0 y, usados como textura
+	 * con mezcla, invisibles.  En la consola un framebuffer de 16 bits guarda
+	 * la COBERTURA como alfa, no el alfa calculado: alli salen opacos.  GLideN64
+	 * lo quito en 2020 (9a69fe8e) cuando emulo la mezcla del N64 en el shader;
+	 * aqui no la hay.  Solo Bottom of the 9th (RSP.cpp).  Comprobado por el
+	 * usuario (intro y guante del receptor); sonda [TXSHADEA] retirada. */
+	if ((config.generalEmulation.hacks & hack_texrectShadeAlpha) != 0 &&
+	    gDP.otherMode.cycleType < G_CYC_COPY &&
+	    ((gDP.combine.muxs0 >> 9) & 7) == G_ACMUX_0 &&
+	    ((gDP.combine.muxs1 >> 9) & 7) == G_ACMUX_SHADE)
+	{
+		rect[0].color.a = 1.0f;
+		rect[1].color.a = 1.0f;
+	}
+
 	OGL_UpdateStates();
 
 #ifdef __GX__
@@ -2763,6 +2915,32 @@ void OGL_DrawTexturedRect( float ulx, float uly, float lrx, float lry, float uls
 	// that means "no fog" regardless of what the scene left
 	// enabled and on GX we don't have per-vertex fog, so set to nothing here.
 	GX_SetFog(GX_FOG_NONE, 0.1f, 1.0f, 0.0f, 1.0f, GXCOL_BLACK);   /* [Xbox360] literal compuesto */
+
+	/* [Xbox360] ★ [Top Gear Rally, el polvo de las ruedas en cuadrados,
+	 * 2026-10-25] NO ES DE GLideN64: imita lo que se ve en angrylion
+	 * (hack_alfaAleatoria, solo Top Gear Rally, RSP.cpp).  El polvo son texrects
+	 * de 1 ciclo, color PRIM marron, alfa TEXEL0*PRIM (I8, 56 por ciento de alfa
+	 * 0), blender 0F0A sin FORCE_BL y umbral FIJO con el blend color a 0
+	 * (B9000002:00000001 y SetBlendColor alfa 0 justo antes): lo unico que lo
+	 * recorta es la prueba de alfa, que con umbral 0 deja pasar todo.  GLideN64
+	 * (todas las versiones probadas) saca el cuadrado; solo angrylion lo pinta
+	 * bien, como GRANOS sueltos y aleatorios, que es el aspecto de la prueba con
+	 * umbral ALEATORIO (con estos comandos su codigo daria tambien el cuadrado:
+	 * probablemente le llega otra cosa por el RSP de bajo nivel).  Descartados:
+	 * descartar el alfa 0 (> 0, el TexrectDrawer opcional de GLideN64) y
+	 * >= 1/255 (Rice): los dos dan un circulo solido, la bocanada es un disco
+	 * suave.  Aqui: umbral aleatorio por pixel del N64 y frame
+	 * (GXD3D_SetAlfaAleatoria), solo en este dibujo; OGL_UpdateStates lo apaga.
+	 * En los demas juegos el texrect sigue con el umbral normal, como GLideN64. */
+	if ((config.generalEmulation.hacks & hack_alfaAleatoria) != 0 &&
+	    gDP.otherMode.cycleType < G_CYC_COPY &&
+	    gDP.otherMode.alphaCompare == G_AC_THRESHOLD && !gDP.otherMode.alphaCvgSel &&
+	    gDP.otherMode.forceBlender == 0 && GXcastf32u8( gDP.blendColor.a ) == 0)
+	{
+		GXD3D_SetAlfaAleatoria( 1 );
+		OGL.GXuseAlphaCompare = true;
+		gDP.changed |= CHANGED_ALPHACOMPARE;   /* el siguiente dibujo la apaga (OGL_UpdateStates) */
+	}
 #endif // __GX__
 
 #ifndef __GX__

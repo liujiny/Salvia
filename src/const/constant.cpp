@@ -12,6 +12,7 @@ svColor Constant::colors[clTotalColors] = {
 	{{241, 222, 19}, 255},		//clYellow
 	{{255, 0, 0}, 0},			//clRed
 	{{76, 194, 255}, 255},		//clBlue
+	{{183, 161, 56}, 0},		//clBkgMenuDarker
 	{{247, 221, 114}, 0},		//clBkgMenu
 	{{237, 221, 150}, 255},		//clBkgMenuLighter
 	{{40, 40, 40}, 0xFF},		//clBG
@@ -58,6 +59,9 @@ const std::string TITLE_EMU_FILENAME = "title.png";
 const std::string PASS_MASK = "****";
 const std::string DEFAULT_LANG = "en";
 
+const std::string Constant::MAME_SYS_ID = "75";
+const std::string Constant::WHITESPACE = " \n\r\t";
+
 // Caracteres que queremos sustituir por un espacio (para no pegar palabras)
 const char SYMBOLS_TO_SPACE[] = ":-._/\\|,;"; 
 
@@ -90,6 +94,9 @@ const char *ICONS_PATH[] = {"menu_log.png",		// page_white_text
 	"reload.png",								// ico_reload
 	"input_TURBO.png",							// ico_turbo
 	"menu_download.png",						// ico_download
+	"menu_updater.png",							// ico_updater
+	"menu_check.png",							// ico_menu_check
+	"menu_error.png",							// ico_menu_error
 	"input_DPAD-U.png",							// ico_input_dpad_u
 	"input_DPAD-D.png",							// ico_input_dpad_d
 	"input_DPAD-L.png",							// ico_input_dpad_l
@@ -128,6 +135,7 @@ const char *ICONS_CARTS_PATH[] = {"Nintendo - Game Boy Advance-content.png",  //
 	"SNK - Neo Geo Pocket Color-content.png",								  // cart_neogeo_pocket
 	"Sinclair - ZX Spectrum-content.png",									  // cart_zx
 	"Microsoft - MSX-content.png",											  // cart_msx
+	"Microsoft - MSX2-content.png",											  // cart_msx2
 	"DOS-content.png",														  // cart_dos
 	"DOOM-content.png",														  // cart_doom
 	"NEC - PC Engine SuperGrafx-content.png",								  // cart_supergrafx
@@ -138,12 +146,14 @@ const char *ICONS_CARTS_PATH[] = {"Nintendo - Game Boy Advance-content.png",  //
 	"Nintendo - Virtual Boy-content.png",									  // cart_virtualboy
 	"Atari - Lynx-content.png",												  // cart_atarilynx
 	"Atari - 800-content.png",												  // cart_atari800
+	"Atari - 2600-content.png",												  // cart_atari2600
 	"Atari - 5200-content.png",												  // cart_atari5200
 	"Commodore - 64-content.png",											  // cart_c64
 	"Sharp - X68000-content.png",											  // cart_x68k
 	"Commodore - Amiga-content.png",										  // cart_amiga
 	"Amiga - CD32-content.png",												  // cart_cd32	
 	"Nintendo - Nintendo 64-content.png",									  // cart_n64
+	"ScummVM-content.png"													  // cart_scummvm
 };
 
 // Nombres de sistema de libretro-database (ficheros rdb/ y carpetas cht/), indexado por
@@ -166,6 +176,7 @@ const char *RDB_SYSTEM_NAMES[] = {
 	"SNK - Neo Geo Pocket Color",                      // cart_neogeo_pocket
 	"Sinclair - ZX Spectrum",                          // cart_zx
 	"Microsoft - MSX",                                 // cart_msx
+	"Microsoft - MSX2",                                // cart_msx2
 	"",                                                // cart_dos
 	"",                                                // cart_doom
 	"NEC - PC Engine SuperGrafx",                      // cart_supergrafx
@@ -176,12 +187,14 @@ const char *RDB_SYSTEM_NAMES[] = {
 	"Nintendo - Virtual Boy",                          // cart_virtualboy
 	"Atari - Lynx",									   // cart_atarilynx
 	"Atari - 8-bit Family",							   // cart_atari800
+	"Atari - 2600",									   // cart_atari2600
 	"Atari - 5200",									   // cart_atari5200
 	"",												   // cart_c64
 	"",												   // cart_x68k
 	"",				    							   // cart_amiga
 	"",												   // cart_cd32
-	"Nintendo - Nintendo 64"						   // cart_n64
+	"Nintendo - Nintendo 64",						   // cart_n64
+	""												   // cart_scummvm
 };
 
 /* El indice es eje*2 + (valor>0), y que eje es cada stick NO coincide entre

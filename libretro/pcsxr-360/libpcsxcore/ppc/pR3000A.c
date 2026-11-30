@@ -22,6 +22,7 @@
 #include "reguse.h"
 #include "../r3000a.h"
 #include "../psxhle.h"
+#include "../pgxp.h"
 #include "../../360/Xdk/pcsxr/bram.h"
 
 #define malloc balloc
@@ -78,7 +79,50 @@ extern u32 gpuReadStatus(void);
 
 #define OFFSET(X,Y) ((u32)(Y)-(u32)(X))
 
-#define RECMEM_SIZE		(12*1024*1024)
+/* [2026-10-31] Cache de codigo: 12 MB, o 24 MB con PGXP completo (los
+ * ganchos en linea de cada LW/LH/SW/SH casi doblan el codigo emitido).  Cuando
+ * se llena, recRecompile lo tira TODO (recReset) y hay que recompilar cada
+ * bloque otra vez: un tiron.  Medido en Colin McRae con PGXP completo: se
+ * llenaba en carrera.  Sale del pool de bram.cpp (32 MB estaticos; con 24 MB
+ * el dynarec usa ~29,3 MB).  Lo fija allocMem (PGXP ya esta decidido). */
+#define RECMEM_SIZE_BASE	(12*1024*1024)
+#define RECMEM_SIZE_PGXP	(24*1024*1024)
+static u32 s_recmem_size = RECMEM_SIZE_BASE;
+#define RECMEM_SIZE		(s_recmem_size)
+
+/* ===========================================================================
+ * [2026-11-05] Bloques que se recompilan sin parar (codigo automodificable).
+ *
+ * La cache de codigo es un puntero que solo avanza: un bloque invalidado
+ * deja su codigo muerto ahi hasta que se llena y se tira todo (recReset).
+ * Un juego que reescribe su propio codigo con valores DISTINTOS (Colin McRae
+ * 2.0: dos instrucciones en 80018C4C y 80016B10, parcheadas sin parar desde
+ * 80010980) recompila los mismos bloques cada pocos frames y llena los 12 MB
+ * cada ~36 s.  (Colin McRae 1 reescribia valores IGUALES: eso ya no invalida,
+ * ver psxMemWrite*_2.)
+ *
+ * Criterio de SwanStation (cpu_code_cache.cpp, RECOMPILE_COUNT/FRAMES_TO_
+ * FALL_BACK_TO_INTERPRETER): un bloque recompilado 20 veces sin pasar 100
+ * frames entre una y otra es automodificable.  Upstream lo pasa al
+ * interprete; aqui se sigue compilando, pero en un HUECO FIJO al final de la
+ * cache (SMC_SLOTS de SMC_SLOT_SIZE) que se reutiliza en cada recompilacion:
+ * no crece.  Es seguro porque solo se compila desde el dispatcher (ningun
+ * bloque se esta ejecutando) y nadie guarda la direccion de un bloque salvo
+ * su entrada de la LUT (el encadenamiento la LEE en cada salto, iJump).  Al
+ * echar a otro bloque de su hueco se borra su entrada si aun apunta ahi.
+ * =========================================================================== */
+#define SMC_SLOTS		8
+#define SMC_SLOT_SIZE		(128*1024)
+#define SMC_SLOT_POOL		(SMC_SLOTS * SMC_SLOT_SIZE)
+#define SMC_SLOT_MAX_INSTRS	200	/* bloque acotado: cabe de sobra en el hueco */
+#define SMC_HOT_COUNT		20
+#define SMC_HOT_GAP		(100u * 564480u)	/* ~100 frames en ciclos (33868800 / 60) */
+#define SMC_HOT_TAB		1024
+typedef struct { u32 pc; u32 last; u32 count; } SmcHot;
+static SmcHot s_smc_hot[SMC_HOT_TAB];
+static u32 s_smc_slot_pc[SMC_SLOTS];
+static u32 s_smc_slot_next = 0;
+static void smcSlotsReset(void);
 
 /* ===========================================================================
  * [FIX SMC] Invalidacion consciente del bloque CONTENEDOR.
@@ -459,15 +503,50 @@ static void ReleaseArgs()
 	}
 }
 
+/* [FIX 2026-10-31] "double mapped psx register" (Colin McRae, ya visto en
+ * agosto, anterior a PGXP y al renderizador HW).  Llegar aqui con
+ * iRegs[reg].reg != -1 quiere decir que el registro PSX dejo de figurar como
+ * mapeado (MapConst: state = ST_CONST tras un DisposeHWReg que no lo solto)
+ * pero un registro fisico SIGUE apuntandolo (flush = FlushPsxReg32,
+ * private = reg).  Antes se mapeaba otro fisico encima y el viejo quedaba
+ * huerfano: al volcarse mas tarde escribia un valor viejo en psxRegs y ademas
+ * borraba el mapeo NUEVO (FlushPsxReg32 pone reg = -1 y state = ST_UNK), y si
+ * GetFreeHWReg elegia justo el huerfano, el volcado se comia el ST_CONST y el
+ * registro se cargaba de memoria en vez de con su constante.
+ *
+ * Ahora, ANTES de buscar un fisico libre, se suelta el huerfano a mano: si
+ * esta sucio y el registro no es constante se vuelca (su valor es el bueno);
+ * si es constante, la constante manda (el fisico se descarta).  No se llama a
+ * FlushPsxReg32 para no tocar el estado (ST_CONST) del registro PSX.  El aviso
+ * sale las primeras veces con el detalle, para encontrar la causa de fondo. */
 static void MapPsxReg32(int reg)
 {
-	int hwreg = GetFreeHWReg();
-	HWRegisters[hwreg].flush = FlushPsxReg32;
-	HWRegisters[hwreg].private = reg;
+	int hwreg;
 
 	if (iRegs[reg].reg != -1) {
-		SysPrintf("error: double mapped psx register");
+		static int s_double_logs = 0;
+		const int old = iRegs[reg].reg;
+		const int owned = (HWRegisters[old].flush == FlushPsxReg32 && HWRegisters[old].private == reg);
+		if (s_double_logs < 8) {
+			s_double_logs++;
+			SysPrintf("[DYNAREC] double mapped psx reg %d: fisico r%d usage=%03X propio=%d const=%d pc=%08X\n",
+				reg, HWRegisters[old].code, HWRegisters[old].usage, owned, IsConst(reg) ? 1 : 0, pc);
+		}
+		if (owned) {
+			if ((HWRegisters[old].usage & HWUSAGE_WRITE) && !IsConst(reg))
+				STW(HWRegisters[old].code, OFFSET(&psxRegs, &psxRegs.GPR.r[reg]), GetHWRegSpecial(PSXREGS));
+			HWRegisters[old].flush = NULL;
+			if (HWRegisters[old].usage & HWUSAGE_HARDWIRED)
+				HWRegisters[old].usage &= ~(HWUSAGE_READ | HWUSAGE_WRITE);
+			else
+				HWRegisters[old].usage = HWUSAGE_NONE;
+		}
+		iRegs[reg].reg = -1;
 	}
+
+	hwreg = GetFreeHWReg();
+	HWRegisters[hwreg].flush = FlushPsxReg32;
+	HWRegisters[hwreg].private = reg;
 
 	iRegs[reg].reg = hwreg;
 	iRegs[reg].state |= ST_MAPPED;
@@ -1075,6 +1154,107 @@ static void rec##f() { \
 	iRet(); \
 }
 
+/* [PGXP] Con PGXP activo (se decide al cargar el juego, "restart to apply":
+ * el codigo ya recompilado no cambia) el recompilador avisa a pgxp.c de las
+ * cargas/escrituras de 16 y 32 bits y de los "move", como el de upstream en
+ * modo memoria.
+ *
+ * La primera version llamaba a la funcion del INTERPRETE para cada una de
+ * esas instrucciones (volcando todos los registros): en la Xbox iba
+ * demasiado lento.  Ahora el acceso sigue siendo el rapido de siempre y solo
+ * se anade UNA llamada a C justo despues, en el mismo punto donde el camino
+ * lento ya llama a psxMemRead/Write (los registros volatiles ya estan
+ * volcados por preMemRead/preMemWrite): la direccion (y el valor, al
+ * escribir) se guardan antes en PGXP_rec_slot.  LB/LBU/SB no avisan: solo
+ * invalidarian, y la sombra se valida por valor de todas formas.
+ * Con PGXP "lite" (g_pgxp_memory = 0) no se emite nada de esto: solo quedan
+ * los ganchos de la GTE, que ya son llamadas a C (CP2_FUNC). */
+/* [PGXP] Filtro en linea (2026-10-31): el modo completo costaba el doble de
+ * CPU en la Xbox porque CADA LW/LH/LHU/SW/SH llamaba a C y tocaba la sombra
+ * de 10 MB.  Ahora el codigo recompilado mira antes un bit (PGXP_mem_bits por
+ * palabra de RAM, PGXP_reg_bits por registro; ver pgxp.c) y solo llama a C
+ * si la sombra puede valer.  Si no:
+ *   carga     -> bit del registro destino a 0 (su sombra deja de valer);
+ *   escritura -> bit de la palabra a 0.
+ * Se emite despues del acceso (B_DST(done)): preMemRead/preMemWrite ya
+ * volcaron r3-r12, asi que r4-r9 son libres aqui; en la carga r3 lleva el
+ * valor leido y no se toca.  La direccion se guardo en PGXP_rec_slot[0]
+ * antes del acceso.  El CALLFunc de aqui no emite ReleaseArgs con efecto: ya
+ * lo hizo el del camino lento, mas arriba. */
+#ifndef ANDC
+#define ANDC(REG_DST, REG1, REG2) \
+	{int _r1 = (REG1), _r2 = (REG2); int _d = (REG_DST); \
+        INSTR = (0x7C000078 | (_r1 << 21) | (_d << 16) | (_r2 << 11));}
+#endif
+#ifndef STWX
+#define STWX(REG_SRC, REG, REG_OFF) \
+	{int _s = (REG_SRC), _r = (REG), _o = (REG_OFF); \
+        INSTR = (0x7C00012E | (_s << 21) | (_r << 16) | (_o << 11));}
+#endif
+
+/* r5 = ea  ->  r6 = desplazamiento en bytes de la palabra del mapa,
+ *              r4 = &PGXP_mem_bits[0], r7/r8 = numero de bit (0..31). */
+static void emitPgxpMemBitAddr(int bitreg)
+{
+	RLWINM(6, 5, 27, 16, 29);           /* r6 = ((ea >> 7) & 3FFFh) * 4 */
+	LIW(4, (u32)PGXP_mem_bits);
+	RLWINM(bitreg, 5, 30, 27, 31);      /* bit = (ea >> 2) & 31 */
+}
+
+static void emitPgxpLoadHook(u32 hook)
+{
+	u32 *skip, *end;
+	LIW(4, (u32)&PGXP_rec_slot[0]);
+	LWZ(5, 0, 4);                       /* r5 = ea */
+	emitPgxpMemBitAddr(7);
+	LWZX(6, 4, 6);                      /* r6 = palabra del mapa */
+	SRW(6, 6, 7);
+	ANDI_(6, 6, 1);
+	BEQ_L(skip);                        /* la palabra no tiene sombra */
+	LIW(4, (u32)psxRegs.code);
+	CALLFunc(hook);                     /* r3 = valor -> gancho -> r3 */
+	B_L(end);
+	B_DST(skip);
+	LIW(4, (u32)&PGXP_reg_bits);        /* bit del registro destino a 0 */
+	LWZ(5, 0, 4);
+	LIW(6, ~(1u << _Rt_));
+	AND(5, 5, 6);
+	STW(5, 0, 4);
+	B_DST(end);
+}
+
+static void emitPgxpStoreHook(u32 hook)
+{
+	u32 *call, *end;
+	const u32 rt = _Rt_;
+	const u32 sh = (32u - rt) & 31u;    /* variable: el macro no pone parentesis */
+	LIW(4, (u32)&PGXP_reg_bits);
+	LWZ(5, 0, 4);
+	RLWINM_(5, 5, sh, 31, 31);          /* bit rt -> bit 0, cr0 */
+	BNE_L(call);                        /* el registro puede tener sombra -> C */
+	LIW(4, (u32)&PGXP_rec_slot[0]);     /* si no: bit de la palabra a 0 */
+	LWZ(5, 0, 4);                       /* r5 = ea */
+	emitPgxpMemBitAddr(8);
+	LWZX(7, 4, 6);
+	LI(9, 1);
+	SLW(9, 9, 8);
+	ANDC(7, 7, 9);
+	STWX(7, 4, 6);
+	B_L(end);
+	B_DST(call);
+	LIW(3, (u32)psxRegs.code);
+	CALLFunc(hook);
+	B_DST(end);
+}
+
+static void emitPgxpMove(u32 rd_rs)
+{
+	ReserveArgs(1);
+	InvalidateCPURegs();
+	LIW(3, rd_rs);
+	CALLFunc((u32)PGXP_RecMove);
+}
+
 #define REC_BRANCH(f) \
 void psx##f(); \
 static void rec##f() { \
@@ -1113,7 +1293,12 @@ static int allocMem() {
 	if (psxRecLUT==NULL)
 		psxRecLUT = (u32*) malloc(0x010000 * 4);
 
+	s_recmem_size = g_pgxp_memory ? RECMEM_SIZE_PGXP : RECMEM_SIZE_BASE;
 	recMem = (char*) malloc(RECMEM_SIZE);
+	if (recMem == NULL && s_recmem_size != RECMEM_SIZE_BASE) {
+		s_recmem_size = RECMEM_SIZE_BASE;   /* sin sitio: el tamano de siempre */
+		recMem = (char*) malloc(RECMEM_SIZE);
+	}
 	recRAM = (char*) malloc(0x200000);
 	recROM = (char*) malloc(0x080000);
 	if (recRAM == NULL || recROM == NULL || recMem == NULL || psxRecLUT == NULL) {
@@ -1157,9 +1342,21 @@ static void recReset() {
 
 	ppcInit();
 	ppcSetPtr((u32 *)recMem);
+	smcSlotsReset();
 
 	branch = 0;
 	memset(iRegs, 0, sizeof(iRegs));
+	/* [FIX 2026-10-31] reg = -1 = "sin registro fisico".  El memset lo dejaba
+	 * a 0 (= HWRegisters[0], el fisico de psxRegs), y recRecompile llama aqui
+	 * DESPUES de inicializar iRegs cuando la cache de codigo se llena: el
+	 * bloque que se compilaba justo entonces avisaba "double mapped psx
+	 * register" en cada registro que tocaba (Colin McRae).  Era inocuo
+	 * (MapPsxReg32 lo pisaba), pero es lo que se veia en cada tiron. */
+	{
+		int i;
+		for (i = 0; i < NUM_REGISTERS; i++)
+			iRegs[i].reg = -1;
+	}
 	iRegs[0].state = ST_CONST;
 	iRegs[0].k     = 0;
 }
@@ -1254,10 +1451,92 @@ void recExecuteBlock() {
     execute();
 }
 
+/* ===========================================================================
+ * [traza 2026-10-31] Por que se llena la cache de codigo (Colin McRae la llena
+ * cada minuto, con y sin PGXP).  Cuenta bloques compilados y bytes emitidos, y
+ * las invalidaciones que matan un bloque de verdad (escrituras de la CPU o DMA
+ * sobre codigo ya compilado), con los PC mas recompilados y las direcciones
+ * escritas mas frecuentes.  Sale cada 4 MB emitidos y al llenarse la cache.
+ * RESUELTO: el juego reescribia valores IGUALES sobre su codigo y cada
+ * escritura tiraba el bloque (ahora psxMemWrite*_2 solo invalida si el valor
+ * cambia).  Apagado por defecto; poner a 1 para volver a medir.
+ * =========================================================================== */
+#ifndef PCSXR_DYNAREC_STATS
+#define PCSXR_DYNAREC_STATS 0
+#endif
+
+#if PCSXR_DYNAREC_STATS
+#define DRS_N 64
+static u32 s_drs_bpc[DRS_N], s_drs_bcnt[DRS_N];               /* bloques compilados por PC */
+static u32 s_drs_waddr[DRS_N], s_drs_wcnt[DRS_N], s_drs_wpc[DRS_N]; /* escrituras que matan */
+static u32 s_drs_blocks = 0, s_drs_bytes = 0, s_drs_kills_cpu = 0, s_drs_kills_dma = 0;
+
+static void drs_add(u32 *keys, u32 *cnts, u32 *extra, u32 key, u32 ex)
+{
+	u32 h = ((key >> 2) * 2654435761u) >> 26;     /* 0..63 */
+	u32 i, best = h, bestc = 0xFFFFFFFFu;
+	for (i = 0; i < 8; i++) {
+		u32 j = (h + i) & (DRS_N - 1);
+		if (cnts[j] != 0 && keys[j] == key) { cnts[j]++; if (extra) extra[j] = ex; return; }
+		if (cnts[j] == 0) { keys[j] = key; cnts[j] = 1; if (extra) extra[j] = ex; return; }
+		if (cnts[j] < bestc) { bestc = cnts[j]; best = j; }
+	}
+	keys[best] = key; cnts[best] = 1; if (extra) extra[best] = ex;
+}
+
+static void drs_top(const char *what, const u32 *keys, const u32 *cnts, const u32 *extra)
+{
+	char line[200];
+	int n = 0, k;
+	u32 used[DRS_N];
+	memset(used, 0, sizeof(used));
+	n = sprintf(line, "[DYNAREC]   %s:", what);
+	for (k = 0; k < 6; k++) {
+		u32 i, bi = 0, bc = 0;
+		for (i = 0; i < DRS_N; i++)
+			if (!used[i] && cnts[i] > bc) { bc = cnts[i]; bi = i; }
+		if (bc == 0) break;
+		used[bi] = 1;
+		if (extra)
+			n += sprintf(line + n, " %08X(x%u pc %08X)", keys[bi], bc, extra[bi]);
+		else
+			n += sprintf(line + n, " %08X(x%u)", keys[bi], bc);
+	}
+	pcsxr_log(2, "%s\n", line);
+}
+
+static void drs_dump(const char *why)
+{
+	pcsxr_log(2, "[DYNAREC] %s: bloques=%u emitidos=%u KB invalidaciones cpu=%u dma=%u\n", why,
+		s_drs_blocks, s_drs_bytes >> 10, s_drs_kills_cpu, s_drs_kills_dma);
+	drs_top("PC mas compilados", s_drs_bpc, s_drs_bcnt, NULL);
+	drs_top("escrituras sobre codigo", s_drs_waddr, s_drs_wcnt, s_drs_wpc);
+	memset(s_drs_bcnt, 0, sizeof(s_drs_bcnt));
+	memset(s_drs_wcnt, 0, sizeof(s_drs_wcnt));
+	s_drs_blocks = s_drs_bytes = s_drs_kills_cpu = s_drs_kills_dma = 0;
+}
+#endif
+
 void recClear(u32 mem, u32 size) {
 	u32 ptr = psxRecLUT[mem >> 16];
 
 	if (ptr != NULL) {
+#if PCSXR_DYNAREC_STATS
+		{
+			const u32 *ent = (const u32 *)(ptr + (mem & 0xFFFF));
+			u32 i, killed = 0;
+			for (i = 0; i < size && i < 4096u; i++)
+				if (ent[i]) killed++;
+			if (killed) {
+				if (size <= 4) {
+					s_drs_kills_cpu += killed;
+					drs_add(s_drs_waddr, s_drs_wcnt, s_drs_wpc, mem & ~3u, psxRegs.pc);
+				} else {
+					s_drs_kills_dma += killed;
+				}
+			}
+		}
+#endif
 		/* Invalida los bloques cuya ENTRADA cae en el rango escrito. */
 		memset((void*) (ptr + (mem & 0xFFFF)), 0, size * 4);
 	}
@@ -1279,6 +1558,16 @@ void recClear(u32 mem, u32 size) {
 			for (w = lo; w < off; w += 4) {
 				u32 blen = *(u32 *)(smcLen + w);
 				if (blen && (w + (blen << 2)) > off) {   /* el bloque en w cubre off */
+#if PCSXR_DYNAREC_STATS
+					if (*(u32 *)(recRAM + w)) {
+						if (size <= 4) {
+							s_drs_kills_cpu++;
+							drs_add(s_drs_waddr, s_drs_wcnt, s_drs_wpc, mem & ~3u, psxRegs.pc);
+						} else {
+							s_drs_kills_dma++;
+						}
+					}
+#endif
 					*(u32 *)(recRAM + w) = 0;            /* invalida su puntero de bloque */
 					*(u32 *)(smcLen + w) = 0;            /* y su marcador de longitud */
 				}
@@ -1333,6 +1622,7 @@ static void recBASIC() {
 static void recADDIU() {
     // Rt = Rs + Im
     if (!_Rt_) return;
+    if (g_pgxp_memory && _Imm_ == 0) emitPgxpMove(((u32)_Rt_ << 8) | (u32)_Rs_);
 
     if (IsConst(_Rs_)) {
         MapConst(_Rt_, iRegs[_Rs_].k + _Imm_);
@@ -1451,6 +1741,8 @@ static void recLUI() {
 static void recADDU() {
     // Rd = Rs + Rt 
     if (!_Rd_) return;
+    if (g_pgxp_memory && (_Rt_ == 0 || (IsConst(_Rt_) && iRegs[_Rt_].k == 0)))
+        emitPgxpMove(((u32)_Rd_ << 8) | (u32)_Rs_);
 
     if (IsConst(_Rs_) && IsConst(_Rt_)) {
         MapConst(_Rd_, iRegs[_Rs_].k + iRegs[_Rt_].k);
@@ -1727,7 +2019,12 @@ enum { FML_LB, FML_LBU, FML_LH, FML_LHU, FML_LW };
 static void emitFastLoad(u32 func, int kind)
 {
 	u32 *slow1, *slow2, *notHW, *done;
+	const int pgxp = g_pgxp_memory && kind != FML_LB && kind != FML_LBU;
 	preMemRead();                       /* ARG1(r3) = ea ; vuelca r0-r12 */
+	if (pgxp) {                         /* [PGXP] guardar ea (r4 = scratch) */
+		LIW(4, (u32)&PGXP_rec_slot[0]);
+		STW(3, 0, 4);
+	}
 	SRWI(4, 3, 16);                     /* r4 = t = ea >> 16 */
 	RLWINM(5, 4, 0, 19, 31);            /* r5 = t & 0x1fff */
 	CMPLWI(5, 0x1f80);                  /* banco scratchpad/HW (0x1f80/0x9f80/0xbf80)? */
@@ -1754,6 +2051,9 @@ static void emitFastLoad(u32 func, int kind)
 	B_DST(slow2);
 	CALLFunc(func);                     /* r3 = psxMemReadN_2(ea) */
 	B_DST(done);
+	if (pgxp) {                         /* [PGXP] r3 = valor -> (filtro) gancho -> r3 */
+		emitPgxpLoadHook(kind == FML_LW ? (u32)PGXP_RecLW : (kind == FML_LH ? (u32)PGXP_RecLH : (u32)PGXP_RecLHU));
+	}
 	if (kind == FML_LB) {
 		EXTSB(PutHWReg32(_Rt_), 3);    /* sign-extend byte */
 	} else if (kind == FML_LH) {
@@ -1774,7 +2074,13 @@ static void emitFastLoad(u32 func, int kind)
 static void emitFastStore(u32 func, int size)
 {
 	u32 *slow1, *slow2, *slow3, *notHW, *done;
+	const int pgxp = g_pgxp_memory && size != 1;
 	preMemWrite(size);                  /* ARG1(r3)=ea, ARG2(r4)=val ; vuelca r0-r12 */
+	if (pgxp) {                         /* [PGXP] guardar ea y valor (r5 = scratch) */
+		LIW(5, (u32)&PGXP_rec_slot[0]);
+		STW(3, 0, 5);
+		STW(4, 4, 5);
+	}
 	SRWI(5, 3, 16);                     /* r5 = t = ea >> 16 */
 	RLWINM(6, 5, 0, 19, 31);            /* r6 = t & 0x1fff */
 	CMPLWI(6, 0x1f80);
@@ -1807,6 +2113,9 @@ static void emitFastStore(u32 func, int size)
 	B_DST(slow3);
 	CALLFunc(func);                     /* psxMemWriteN_2(ea,val) : write + recClear en C */
 	B_DST(done);
+	if (pgxp) {                         /* [PGXP] (filtro) gancho(instruccion) */
+		emitPgxpStoreHook(size == 4 ? (u32)PGXP_RecSW : (u32)PGXP_RecSH);
+	}
 }
 #endif /* PCSXR_SMC_FIX */
 #endif /* PCSXR_FASTMEM */
@@ -1877,14 +2186,14 @@ static void recLW() {
 			MapConst(_Rt_, psxRu32_2(addr));
 			return;
 		}
-		if ((t & 0x1fe0) == 0 && (t & 0x1fff) != 0) {
+		if ((t & 0x1fe0) == 0 && (t & 0x1fff) != 0 && !g_pgxp_memory) {
 			if (!_Rt_) return;
 
 			LIW(PutHWReg32(_Rt_), (u32)&psxM_2[addr & 0x1fffff]);
 			LWBRX(PutHWReg32(_Rt_), 0, GetHWReg32(_Rt_));
 			return;
 		}
-		if (t == 0x1f80 && addr < 0x1f801000) {
+		if (t == 0x1f80 && addr < 0x1f801000 && !g_pgxp_memory) {
 			if (!_Rt_) return;
 
 			LIW(PutHWReg32(_Rt_), (u32)&psxH_2[addr & 0xfff]);
@@ -2554,12 +2863,56 @@ static void (*recCP2BSC[32])() = {
 // try
 void psxREGIMM();
 void execI();
+int psxLoadHazardTest(u32 rt, u32 next);   /* psxinterpreter.c */
+void psxExecLoadHazard(void);
+
+static void smcSlotsReset(void) {
+	u32 i;
+	for (i = 0; i < SMC_SLOTS; i++) s_smc_slot_pc[i] = 0xFFFFFFFFu;
+	s_smc_slot_next = 0;
+}
+
+/* [2026-11-05] Hueco fijo para `pc` si se recompila sin parar; NULL si no. */
+static u32 *smcHotSlot(u32 pc) {
+	SmcHot *e;
+	u32 lb = psxRecLUT[pc >> 16], i, v, old;
+	u8 *base;
+
+	if (lb < (u32)recRAM || lb >= (u32)recRAM + 0x200000)
+		return NULL;   /* solo RAM: la BIOS no se reescribe */
+	e = &s_smc_hot[((pc >> 2) ^ (pc >> 12)) & (SMC_HOT_TAB - 1)];
+	if (e->pc != pc || (u32)(psxRegs.cycle - e->last) > SMC_HOT_GAP) {
+		e->pc = pc;
+		e->count = 1;
+		e->last = psxRegs.cycle;
+		return NULL;
+	}
+	e->last = psxRegs.cycle;
+	if (++e->count < SMC_HOT_COUNT)
+		return NULL;
+
+	base = (u8 *)recMem + RECMEM_SIZE - SMC_SLOT_POOL;
+	for (i = 0; i < SMC_SLOTS; i++)
+		if (s_smc_slot_pc[i] == pc)
+			return (u32 *)(base + i * SMC_SLOT_SIZE);
+
+	v = s_smc_slot_next++ % SMC_SLOTS;
+	old = s_smc_slot_pc[v];
+	if (old != 0xFFFFFFFFu && psxRecLUT[old >> 16] && PC_REC32(old) == (u32)(base + v * SMC_SLOT_SIZE))
+		PC_REC32(old) = 0;   /* el inquilino anterior se recompilara cuando haga falta */
+	s_smc_slot_pc[v] = pc;
+	pcsxr_log(2, "[DYNAREC] %08X se recompila sin parar (codigo automodificable): hueco fijo %u\n",
+		(unsigned)pc, (unsigned)v);
+	return (u32 *)(base + v * SMC_SLOT_SIZE);
+}
 
 static void recRecompile() {
 	//static int recCount = 0;
 	u32 *ptr;
 	u32 a;
 	int i;
+	u32 *slot, *saved_ptr = NULL;
+	int max_instrs = 500;
 	
 	cop2readypc = 0;
 	idlecyclecount = 0;
@@ -2588,9 +2941,27 @@ static void recRecompile() {
 	iRegs[0].k = 0;
 	iRegs[0].state = ST_CONST;
 	
-	/* if ppcPtr reached the mem limit reset whole mem */
-	if (((u32)ppcPtr - (u32)recMem) >= (RECMEM_SIZE - 0x10000))
+	/* if ppcPtr reached the mem limit reset whole mem (los huecos fijos van
+	 * al final, fuera de esta zona) */
+	if (((u32)ppcPtr - (u32)recMem) >= (RECMEM_SIZE - SMC_SLOT_POOL - 0x10000)) {
+		/* [traza] Cada vaciado = recompilar todo = tiron: que se vea. */
+		static u32 s_recmem_resets = 0;
+		s_recmem_resets++;
+		pcsxr_log(2, "[DYNAREC] cache de codigo llena (%u MB): se vacia y se recompila (vez %u)\n",
+			(unsigned)(RECMEM_SIZE >> 20), (unsigned)s_recmem_resets);
+#if PCSXR_DYNAREC_STATS
+		drs_dump("al llenarse");
+#endif
 		recReset();
+	}
+
+	/* [2026-11-05] Automodificable: a su hueco fijo, reutilizado. */
+	slot = smcHotSlot(psxRegs.pc);
+	if (slot) {
+		saved_ptr = ppcPtr;
+		ppcSetPtr(slot);
+		max_instrs = SMC_SLOT_MAX_INSTRS;
+	}
 
 	ppcAlign(/*32*/4);
 	ptr = ppcPtr;
@@ -2600,7 +2971,7 @@ static void recRecompile() {
 
 	pcold = pc = psxRegs.pc;
 
-	for (count=0; count<500;) {
+	for (count=0; count<max_instrs;) {
 
 		u32 adr = pc & 0x1fffff;
 		u32 op;
@@ -2616,6 +2987,29 @@ static void recRecompile() {
 		count++;
 
 		op = psxRegs.code>>26;
+
+		/* [2026-11-11] Carga cuya instruccion siguiente lee el registro
+		 * cargado (ensamblador a mano que cuenta con el retardo de carga del
+		 * R3000, p. ej. el manejador de tarjetas de OpenBIOS): las dos por el
+		 * interprete (psxExecLoadHazard), que da el valor viejo a la segunda,
+		 * y fin de bloque.  Como pcsx_rearmed ("drc: handle some load delay
+		 * cases with interpreter"). */
+		if (op == 0x20 || op == 0x21 || op == 0x23 || op == 0x24 || op == 0x25) {
+			const u32 ldcode = psxRegs.code;
+			const u32 nextcode = psxIcacheFetchCompile(pc);
+			if (psxLoadHazardTest((ldcode >> 16) & 0x1f, nextcode)) {
+				iFlushRegs(0);
+				LIW(PutHWRegSpecial(ARG1), ldcode);
+				STW(GetHWRegSpecial(ARG1), OFFSET(&psxRegs, &psxRegs.code), GetHWRegSpecial(PSXREGS));
+				LIW(PutHWRegSpecial(PSXPC), pc);
+				FlushAllHWReg();
+				CALLFunc((u32)psxExecLoadHazard);
+				pc += 4;   /* la siguiente ya se ha ejecutado */
+				count++;
+				iRet();
+				goto done;
+			}
+		}
 
 		recBSC[op]();
 
@@ -2655,6 +3049,15 @@ done:;
 	}
 #endif
 
+#if PCSXR_DYNAREC_STATS
+	s_drs_blocks++;
+	if (!slot)   /* lo de los huecos fijos no llena la cache */
+		s_drs_bytes += (u32)((u8 *)ppcPtr - (u8 *)ptr);
+	drs_add(s_drs_bpc, s_drs_bcnt, NULL, pcold, 0);
+	if (s_drs_bytes >= (4u << 20))
+		drs_dump("4 MB emitidos");
+#endif
+
 	a = (u32)(u8*)ptr;
 	while(a < (u32)(u8*)ppcPtr) {
 		__icbi(0, a);
@@ -2667,6 +3070,12 @@ done:;
 	sprintf((char *)ppcPtr, "PC=%08x", pcold);
 	ppcPtr += strlen((char *)ppcPtr);
 
+	if (slot) {
+		if ((u32)((u8 *)ppcPtr - (u8 *)slot) > SMC_SLOT_SIZE)
+			pcsxr_log(1, "[DYNAREC] el bloque %08X se sale de su hueco fijo (%u bytes)\n",
+				(unsigned)pcold, (unsigned)((u8 *)ppcPtr - (u8 *)slot));
+		ppcSetPtr(saved_ptr);   /* la zona normal sigue donde estaba */
+	}
 }
 
 

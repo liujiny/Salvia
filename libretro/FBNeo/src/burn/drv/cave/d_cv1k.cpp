@@ -1113,7 +1113,9 @@ static INT32 DrvFrame()
 #endif
 	{
 		for (INT32 i = 0; i < nInterleave; i++) {
+#if defined(_XBOX) && SALVIA_FBNEO_DIAGNOSTICS
 			if ((i & 63) == 0 && (i >> 6) < 4) pcSamp[i >> 6] = Sh3GetPC(0);
+#endif
 			CPU_RUN(0, Sh3);
 		}
 	}

@@ -25,6 +25,7 @@
 #include "r3000a.h"
 #include "gpu.h"	/* PCSXR_DIAG_INSTRUMENTATION */
 #include "gte.h"
+#include "pgxp.h"
 #include "psxhle.h"
 #include <process.h>
 
@@ -517,6 +518,74 @@ __forceinline void psxDelayTest(int reg, u32 bpc) {
 
 }
 
+/* [2026-11-11] Ranura de retardo de las cargas FUERA de un salto.  En el
+ * R3000 el valor de un LB/LBU/LH/LHU/LW no esta disponible hasta DESPUES de
+ * la instruccion siguiente: esa instruccion aun ve el valor viejo del
+ * registro.  El codigo compilado no lo aprovecha, pero el ensamblador a mano
+ * si: el manejador de IRQ de tarjetas de OpenBIOS hace
+ *     lw   $k0, -0x5074($k0)   ; puntero
+ *     move $at, $k0            ; $at = base VIEJA (0x10000)
+ *     ...  sw $k0, -0x5074($at)
+ * y sin el retardo guardaba el puntero en otra parte: escribia en la tarjeta
+ * el mismo byte 128 veces y leia cada sector a un solo byte (Tomb Raider 3:
+ * "tarjeta sin formatear").  DuckStation y pcsx_rearmed emulan el retardo.
+ * Aqui solo el caso que importa, como el que ya habia para las cargas en la
+ * ranura de un salto (psxDelayTest): si la instruccion siguiente lee el
+ * registro, se ejecuta ya con el valor viejo y despues llega la carga (salvo
+ * que esa instruccion tambien lo escriba).  Los saltos se dejan como antes. */
+/* 1 o 2 (psxTestLoadDelay) si la instruccion `next`, justo detras de una
+ * carga a `rt`, lee ese registro y hay que darle el valor viejo; 0 si no (o
+ * si es un salto / coprocesador / syscall, que siguen como antes).  La usa
+ * tambien el dynarec al compilar (pR3000A.c). */
+int psxLoadHazardTest(u32 rt, u32 next) {
+	int t;
+	if (rt == 0)
+		return 0;
+	switch (next >> 26) {
+		case 0x00:
+			if ((next & 0x3f) == 0x08 || (next & 0x3f) == 0x09 || (next & 0x3f) == 0x0c || (next & 0x3f) == 0x0d)
+				return 0;   /* JR/JALR/SYSCALL/BREAK */
+			break;
+		case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
+		case 0x10: case 0x12:
+			return 0;   /* saltos y coprocesadores: como antes */
+	}
+	t = psxTestLoadDelay((int)rt, next);
+	return (t == 1 || t == 2) ? t : 0;
+}
+
+static void psxLoadHazard(u32 rt, u32 old) {
+	const u32 *code;
+	u32 next, newv;
+	int t;
+	if (branch || rt == 0)
+		return;
+	code = (const u32 *)PSXM_2(psxRegs.pc);
+	if (code == NULL)
+		return;
+	next = SWAP32(*code);
+	t = psxLoadHazardTest(rt, next);
+	if (!t)
+		return;
+	newv = psxRegs.GPR.r[rt];
+	psxRegs.GPR.r[rt] = old;
+	psxRegs.code = next;
+	psxRegs.pc += 4;
+	psxRegs.cycle += BIAS;
+	psxBSC[next >> 26]();
+	if (t == 2)
+		psxRegs.GPR.r[rt] = newv;   /* solo la leia: ahora llega la carga */
+}
+
+/* Para el dynarec: una carga (psxRegs.code) con riesgo de retardo y su
+ * instruccion siguiente, por el interprete.  psxRegs.pc ya apunta detras de
+ * la carga.  Los ciclos los cuenta el bloque compilado (las dos). */
+void psxExecLoadHazard(void) {
+	const u32 cyc = psxRegs.cycle;
+	psxBSC[psxRegs.code >> 26]();
+	psxRegs.cycle = cyc;
+}
+
 static u32 psxBranchNoDelay(void) {
 	u32 temp;
 
@@ -706,8 +775,12 @@ __inline void doBranch(u32 tar) {
 * Arithmetic with immediate operand                      *
 * Format:  OP rt, rs, immediate                          *
 *********************************************************/
-void psxADDI() 	{ if (!_Rt_) return; _rRt_ = _u32(_rRs_) + _Imm_ ; }		// Rt = Rs + Im 	(Exception on Integer Overflow)
-void psxADDIU() { if (!_Rt_) return; _rRt_ = _u32(_rRs_) + _Imm_ ; }		// Rt = Rs + Im
+/* [PGXP] addiu/addu con un sumando 0 son el "move" del compilador: la sombra
+ * con decimales viaja con el valor (cpu_core.cpp de upstream, modo memoria). */
+#define PGXP_MOVE_I() if (g_pgxp_memory && _Imm_ == 0) PGXP_CPU_MOVE(((u32)_Rt_ << 8) | (u32)_Rs_, _u32(_rRs_))
+#define PGXP_MOVE_R() if (g_pgxp_memory && _u32(_rRt_) == 0) PGXP_CPU_MOVE(((u32)_Rd_ << 8) | (u32)_Rs_, _u32(_rRs_))
+void psxADDI() 	{ if (!_Rt_) return; PGXP_MOVE_I(); _rRt_ = _u32(_rRs_) + _Imm_ ; }		// Rt = Rs + Im 	(Exception on Integer Overflow)
+void psxADDIU() { if (!_Rt_) return; PGXP_MOVE_I(); _rRt_ = _u32(_rRs_) + _Imm_ ; }		// Rt = Rs + Im
 void psxANDI() 	{ if (!_Rt_) return; _rRt_ = _u32(_rRs_) & _ImmU_; }		// Rt = Rs And Im
 void psxORI() 	{ if (!_Rt_) return; _rRt_ = _u32(_rRs_) | _ImmU_; }		// Rt = Rs Or  Im
 void psxXORI() 	{ if (!_Rt_) return; _rRt_ = _u32(_rRs_) ^ _ImmU_; }		// Rt = Rs Xor Im
@@ -718,8 +791,8 @@ void psxSLTIU() { if (!_Rt_) return; _rRt_ = _u32(_rRs_) < ((u32)_Imm_); }		// R
 * Register arithmetic                                    *
 * Format:  OP rd, rs, rt                                 *
 *********************************************************/
-void psxADD()	{ if (!_Rd_) return; _rRd_ = _u32(_rRs_) + _u32(_rRt_); }	// Rd = Rs + Rt		(Exception on Integer Overflow)
-void psxADDU() 	{ if (!_Rd_) return; _rRd_ = _u32(_rRs_) + _u32(_rRt_); }	// Rd = Rs + Rt
+void psxADD()	{ if (!_Rd_) return; PGXP_MOVE_R(); _rRd_ = _u32(_rRs_) + _u32(_rRt_); }	// Rd = Rs + Rt		(Exception on Integer Overflow)
+void psxADDU() 	{ if (!_Rd_) return; PGXP_MOVE_R(); _rRd_ = _u32(_rRs_) + _u32(_rRt_); }	// Rd = Rs + Rt
 void psxSUB() 	{ if (!_Rd_) return; _rRd_ = _u32(_rRs_) - _u32(_rRt_); }	// Rd = Rs - Rt		(Exception on Integer Overflow)
 void psxSUBU() 	{ if (!_Rd_) return; _rRd_ = _u32(_rRs_) - _u32(_rRt_); }	// Rd = Rs - Rt
 void psxAND() 	{ if (!_Rd_) return; _rRd_ = _u32(_rRs_) & _u32(_rRt_); }	// Rd = Rs And Rt
@@ -911,7 +984,10 @@ void psxLB() {
 #endif
 
 	if (_Rt_) {
+	const u32 ld_old = psxRegs.GPR.r[_Rt_];
 	_i32(_rRt_) = (signed char)psxMemRead8_2(_oB_);
+	if (g_pgxp_memory) PGXP_CPU_InvalidateReg(_Rt_);
+	psxLoadHazard(_Rt_, ld_old);
 	} else {
 	psxMemRead8_2(_oB_);
 	}
@@ -931,7 +1007,10 @@ void psxLBU() {
 #endif
 
 	if (_Rt_) {
+	const u32 ld_old = psxRegs.GPR.r[_Rt_];
 	_u32(_rRt_) = psxMemRead8_2(_oB_);
+	if (g_pgxp_memory) PGXP_CPU_InvalidateReg(_Rt_);
+	psxLoadHazard(_Rt_, ld_old);
 	} else {
 	psxMemRead8_2(_oB_);
 	}
@@ -951,7 +1030,11 @@ void psxLH() {
 #endif
 
 	if (_Rt_) {
-	_i32(_rRt_) = (short)psxMemRead16_2(_oB_);
+	const u32 ld_old = psxRegs.GPR.r[_Rt_];
+	const u32 a = _oB_;
+	_i32(_rRt_) = (short)psxMemRead16_2(a);
+	if (g_pgxp_memory) PGXP_CPU_LHx(psxRegs.code, _u32(_rRt_), a);
+	psxLoadHazard(_Rt_, ld_old);
 	} else {
 	psxMemRead16_2(_oB_);
 	}
@@ -971,7 +1054,11 @@ void psxLHU() {
 #endif
 
 	if (_Rt_) {
-	_u32(_rRt_) = psxMemRead16_2(_oB_);
+	const u32 ld_old = psxRegs.GPR.r[_Rt_];
+	const u32 a = _oB_;
+	_u32(_rRt_) = psxMemRead16_2(a);
+	if (g_pgxp_memory) PGXP_CPU_LHx(psxRegs.code, _u32(_rRt_), a);
+	psxLoadHazard(_Rt_, ld_old);
 	} else {
 	psxMemRead16_2(_oB_);
 	}
@@ -991,7 +1078,11 @@ void psxLW() {
 #endif
 
 	if (_Rt_) {
-	_u32(_rRt_) = psxMemRead32_2(_oB_);
+	const u32 ld_old = psxRegs.GPR.r[_Rt_];
+	const u32 a = _oB_;
+	_u32(_rRt_) = psxMemRead32_2(a);
+	if (g_pgxp_memory) PGXP_CPU_LW(psxRegs.code, _u32(_rRt_), a);
+	psxLoadHazard(_Rt_, ld_old);
 	} else {
 	psxMemRead32_2(_oB_);
 	}
@@ -1023,6 +1114,7 @@ void psxLWL() {
 	if (!_Rt_) return;
 	_u32(_rRt_) =	( _u32(_rRt_) & LWL_MASK[shift]) | 
 					( mem << LWL_SHIFT[shift]);
+	if (g_pgxp_memory) PGXP_CPU_InvalidateReg(_Rt_);
 
 	/*
 	Mem = 1234.  Reg = abcd
@@ -1060,6 +1152,7 @@ void psxLWR() {
 	if (!_Rt_) return;
 	_u32(_rRt_) =	( _u32(_rRt_) & LWR_MASK[shift]) | 
 					( mem >> LWR_SHIFT[shift]);
+	if (g_pgxp_memory) PGXP_CPU_InvalidateReg(_Rt_);
 
 	/*
 	Mem = 1234.  Reg = abcd
@@ -1074,17 +1167,20 @@ void psxLWR() {
 void psxSB() {
 	u32 a = _oB_, v = _u8(_rRt_);
 	psxMemWrite8_2(a, (u8)v);
+	if (g_pgxp_memory) PGXP_CPU_SB(psxRegs.code, v, a);
 }
 
 void psxSH() {
 	u32 a = _oB_, v = _u16(_rRt_);
 	psxMemWrite16_2(a, (u16)v);
+	if (g_pgxp_memory) PGXP_CPU_SH(psxRegs.code, v, a);
 }
 
 void psxSW() {
 	u32 a = _oB_, v = _u32(_rRt_);
 	diag_rdidx_note(a, v);
 	psxMemWrite32_2(a, v);
+	if (g_pgxp_memory) PGXP_CPU_SW(psxRegs.code, v, a);
 }
 
 
@@ -1100,6 +1196,7 @@ void psxSWL() {
 	mem = psxMemRead32_2(addr & ~3);
 
 	psxMemWrite32_2(addr & ~3,  (_u32(_rRt_) >> SWL_SHIFT[shift]) |(  mem & SWL_MASK[shift]) );//}//teste
+	if (g_pgxp_memory) PGXP_CPU_InvalidateMem(addr);
 	/*
 	Mem = 1234.  Reg = abcd
 
@@ -1122,6 +1219,7 @@ void psxSWR() {
 	mem = psxMemRead32_2(addr & ~3);
 
 	psxMemWrite32_2(addr & ~3,  (_u32(_rRt_) << SWR_SHIFT[shift]) | (  mem & SWR_MASK[shift]) );//}//teste
+	if (g_pgxp_memory) PGXP_CPU_InvalidateMem(addr);
 
 	/*
 	Mem = 1234.  Reg = abcd
@@ -1176,6 +1274,9 @@ void psxCFC0()
 }
 
 void psxTestSWInts() {
+	/* [2026-11-11] Cambio del bit IsC de Status (MTC0 del interprete y del
+	 * dynarec, que llaman aqui despues de escribirlo). */
+	psxMemSyncIsolation();
 	// the next code is untested, if u know please
 	// tell me if it works ok or not (linuzappz)
 	if (psxRegs.CP0.n.Cause & psxRegs.CP0.n.Status & 0x0300 &&

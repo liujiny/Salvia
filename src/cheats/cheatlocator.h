@@ -1,5 +1,8 @@
 #pragma once
 
+#define PICOJSON_USE_RVALUE_REFERENCE 0   // VS2010 no soporta noexcept (ver scrapper.cpp)
+#include <http/picojson.h>
+
 // Logica de red y resolucion de ficheros .cht (localizar / descargar el .cht correcto),
 // extraida de salvia.cpp para separar responsabilidades.
 //
@@ -17,6 +20,10 @@ static float         g_cheatProgress = 0.0f;   // 0..1 (por transferencia); lo e
 static volatile long g_cheatStage    = 0;      // paso actual (CHEAT_STAGE_*)
 static char          g_cheatResult[520] = {0}; // ruta del .cht descargado (o vacio)
 static char          g_cheatSourceName[260] = {0}; // nombre REAL del .cht en GitHub (basename)
+// CRC32 de la ROM cargada (0 si desconocido). Para resolver el .cht por hash via .rdb.
+uint32_t g_currentRomCrc = 0;
+
+extern GameMenu *gameMenu;
 
 // Guarda el nombre real (basename) del .cht elegido en GitHub, para mostrarlo en el menu de
 // cheats (el contenido se guarda localmente con nombre de hash: ver cheatHashedPath).
@@ -303,12 +310,15 @@ static std::string downloadCheatForCurrentGame(float* progressOut){
 	dirutil dir;
 	const std::string romNoExt = dir.getFileNameNoExt(romPaths.rompath);
 	const std::string sysEnc   = dl.escape(sys);
-	// ★ Nada escapado para URL en el log: en la Xbox 360 OutputDebugStringA acaba en la
+	// Nada escapado para URL en el log: en la Xbox 360 OutputDebugStringA acaba en la
 	// salida de depuracion del kernel, que vuelve a interpretar el texto como formato de
 	// printf. "Sega%20-%20Master%20System" lleva un "%20S" (cadena ancha, ancho 20) que lee
 	// un argumento inexistente: excepcion en el kernel (0x8010DF28) y reinicio de la consola.
 	LOG_DEBUG("romNoExt: %s", romNoExt.c_str());
 	const std::string chtUrl = RAW + "cht/" + sysEnc + "/" + dl.escape(romNoExt) + ".cht";
+	#ifdef NET_DEBUG
+	LOG_DEBUG("Downloading cht: %s", chtUrl.c_str());
+	#endif
 
 	// 1) Intento directo por nombre de ROM (funciona si ya tiene nombre canonico).
 	//    fetchFile devuelve true solo en 2xx; en 404 borra el fichero parcial y da false.
@@ -347,10 +357,16 @@ static std::string downloadCheatForCurrentGame(float* progressOut){
 
 	// 3) Descargar el elegido -> nombre de hash (cheatHashedPath), que es lo primero que busca
 	//    resolveCheatPath en la siguiente carga.
+	std::string chosenChtUrl = RAW + "cht/" + sysEnc + "/" + dl.escape(best);
+	#ifdef NET_DEBUG
+	LOG_DEBUG("downloading cht: %s -> %s", chosenChtUrl.c_str(), destino.c_str());
+	#endif
 	InterlockedExchange(&g_cheatStage, CHEAT_STAGE_CHEAT);
-	if (fetchToFileSafe(dl, RAW + "cht/" + dl.escape(sysEnc) + "/" + dl.escape(best), destino, progressOut)){
+	if (fetchToFileSafe(dl, chosenChtUrl, destino, progressOut)){
 		setCheatSourceName(best);   // nombre real del .cht en GitHub (p.ej. "Foo (World) (GameShark).cht")
 		return destino;
+	} else {
+		LOG_DEBUG("error downloading cht");
 	}
 
 	return "";
@@ -397,7 +413,7 @@ std::string downloadCheatWithProgress(){
 			Fonts::drawTextCentTransparent(gameMenu->overlay, Fonts::getFont(Fonts::FONTSMALL),
 				LanguageManager::instance()->get(cheatStageKey(InterlockedExchangeAdd(&g_cheatStage, 0))).c_str(),
 				0, -fSmall, true, true, Constant::colors[clWhite].sdlColor, 0);
-			drawLoadingProgressBar(gameMenu->overlay, g_cheatProgress);  // barra + % y hace salviaFlip
+			gameMenu->drawLoadingProgressBar(gameMenu->overlay, g_cheatProgress);  // barra + % y hace salviaFlip
 		}
 		SDL_Delay(30);
 	}

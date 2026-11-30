@@ -83,6 +83,15 @@ static INT32 use_z80 = 0;
 static INT32 use_bsmt = 0;
 static INT32 speedhack_address = 0;
 
+// [Salvia] the ARM idle-loop speed hack ("Speed Hacks" dip) is off by default upstream.
+// The interpreter is too slow on the Xbox 360 to burn a whole frame in the idle loop,
+// so there it defaults to on (it can still be switched off in the dip switches).
+#ifdef _XBOX
+#define SALVIA_DECO32_SPEEDHACK 0x01
+#else
+#define SALVIA_DECO32_SPEEDHACK 0x00
+#endif
+
 static INT32 (*pStartDraw)() = NULL;
 static INT32 (*pDrawScanline)(INT32) = NULL;
 
@@ -139,7 +148,7 @@ static struct BurnDIPInfo CaptavenDIPList[]=
 	{0x00, 0xff, 0xff, 0xff, NULL			},
 	{0x01, 0xff, 0xff, 0x7f, NULL			},
 	{0x02, 0xff, 0xff, 0xff, NULL			},
-	{0x03, 0xff, 0xff, 0x00, NULL			},
+	{0x03, 0xff, 0xff, SALVIA_DECO32_SPEEDHACK, NULL			}, // [Salvia]
 
 	{0   , 0xfe, 0   ,    8, "Coin A"		},
 	{0x00, 0x01, 0x07, 0x00, "3 Coins 1 Credits"	},
@@ -258,7 +267,7 @@ STDINPUTINFO(Fghthist)
 static struct BurnDIPInfo FghthistDIPList[]=
 {
 	{0x1a, 0xff, 0xff, 0xef, NULL				},
-	{0x1b, 0xff, 0xff, 0x00, NULL				},
+	{0x1b, 0xff, 0xff, SALVIA_DECO32_SPEEDHACK, NULL				}, // [Salvia]
 
 	{0   , 0xfe, 0   ,    2, "Service Mode"			},
 	{0x1a, 0x01, 0x08, 0x08, "Off"				},
@@ -314,7 +323,7 @@ static struct BurnDIPInfo NslasherDIPList[]=
 {
 	DIP_OFFSET(0x1d)
 	{0x00, 0xff, 0xff, 0x08, NULL			},
-	{0x01, 0xff, 0xff, 0x00, NULL			},
+	{0x01, 0xff, 0xff, SALVIA_DECO32_SPEEDHACK, NULL			}, // [Salvia]
 
 	{0   , 0xfe, 0   ,    2, "Service Mode "	},
 	{0x00, 0x01, 0x08, 0x08, "Off"			},
@@ -366,7 +375,7 @@ STDINPUTINFO(Tattass)
 static struct BurnDIPInfo TattassDIPList[]=
 {
 	{0x1b, 0xff, 0xff, 0x00, NULL			},
-	{0x1c, 0xff, 0xff, 0x00, NULL			},
+	{0x1c, 0xff, 0xff, SALVIA_DECO32_SPEEDHACK, NULL			}, // [Salvia]
 
 	{0   , 0xfe, 0   ,    2, "Speed Hacks"			},
 	{0x1c, 0x01, 0x01, 0x00, "Off"				},
@@ -404,7 +413,7 @@ STDINPUTINFO(Dragngun)
 static struct BurnDIPInfo DragngunDIPList[]=
 {
 	{0x0e, 0xff, 0xff, 0xfe, NULL			},
-	{0x0f, 0xff, 0xff, 0x00, NULL			},
+	{0x0f, 0xff, 0xff, SALVIA_DECO32_SPEEDHACK, NULL			}, // [Salvia]
 	{0x10, 0xff, 0xff, 0x04, NULL			},
 
 	{0   , 0xfe, 0   ,    2, "Reset"		},
@@ -696,9 +705,9 @@ static inline void palette_write(UINT32 offs) // for captaven, only game to not 
 
 	UINT32 *p = (UINT32*)DrvPalBuf;
 
-	UINT8 r = (p[offs] >>  0) & 0xff;
-	UINT8 g = (p[offs] >>  8) & 0xff;
-	UINT8 b = (p[offs] >> 16) & 0xff;
+	UINT8 r = (BURN_ENDIAN_SWAP_INT32(p[offs]) >>  0) & 0xff;
+	UINT8 g = (BURN_ENDIAN_SWAP_INT32(p[offs]) >>  8) & 0xff;
+	UINT8 b = (BURN_ENDIAN_SWAP_INT32(p[offs]) >> 16) & 0xff;
 
 	DrvPalette[offs] = BurnHighCol(r,g,b,0);
 }
@@ -719,7 +728,7 @@ static void captaven_write_long(UINT32 address, UINT32 data)
 
 	if (address >= 0x130000 && address <= 0x131fff) {
 		UINT32 *p = (UINT32*)DrvPalBuf;
-		p[(address & 0x1fff) / 4] = data;
+		p[(address & 0x1fff) / 4] = BURN_ENDIAN_SWAP_INT32(data);
 		palette_write(address);
 	}
 
@@ -789,7 +798,7 @@ static UINT32 captaven_read_long(UINT32 address)
 //	bprintf (0, _T("RW: %5.5x\n"), address);
 	if (address >= 0x130000 && address <= 0x131fff) {
 		UINT32 *p = (UINT32*)DrvPalBuf;
-		return p[(address & 0x1fff) / 4];
+		return BURN_ENDIAN_SWAP_INT32(p[(address & 0x1fff) / 4]);
 	}
 
 	if (address >= 0x128000 && address <= 0x12ffff) {
@@ -1230,7 +1239,7 @@ static UINT32 lockload_read_long(UINT32 address)
 static void dragngun_write_byte(UINT32 address, UINT8 data)
 {
 	if (address >= 0x1000000 && address <= 0x1001000) {
-		*((UINT32*)(DrvDVIRAM0 + ((address & 0xfff) ^ 3))) = data;
+		*((UINT32*)(DrvDVIRAM0 + ((address & 0xfff) ^ 3))) = BURN_ENDIAN_SWAP_INT32((UINT32)data);
 		return;
 	}
 
@@ -1256,7 +1265,7 @@ static void dragngun_write_long(UINT32 address, UINT32 data)
 	Write16Long(deco16_pf_rowscroll[3],		0x1e4000, 0x1e5fff) // 16-bit
 
 	if (address >= 0x1000000 && address <= 0x1001000) {
-		*((UINT32*)(DrvDVIRAM0 + ((address & 0xfff) / 4))) = data;
+		*((UINT32*)(DrvDVIRAM0 + ((address & 0xfff) / 4))) = BURN_ENDIAN_SWAP_INT32(data);
 		return;
 	}
 
@@ -1377,7 +1386,7 @@ static UINT32 dragngun_read_long(UINT32 address)
 	Read16Long(deco16_pf_rowscroll[3],		0x1e4000, 0x1e5fff) // 16-bit
 
 	if (address >= 0x1000008 && address <= 0x1001000) {
-		return *((UINT32*)(DrvDVIRAM0 + (address & 0xfff)));
+		return BURN_ENDIAN_SWAP_INT32(*((UINT32*)(DrvDVIRAM0 + (address & 0xfff))));
 	}
 
 	switch (address & ~3)
@@ -2303,9 +2312,9 @@ static INT32 DragngunCommonInit(INT32 has_z80, UINT32 speedhack)
 
 	{	// disable service mode lockout (what is this??)
 		if (DrvARMROM[0] == 0x5f) { // japan
-			*((UINT32*)(DrvARMROM + 0x1a1b4)) = 0xe1a00000;
+			*((UINT32*)(DrvARMROM + 0x1a1b4)) = BURN_ENDIAN_SWAP_INT32(0xe1a00000);
 		} else {
-			*((UINT32*)(DrvARMROM + 0x1b32c)) = 0xe1a00000;
+			*((UINT32*)(DrvARMROM + 0x1b32c)) = BURN_ENDIAN_SWAP_INT32(0xe1a00000);
 		}
 	}
 
@@ -2375,13 +2384,13 @@ static void DrvPaletteUpdate()
 	UINT32 *p = (UINT32*)DrvPalBuf;
 	UINT32 *s = (UINT32*)DrvAceRAM;
 
-	UINT8 fadeptr = s[0x20] & 0xff;
-	UINT8 fadeptg = s[0x21] & 0xff;
-	UINT8 fadeptb = s[0x22] & 0xff;
-	UINT8 fadepsr = s[0x23] & 0xff;
-	UINT8 fadepsg = s[0x24] & 0xff;
-	UINT8 fadepsb = s[0x25] & 0xff;
-	UINT16 mode = s[0x26] & 0xffff;
+	UINT8 fadeptr = BURN_ENDIAN_SWAP_INT32(s[0x20]) & 0xff;
+	UINT8 fadeptg = BURN_ENDIAN_SWAP_INT32(s[0x21]) & 0xff;
+	UINT8 fadeptb = BURN_ENDIAN_SWAP_INT32(s[0x22]) & 0xff;
+	UINT8 fadepsr = BURN_ENDIAN_SWAP_INT32(s[0x23]) & 0xff;
+	UINT8 fadepsg = BURN_ENDIAN_SWAP_INT32(s[0x24]) & 0xff;
+	UINT8 fadepsb = BURN_ENDIAN_SWAP_INT32(s[0x25]) & 0xff;
+	UINT16 mode = BURN_ENDIAN_SWAP_INT32(s[0x26]) & 0xffff;
 
 	for (INT32 i = 0; i < 0x2000/4; i++)
 	{

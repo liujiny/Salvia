@@ -27,6 +27,18 @@ email                : BlackDove@addcom.de
 #include <xtl.h>
 #include "xb_video.h"
 #include "../../libpcsxcore/psxcommon.h"
+#include "../gpu_duck/gpu_duck_c_api.h"
+
+/* [Windows, 2026-10-30] Lectura de un halfword de la VRAM de la PSX, que
+ * esta en orden little-endian.  En la Xbox (big-endian) es lhbrx, un load con
+ * los bytes al reves en una sola instruccion; en x86 la memoria ya esta en ese
+ * orden y basta una lectura directa.  La build de Xbox genera exactamente el
+ * mismo codigo que antes. */
+#if defined(_XBOX)
+#define VRAM_LE16(p)  __loadshortbytereverse(0, (p))
+#else
+#define VRAM_LE16(p)  (*(const unsigned short *)(p))
+#endif
 
 
 // misc globals
@@ -190,7 +202,7 @@ static void BlitScreen32(unsigned char * surf, int32_t x, int32_t y,
 	{
 		for (column = 0; column < dy; column++)
 		{
-			startxy = ((1024) * (column + y)) + x;
+			startxy = ((1024) * ((column + y) & 511)) + x;   /* [2026-11-04] vuelta vertical */
 			pD = (unsigned char *)&psxVuw[startxy];
 			destpix = (uint32_t *)(surf + (column * lPitch));
 			
@@ -227,7 +239,7 @@ static void BlitScreen32(unsigned char * surf, int32_t x, int32_t y,
 		 * de la rama de resync no merece la complejidad. */
 		for (column = 0; column < dy; column++)
 		{
-			startxy = (1024 * (column + y)) + x;
+			startxy = (1024 * ((column + y) & 511)) + x;   /* [2026-11-04] vuelta vertical */
 			destpix = (uint32_t *)(surf + (column * lPitch));
 
 			for (row = 0; row < dx; row++)
@@ -238,7 +250,7 @@ static void BlitScreen32(unsigned char * surf, int32_t x, int32_t y,
 				unsigned int r5_sh, g5_sh, b5_sh;
 				int dr, dg, db;
 
-				s_vram = __loadshortbytereverse(0, &psxVuw[startxy]);
+				s_vram = VRAM_LE16(&psxVuw[startxy]);
 				s24 = g_psxVuw24[startxy];
 				/* Sanity check con tolerancia de +-1 LSB.
 				 *
@@ -293,21 +305,21 @@ static void BlitScreen32(unsigned char * surf, int32_t x, int32_t y,
 	{
 		for (column = 0;column<dy;column++)
 		{
-			startxy = (1024 * (column + y)) + x;
+			startxy = (1024 * ((column + y) & 511)) + x;   /* [2026-11-04] vuelta vertical */
 			destpix = (uint32_t *)(surf + (column * lPitch));			
 
 			for (row = 0; row < dx; row+=8)
 			{					
 				rdest = &destpix[row];
 
-				s =    __loadshortbytereverse(0,&psxVuw[startxy++]);
-				s1 =   __loadshortbytereverse(0,&psxVuw[startxy++]);
-				s2 =   __loadshortbytereverse(0,&psxVuw[startxy++]);
-				s3 =   __loadshortbytereverse(0,&psxVuw[startxy++]);
-				s4 =   __loadshortbytereverse(0,&psxVuw[startxy++]);
-				s5 =   __loadshortbytereverse(0,&psxVuw[startxy++]);
-				s6 =   __loadshortbytereverse(0,&psxVuw[startxy++]);
-				s7 =   __loadshortbytereverse(0,&psxVuw[startxy++]);
+				s =    VRAM_LE16(&psxVuw[startxy++]);
+				s1 =   VRAM_LE16(&psxVuw[startxy++]);
+				s2 =   VRAM_LE16(&psxVuw[startxy++]);
+				s3 =   VRAM_LE16(&psxVuw[startxy++]);
+				s4 =   VRAM_LE16(&psxVuw[startxy++]);
+				s5 =   VRAM_LE16(&psxVuw[startxy++]);
+				s6 =   VRAM_LE16(&psxVuw[startxy++]);
+				s7 =   VRAM_LE16(&psxVuw[startxy++]);
 
 			
 				d =  (((s << 19) & 0xf80000) | ((s << 6) & 0xf800) | ((s >> 7) & 0xf8)) | 0xff000000;
@@ -399,7 +411,7 @@ void BlitScreen16(unsigned char * surf, long x, long y,
 
    for(column=0;column<dy;column++)
     {
-     startxy=((1024)*(column+y))+x;
+     startxy=((1024)*((column+y)&511))+x;   /* [2026-11-04] vuelta vertical */
 
      pD=(unsigned char *)&psxVuw[startxy];
 
@@ -439,6 +451,8 @@ void BlitScreen16(unsigned char * surf, long x, long y,
 
    for(column=0;column<dy;column++)
     {
+     /* [2026-11-04] vuelta vertical: cada fila desde su sitio en la VRAM */
+     SRCPtr = (unsigned long *)(psxVuw + (((y + column) & 511) << 10) + x);
      for(row=0;row<dx;row++)
       {
 		 lu=GETLE16D(SRCPtr++);
@@ -454,6 +468,9 @@ void BlitScreen16(unsigned char * surf, long x, long y,
  }
  
 extern time_t tStart;
+/* [2026-11-04] trazas de geometria de salida durante un volcado L3+R3 */
+extern volatile int g_duck_dump_active;
+extern void pcsxr_log(int level, const char *fmt, ...);
 
 void DoBufferSwap(void)
 {
@@ -467,6 +484,31 @@ void DoBufferSwap(void)
 	 * content remains in pPsxScreen for the frontend to reuse. */
 	if (bSkipNextFrame)
 		return;
+
+	/* [2026-10-30] SwanStation HW: la imagen la compone la GPU en la textura
+	 * que ve Salvia, con la misma geometria que BlitScreen32 (margen
+	 * izquierdo Range.x0, ancho Range.x1, margen superior Range.y0/2). */
+	if (duck_hw_enabled)
+	{
+		const PSXDisplay_t *prv = &PreviousPSXDisplay;
+		int top = 0;
+		int ch  = prv->DisplayMode.y;
+		if (prv->Range.y0)
+		{
+			top = prv->Range.y0 >> 1;
+			ch -= prv->Range.y0;
+		}
+		if (g_duck_dump_active)
+			pcsxr_log(1, "[DISP] present pos=(%d,%d) modo=%dx%d rango y=%d..%d x=%d..%d prev y0=%d top=%d ch=%d double=%d\n",
+			          PSXDisplay.DisplayPosition.x, PSXDisplay.DisplayPosition.y, PSXDisplay.DisplayMode.x,
+			          PSXDisplay.DisplayMode.y, PSXDisplay.Range.y0, PSXDisplay.Range.y1, PSXDisplay.Range.x0,
+			          PSXDisplay.Range.x1, prv->Range.y0, top, ch, PSXDisplay.Double);
+		duck_hw_present(PSXDisplay.DisplayPosition.x, PSXDisplay.DisplayPosition.y,
+		                prv->Range.x1, ch, prv->Range.x0, top,
+		                PSXDisplay.DisplayMode.x, PSXDisplay.DisplayMode.y, PSXDisplay.RGB24);
+		DisplayUpdate();
+		return;
+	}
 
 	if (g_useRGB565)
 		BlitScreen16((unsigned char *)pPsxScreen, PSXDisplay.DisplayPosition.x, PSXDisplay.DisplayPosition.y, &PSXDisplay, &PreviousPSXDisplay);

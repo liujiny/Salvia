@@ -24,6 +24,7 @@ extern "C" {
 #endif
 
 #include "psxcommon.h"
+#include "openbios.bin.h"
 
 extern __declspec(align(32))u8* psxMemWLUT[0x10000];
 extern __declspec(align(32))u8* psxMemRLUT[0x10000];
@@ -39,6 +40,20 @@ extern s8 *psxH_2;
 
 #define SWAPu16(v) SWAP16((u16)(v))
 #define SWAPu32(v) SWAP32((u32)(v))
+
+#else
+
+/* [Windows, 2026-10-30] Anfitrion little-endian (x86): la memoria de la PSX ya
+ * esta en el orden del anfitrion, los accesos psxMu16/psxHu32/... no voltean.
+ * #undef por si xbox_soft/swap.h definio antes su SWAP16 (ese es un volteo de
+ * verdad para HOST2BE/BE2HOST, que nadie usa). */
+#undef SWAP16
+#undef SWAP32
+#define SWAP16(x) (x)
+#define SWAP32(x) (x)
+
+#define SWAPu16(v) ((u16)(v))
+#define SWAPu32(v) ((u32)(v))
 
 #endif
 
@@ -130,6 +145,7 @@ void psxMemWrite32(u32 mem, u32 value);                                         
 
 int psxMemInit_2();
 void psxMemReset_2();
+void psxMemSyncIsolation(void);   /* tras cambiar Status (MTC0) o cargar un estado */
 void psxMemShutdown_2();
 
 u8 psxMemRead8_2  (u32 mem);

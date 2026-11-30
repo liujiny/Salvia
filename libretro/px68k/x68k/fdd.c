@@ -14,6 +14,7 @@
 #include "disk_d88.h"
 #include "disk_xdf.h"
 #include "disk_dim.h"
+#include "../libretro/zipdisk.h"
 
 typedef struct {
 	int SetDelay[4];
@@ -52,7 +53,56 @@ int FDD_StateAction(StateMem *sm, int load, int data_only)
 		SFEND
 	};
 
-	int ret = PX68KSS_StateAction(sm, load, data_only, StateRegs, "X68K_FDD", false);
+	int ret;
+	int live_ronly[4];
+
+	/* Write-protect belongs to the disk currently mounted, not to the saved
+	 * machine state (images are not stored in states). Keep the live value
+	 * so states made while a zip disk was forced read-only still load. */
+	memcpy(live_ronly, fdd.ROnly, sizeof(live_ronly));
+	ret = PX68KSS_StateAction(sm, load, data_only, StateRegs, "X68K_FDD", false);
+	if (load) memcpy(fdd.ROnly, live_ronly, sizeof(live_ronly));
+
+	/* Per-drive head/sector cursors live in the image modules, not in 'fdd'.
+	 * Without them a restore (Run-Ahead rewinds one frame every frame) puts
+	 * the FDC back in the past while the drive keeps its future position, so
+	 * ReadID/Read return the wrong sector and the transfer fails.
+	 *
+	 * Optional section: states written before it existed load as they always
+	 * did, leaving the cursors untouched. Arrays start out holding the live
+	 * values, so an absent section is also a no-op below. */
+	{
+		int32_t xdf[8], dim[8], d88[8];
+		int i;
+		SFORMAT CursorRegs[] =
+		{
+			SFARRAY32N(xdf, 8, "XDF"),
+			SFARRAY32N(dim, 8, "DIM"),
+			SFARRAY32N(d88, 8, "D88"),
+			SFEND
+		};
+
+		for (i=0; i<4; i++) {
+			XDF_GetCursor(i, &xdf[i*2], &xdf[i*2+1]);
+			DIM_GetCursor(i, &dim[i*2], &dim[i*2+1]);
+			D88_GetCursor(i, &d88[i*2], &d88[i*2+1]);
+		}
+
+		ret &= PX68KSS_StateAction(sm, load, data_only, CursorRegs, "X68K_FDIMG", true);
+
+		if (load && ret) {
+			for (i=0; i<4; i++) {
+				/* fdd.Types was restored above; only touch the module that
+				 * actually holds this drive's image. */
+				switch (fdd.Types[i]) {
+				case FD_XDF: XDF_SetCursor(i, xdf[i*2], xdf[i*2+1]); break;
+				case FD_DIM: DIM_SetCursor(i, dim[i*2], dim[i*2+1]); break;
+				case FD_D88: D88_SetCursor(i, d88[i*2], d88[i*2+1]); break;
+				default: break;
+				}
+			}
+		}
+	}
 
 	return ret;
 }
@@ -68,21 +118,107 @@ static void ConvertCapital(char* buf)
 	}
 }
 
-static int GetDiskType(char* file)
+/* Identify floppy containers by structure before considering their names.
+ * No DIM signature is required: older DIM files can have an empty headerinfo.
+ * A size/track-map match is required to avoid mistaking raw sectors for DIM.
+ * Detection reads only the first 256 bytes; no extra disk buffer is needed. */
+static unsigned long FDD_LE32(const uint8_t *p)
 {
-	char tmp[8], *p;
-	int ret = FD_XDF;
-	p = strrchr(file, '.');
-	if ( p ) {
-		memset(tmp, 0, 8);
-		strncpy(tmp, p+1, 3);
-		ConvertCapital(tmp);
-		if ( (!strncmp(tmp, "D88", 3))||(!strncmp(tmp, "88D", 3)) )
-			ret = FD_D88;
-		else if ( !strncmp(tmp, "DIM", 3) )
-			ret = FD_DIM;
-	}
-	return ret;
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+static int FDD_DetectDiskType(char *filename)
+{
+    static const unsigned int dim_track_size[10] =
+        {8192, 9216, 7680, 9216, 0, 0, 0, 0, 0, 9216};
+    uint8_t header[256];
+    void *fp;
+    int64_t length;
+    size_t got;
+    unsigned long expected, disk_size, offset, previous;
+    unsigned int i, tracks;
+    int d88_valid;
+    int fallback;
+    char tmp[8], *p;
+
+    fallback = FD_XDF;
+    p = strrchr(filename, '.');
+    if (p) {
+        memset(tmp, 0, sizeof(tmp));
+        strncpy(tmp, p + 1, 3);
+        ConvertCapital(tmp);
+        if (!strncmp(tmp, "D88", 3) || !strncmp(tmp, "88D", 3))
+            fallback = FD_D88;
+        else if (!strncmp(tmp, "DIM", 3))
+            fallback = FD_DIM;
+    }
+
+    fp = file_open(filename);
+    if (!fp) return fallback;
+    file_seek(fp, 0, FSEEK_END);
+    length = file_tell(fp);
+    file_seek(fp, 0, FSEEK_SET);
+    got = file_lread(fp, header, sizeof(header));
+    file_close(fp);
+    if (got != sizeof(header) || length <= 0) return fallback;
+
+    /* D88: validate size and ordered, in-range track offsets. */
+    disk_size = FDD_LE32(header + 28);
+    d88_valid = (length >= 688 && disk_size == (unsigned long)length &&
+                 header[26] <= 1 && (header[27] == 0 ||
+                 header[27] == 0x10 || header[27] == 0x20 ||
+                 header[27] == 0x30));
+    /* The full D88 track table is 164 * 4 bytes; examine it only
+     * after the fixed header passes basic checks. */
+    if (d88_valid) {
+        uint8_t table[656];
+        fp = file_open(filename);
+        if (fp) {
+            file_seek(fp, 32, FSEEK_SET);
+            got = file_lread(fp, table, sizeof(table));
+            file_close(fp);
+        } else got = 0;
+        if (got != sizeof(table)) d88_valid = 0;
+        previous = 0;
+        tracks = 0;
+        if (d88_valid) {
+            for (i = 0; i < 164; ++i) {
+                offset = FDD_LE32(table + i * 4);
+                if (!offset) continue;
+                if (offset < 688 || offset >= disk_size ||
+                    (previous && offset <= previous)) {
+                    d88_valid = 0;
+                    break;
+                }
+                previous = offset;
+                ++tracks;
+            }
+            if (!tracks) d88_valid = 0;
+        }
+        if (d88_valid) return FD_D88;
+    }
+
+    /* DIM: 256-byte header + precisely the tracks marked present.
+     * Track flags are conventionally 0 or 1, but accept any nonzero
+     * value as the existing DIM loader does. */
+    if (header[0] < 10 && dim_track_size[header[0]]) {
+        expected = 256;
+        tracks = 0;
+        for (i = 1; i <= 170; ++i) {
+            if (header[i]) {
+                expected += dim_track_size[header[0]];
+                ++tracks;
+            }
+        }
+        if (tracks && expected == (unsigned long)length)
+            return FD_DIM;
+    }
+
+    /* The existing XDF handler supports 77 cylinders, two heads,
+     * eight 1024-byte sectors. Do not misroute other raw geometries. */
+    if (length == 1261568) return FD_XDF;
+    return fallback;
 }
 
 static uint32_t FASTCALL FDD_Int(uint8_t irq)
@@ -95,13 +231,20 @@ static uint32_t FASTCALL FDD_Int(uint8_t irq)
 
 void FDD_SetFD(int drive, char* filename, int readonly)
 {
-	int type = GetDiskType(filename);
+	int type;
+	if ( (drive<0)||(drive>3) ) return;
+	type = FDD_DetectDiskType(filename);
 	if ( (drive<0)||(drive>3) ) return;
 	FDD_EjectFD(drive);
 	if ( SetFD[type] ) {
 		if ( SetFD[type](drive, filename) ) {
 			fdd.Types[drive]  = type;
 			fdd.ROnly[drive] |= readonly;
+			/* Disks inside a ZIP must NOT be forced read-only: the member is
+			 * held in memory and writes land in the session copy (and the
+			 * .pxo overlay), so games that save to / write-test their disk
+			 * (e.g. Arcus Odyssey at the end of stage 1) behave exactly as
+			 * they do with an uncompressed image. */
 			fdd.SetDelay[drive] = 3;
 			fdd.EMask[drive] = 0;
 			fdd.Blink[drive] = 0;

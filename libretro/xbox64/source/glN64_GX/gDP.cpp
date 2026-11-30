@@ -375,7 +375,7 @@ void gDPUpdateColorImage(void)
 
     u16 *xfb = (u16*)VI.xfb[VI.which_fb];
 
-#if defined(_XBOX)
+#if defined(XBOX64_PORT)   /* [Windows] antes _XBOX: ver xbox64_pre.h */
 	/* [Xbox360] ★ ESTA FUNCION NO SE PUEDE EJECUTAR AQUI, Y ESTO LO DICE
 	 * EN VEZ DE REVENTAR.
 	 *
@@ -514,6 +514,31 @@ static f32 *_gDPFillColorActual( void )
 	return s_c;
 }
 
+#ifdef __GX__
+static BOOL _gDPCopiaAuxARDRAM( void );   /* [Top Gear Hyper-Bike] definida abajo */
+
+/* [Xbox360] ★ [Top Gear Hyper-Bike, checkpoints y bola a traves de las
+ * montanas, la moto por encima del piloto, 2026-10-29] hack_zAuxAparte: UN Z
+ * APARTE PARA LOS AUXILIARES, como GLideN64 (un depth buffer por framebuffer:
+ * depthBufferList().saveBuffer(colorImage) en gDPFillRectangle, y
+ * clearDepthBuffer borra el del FBO actual).  Aqui el EFB tiene UN Z.
+ *
+ * MEDIDO ([ZDIB]/[ZBOR], logs del 2026-10-29 16:50 y 16:58): a mitad de cada
+ * frame el juego pinta la sombra de la moto y el piloto en un auxiliar de 64
+ * de ancho (ci 00341640) con prueba y escritura de Z, y antes borra SU Z
+ * (relleno FFFC con ci == zi = 00342700, w=64, ~1 por frame).  Ese borrado se
+ * llevaba el Z de la escena entera (el terreno y el piloto ya pintados): todo
+ * lo de despues -- checkpoints, la bola, la moto -- salia por encima.
+ *
+ * Al borrar el Z de un auxiliar (ci == zi con un ancho que no es el del VI) se
+ * GUARDA antes el Z de la escena (GXD3D_GuardaZ, la maquinaria de Mario Golf,
+ * con una direccion propia que no es de la RDRAM), y al volver a un buffer del
+ * ancho del VI se REPONE entero (OGL_RestauraZ). */
+#define GLN64_ZAUX_TAG 0xFFFFFFF0u
+static BOOL s_zAuxGuardado = FALSE;
+
+#endif
+
 void gDPSetColorImage( u32 format, u32 size, u32 width, u32 address )
 {
 	/* [Xbox360] [Resident Evil 2] GLideN64 5e51b386, FrameBufferList::saveBuffer:
@@ -586,13 +611,35 @@ void gDPSetColorImage( u32 format, u32 size, u32 width, u32 address )
 			if (gDP.colorImage.changed)
 				FrameBuffer_SaveBuffer( gDP.colorImage.address, gDP.colorImage.size, gDP.colorImage.width, gDP.colorImage.height );
 
+#ifdef __GX__
+			/* [Xbox360] [Top Gear Hyper-Bike] hack_copyAuxToRDRAM: el auxiliar
+			 * que se deja, a su RDRAM y fuera de la lista, con el EFB aun
+			 * pintado y antes de reponer el siguiente.  Ver _gDPCopiaAuxARDRAM. */
+			if ((config.generalEmulation.hacks & hack_copyAuxToRDRAM) != 0 &&
+			    gDP.colorImage.changed)
+				_gDPCopiaAuxARDRAM();
+
+			/* [Xbox360] [Mario Tennis] hack_ziComoColor: la mascara (el depth
+			 * image como color) va en su propio render target.  Se sale de el
+			 * DESPUES de guardarla (SaveBuffer resuelve del destino ligado) y
+			 * ANTES de reponer el siguiente buffer en el EFB.  Ver
+			 * FrameBuffer_EntraMascara. */
+			FrameBuffer_SaleMascara();
+#endif
 			if (address != gDP.depthImageAddress)
 				FrameBuffer_RestoreBuffer( address, size, width );
+#ifdef __GX__
+			else
+				FrameBuffer_EntraMascara( address, size, width );
+#endif
 
 			//OGL_ClearDepthBuffer();
 		}
 
 		gDP.colorImage.changed = FALSE;
+		/* [Pokemon Stadium] El borrado era de la imagen anterior: ya lo recogio
+		 * su SaveBuffer.  Ver gDP.colorImage.cleared. */
+		gDP.colorImage.cleared = FALSE;
 
 		if (width == VI.width)
 			gDP.colorImage.height = VI.height;
@@ -665,6 +712,15 @@ void gDPSetColorImage( u32 format, u32 size, u32 width, u32 address )
 	 * FrameBuffer_GX_CargaPendiente (FrameBuffer.cpp). */
 	if ((config.generalEmulation.hacks & hack_texrectPaletteMod) == 0)
 		FrameBuffer_GX_CargaNuevoDesdeRDRAM();
+
+	/* [Xbox360] [Top Gear Hyper-Bike] hack_zAuxAparte: de vuelta a un buffer
+	 * del ancho del VI, el Z de la escena que se guardo al borrar el de un
+	 * auxiliar.  Ver gDPFillRectangle. */
+	if (s_zAuxGuardado && width == VI.width)
+	{
+		s_zAuxGuardado = FALSE;
+		OGL_RestauraZ( GLN64_ZAUX_TAG );
+	}
 #endif // __GX__
 
 #ifdef DEBUG
@@ -694,7 +750,8 @@ void gDPSetTextureImage( u32 format, u32 size, u32 width, u32 address )
 		if (format == G_IM_FMT_RGBA)
 		{
 			const u16 *tabla = (const u16*)&RDRAM[gSP.DMAOffsets.tex_offset];
-			gSP.DMAOffsets.tex_shift = tabla[gSP.DMAOffsets.tex_count];
+			/* [Windows] El ^1 de GLideN64 vuelve en little-endian (0 en la Xbox). */
+			gSP.DMAOffsets.tex_shift = tabla[gSP.DMAOffsets.tex_count ^ N64_HALFIDX_XOR];
 			gDP.textureImage.address += gSP.DMAOffsets.tex_shift;
 		}
 		else
@@ -835,10 +892,23 @@ void gDPSetEnvColor( u32 r, u32 g, u32 b, u32 a )
 
 void gDPSetBlendColor( u32 r, u32 g, u32 b, u32 a )
 {
+	const f32 alfaAntes = gDP.blendColor.a;
+
 	gDP.blendColor.r = GXcastu8f32( r );
 	gDP.blendColor.g = GXcastu8f32( g );
 	gDP.blendColor.b = GXcastu8f32( b );
 	gDP.blendColor.a = GXcastu8f32( a );
+
+	/* [Xbox360] ★ [Top Gear Rally, polvo de las ruedas en cuadrados marrones,
+	 * 2026-10-25] EL UMBRAL DE ALFA ES EL ALFA DEL BLEND COLOR, Y SE REHACE AL
+	 * CAMBIARLO, como GLideN64 (gDPSetBlendColor marca CHANGED_BLENDCOLOR y
+	 * UAlphaTestInfo sube uAlphaTestValue = blendColor.a en cada dibujo).  glN64
+	 * no marcaba nada: el umbral solo se rehacia al cambiar el render mode y el
+	 * dibujo usaba el de antes.  Desde que el umbral 0 deja pasar el alfa 0
+	 * (OGL_UpdateStates, Top Gear Rally menus), un umbral viejo de 0 pinta
+	 * enteras las particulas que el juego recorta con un umbral nuevo. */
+	if (gDP.blendColor.a != alfaAntes)
+		gDP.changed |= CHANGED_ALPHACOMPARE;
 
 #ifdef DEBUG
 	DebugMsg( DEBUG_HIGH | DEBUG_HANDLED, "gDPSetBlendColor( %i, %i, %i, %i );\n",
@@ -1046,12 +1116,53 @@ static BOOL _gDPCheckForFrameBufferTextureCuerpo( u32 address, u32 width, u32 by
 		return FALSE;
 	}
 
+	/* [Xbox360] [StarCraft 64, tiras fuera de sitio por toda la pantalla al
+	 * empezar una mision, solo con framebuffer, 2026-10-26] GLideN64
+	 * hack_StarCraftBackgrounds (729bf94c, por juego desde 751fe2b3; mismo
+	 * sitio de CheckForFrameBufferTexture, src/gDP.cpp:401).  Su nota
+	 * (FrameBufferEmulationIssues.txt): el juego guarda la imagen de 8 bits del
+	 * fondo DENTRO de su framebuffer de 16 bits (0x00176540-0x0019BD3F, la
+	 * imagen en 0x00189140) y la pinta encima de ese mismo buffer; en la
+	 * consola funciona porque la lee por partes antes de pisarla.  Aqui se
+	 * tomaba por textura de framebuffer.  Con TLUT RGBA16 nunca lo es.
+	 * Comprobado por el usuario; sonda [STARFB] retirada (cortaba cargas de
+	 * 001AEBC0.. dentro del buffer 0019BFC0 320x240). */
+	if ((config.generalEmulation.hacks & hack_StarCraftBackgrounds) != 0 &&
+	    gDP.otherMode.textureLUT == G_TT_RGBA16)
+	{
+		return FALSE;
+	}
+
 	const u32 texEndAddress = address + bytes - 1;
 	if (address > buffer->startAddress &&
 	    (u32)abs( (s32)buffer->width - (s32)width ) > 1 &&
 	    texEndAddress > (buffer->endAddress + (buffer->width << buffer->size >> 1)))
 	{
-		return FALSE;
+		/* [Xbox360] ★ [Bottom of the 9th, cara del jugador con basura,
+		 * 2026-10-26] NO ES DE GLideN64 (hack_fbAuxFilasDeMas, solo este juego).
+		 * El juego pinta la cara en un auxiliar de 48x48 (002CB720) y la lee con
+		 * un LoadBlock de las filas 9 a 50: 3 filas mas alla del alto pintado
+		 * (48, acotado al scissor).  MEDIDO con [FBRECHAZO] (logs (1), mot=2;
+		 * sonda retirada): este filtro la corta y sale de la RDRAM, que nadie
+		 * escribio.  La intro hace lo mismo con sus auxiliares de 328x232 (filas
+		 * 228-234, 2 de mas) y tambien sale mejor (usuario).  GLideN64
+		 * tiene el mismo filtro y el mismo alto y sale igual de mal (comprobado
+		 * por el usuario); angrylion la pinta bien, con una franja: esas 3 filas
+		 * son lo que hubiera en la RDRAM.  Aqui se sirve del buffer si empieza en
+		 * una fila de un AUXILIAR y no se pasa de 8 filas; las de mas repiten la
+		 * ultima (textura de framebuffer con clamp). */
+		const u32 zancadaAux = buffer->width << buffer->size >> 1;
+		const BOOL filasDeMas =
+			((config.generalEmulation.hacks & hack_fbAuxFilasDeMas) != 0 &&
+			 !buffer->isDepthBuffer && zancadaAux != 0 &&
+			 FrameBuffer_EsAuxiliar( buffer->width, buffer->size ) &&
+			 ((address - buffer->startAddress) % zancadaAux) == 0 &&
+			 texEndAddress <= buffer->endAddress + zancadaAux * 8) ? TRUE : FALSE;
+
+		if (!filasDeMas)
+		{
+			return FALSE;
+		}
 	}
 
 	const u32 bufferStride = buffer->width << buffer->size >> 1;
@@ -1124,10 +1235,35 @@ static BOOL _gDPCheckForFrameBufferTextureCuerpo( u32 address, u32 width, u32 by
 
 	if (!FrameBuffer_IsValid( buffer ))
 	{
-		if (buffer->startAddress != gDP.colorImage.address)
-			FrameBuffer_Remove( buffer );
+		/* [Xbox360] ★ [Mario Tennis, letras de la repeticion negras/verdes y
+		 * TRIPLES, 2026-10-25] NO ES DE GLideN64 (hack_fbImagenPropia, solo
+		 * Mario Tennis).  El RDP pinta el panel "GAME, SET & MATCH" en el buffer
+		 * 00238040 (384x224) y luego lo lee en tiras como textura; entre medias
+		 * la CPU escribe texto de 128 de ancho (8 bits) en 0023A040, DENTRO de
+		 * la RDRAM de ese buffer.  MEDIDO con [FBCARGA]/[FB238] + .map (logs
+		 * (6), sondas retiradas): la validacion daba 2724 palabras distintas
+		 * (tope 430), la 1a en 0023DD4C, y aqui se quitaba el buffer; las
+		 * tiras salian de la RDRAM = texto de 128 leido como imagen de 384:
+		 * triple y con colores rotos.
+		 * GLideN64 hace lo mismo (isValid + removeBuffer) -- probablemente su
+		 * #606 "black/green letters in replay" --.  Con el hack, la carga que lee
+		 * el buffer COMO SU PROPIA IMAGEN (misma direccion de inicio, ancho y
+		 * tamano) se sirve del framebuffer aunque la RDRAM ya no cuadre.  Las
+		 * cargas del texto de la CPU (otra imagen, 128 de ancho) siguen
+		 * rechazandose arriba (alineacion / filtro de tile). */
+		const BOOL imagenPropia =
+			((config.generalEmulation.hacks & hack_fbImagenPropia) != 0 &&
+			 gDP.textureImage.address == buffer->startAddress &&
+			 gDP.textureImage.width == buffer->width &&
+			 gDP.textureImage.size == buffer->size) ? TRUE : FALSE;
 
-		return FALSE;
+		if (!imagenPropia)
+		{
+			if (buffer->startAddress != gDP.colorImage.address)
+				FrameBuffer_Remove( buffer );
+
+			return FALSE;
+		}
 	}
 
 	FrameBuffer_RefreshCurrent( buffer );
@@ -1153,8 +1289,9 @@ static BOOL _gDPCheckForFrameBufferTextureCuerpo( u32 address, u32 width, u32 by
  * `tmem*8 + bytes` pasaba de 4096, y la TMEM se quedaba con lo anterior.
  * Portado durante el caso de Goemon, pero NO era su causa: alli ninguna carga
  * se sale (log 34, cero envueltas); la causa fue CHANGED_TILE en gDPSetTile.
- * Se deja por ser lo de la referencia.  Solo el camino big-endian (el
- * nuestro); si la carga cabe, el codigo de siempre. */
+ * Se deja por ser lo de la referencia.  Si la carga cabe, el codigo de
+ * siempre.  En little-endian (PC) cada trozo con UnswapCopy, como el camino
+ * que cabe; UnswapCopy admite un origen sin alinear (src ^ 3). */
 static void _gDPCopiaTMEMEnvuelta( u32 tmemQW, const u8 *src, u32 bytes )
 {
 	u32 d = (tmemQW << 3) & 0xFFF;
@@ -1163,7 +1300,11 @@ static void _gDPCopiaTMEMEnvuelta( u32 tmemQW, const u8 *src, u32 bytes )
 		u32 trozo = 4096 - d;
 		if (trozo > bytes)
 			trozo = bytes;
+#ifndef _BIG_ENDIAN
+		UnswapCopy( (void*)src, (u8*)TMEM + d, trozo );
+#else // !_BIG_ENDIAN
 		memcpy( (u8*)TMEM + d, src, trozo );
+#endif // _BIG_ENDIAN
 		src += trozo;
 		bytes -= trozo;
 		d = 0;
@@ -1212,6 +1353,18 @@ void gDPLoadTile( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
 	gDP.loadTile = &gDP.tiles[tile];
 	gDP.loadTile->imageAddress = gDP.textureImage.address;	// [Xbox360] GLideN64 gDP.cpp:500
 
+	/* [Xbox360] ★★ [Mario Tennis, cuelgue del segundo partido, 2026-10-25]
+	 * COORDENADAS AL REVES = NO HAY CARGA, como GLideN64 773e9538
+	 * (gDP.cpp:500-503, "skip tile load if tile coordinates are incorrect",
+	 * FIFA 98).  Al acabar un partido el juego carga de sus framebuffers
+	 * (003D6000, 003AC000, 00382000) tiles con la t NEGATIVA en 10 bits (ult
+	 * ~1022, lrt pequena): alto = lrt - ult + 1 salia negativo, 4294966280 en
+	 * u32.  MEDIDO (logs (1), sonda retirada): 8 cargas de ~4700 filas hasta el
+	 * final de la RDRAM, que llenaban la TMEM de basura.  No eran las letras
+	 * de la repeticion (esas: hack_fbImagenPropia). */
+	if (gDP.loadTile->lrs < gDP.loadTile->uls || gDP.loadTile->lrt < gDP.loadTile->ult)
+		return;
+
 	if (gDP.loadTile->line == 0)
 		return;
 
@@ -1231,7 +1384,7 @@ void gDPLoadTile( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
 	address = gDP.textureImage.address + gDP.loadTile->ult * gDP.textureImage.bpl + (gDP.loadTile->uls << gDP.textureImage.size >> 1);
 	dest = &TMEM[gDP.loadTile->tmem];
 	bpl = line << 3;
-	height = gDP.loadTile->lrt - gDP.loadTile->ult + 1;
+	height = (gDP.loadTile->lrt - gDP.loadTile->ult + 1) & 0x03FF;	// [Xbox360] GLideN64 gDP.cpp:506
 	src = &RDRAM[address];
 
 	// Record what this load actually put at this TMEM address
@@ -1272,13 +1425,21 @@ void gDPLoadTile( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
 		return;
 
 	/* [Xbox360] La TMEM se envuelve (ver _gDPCopiaTMEMEnvuelta); solo el rango
-	 * de RDRAM descarta la carga. */
+	 * de RDRAM descarta la carga.
+	 *
+	 * ★★ [Mario Tennis, cuelgue en el segundo partido, 2026-10-25] EL RANGO
+	 * FILA A FILA, COMO GLideN64 (gDP.cpp:568-583).  Aqui se comprobaba
+	 * `address + height * bpl`, con `bpl` = los bytes que se COPIAN por fila,
+	 * pero el origen avanza por la fila de la IMAGEN (gDP.textureImage.bpl):
+	 * con una imagen mas ancha que el tile la ultima fila cae mucho mas alla de
+	 * lo comprobado.  MEDIDO (logs.txt + Salvia.map): memcpy leyendo RDRAM +
+	 * 0x80FD1A, 64 KB pasado el final; el hilo de la lista atrapo la excepcion,
+	 * la lista se quedo sin DP y el juego esperandolo para siempre (imagen
+	 * congelada, la musica seguia).  Ahora: fuera solo si la primera fila ya
+	 * empieza fuera; las filas se cortan al llegar al final y la ultima se
+	 * copia a medias. */
 	const BOOL envuelve = (((gDP.loadTile->tmem << 3) + bpl * height) > 4096) ? TRUE : FALSE;
-	if (((address + height * bpl) > RDRAMSize)
-#ifndef _BIG_ENDIAN
-		|| envuelve // Stay within TMEM
-#endif // _BIG_ENDIAN
-		)
+	if (address >= RDRAMSize)
 	{
 #ifdef DEBUG
 		DebugMsg( DEBUG_HIGH | DEBUG_ERROR | DEBUG_TEXTURE, "// Attempting to load texture tile out of range\n" );
@@ -1288,31 +1449,37 @@ void gDPLoadTile( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
 		return;
 	}
 
+	/* La fila que empieza en `fila` y sus bytes dentro de la RDRAM (ver arriba). */
+	u32 fila = address;
 	if (!envuelve)
 	{
-		for (y = 0; y < height; y++)
+		for (y = 0; y < height && fila < RDRAMSize; y++)
 		{
+			const u32 n = (fila + bpl > RDRAMSize) ? (RDRAMSize - fila) : bpl;
 #ifndef _BIG_ENDIAN
-			UnswapCopy( src, dest, bpl );
+			UnswapCopy( src, dest, n );
 #else // !_BIG_ENDIAN
-			memcpy( dest, src, bpl );
+			memcpy( dest, src, n );
 #endif // _BIG_ENDIAN
 			if (y & 1) Interleave( dest, line );
 
 			src += gDP.textureImage.bpl;
+			fila += gDP.textureImage.bpl;
 	 		dest += line;
 		}
 	}
 	else
 	{
 		u32 tq = gDP.loadTile->tmem;
-		for (y = 0; y < height; y++)
+		for (y = 0; y < height && fila < RDRAMSize; y++)
 		{
-			_gDPCopiaTMEMEnvuelta( tq, src, bpl );
+			const u32 n = (fila + bpl > RDRAMSize) ? (RDRAMSize - fila) : bpl;
+			_gDPCopiaTMEMEnvuelta( tq, src, n );
 			if (y & 1)
 				_gDPInterleaveEnvuelto( tq, line, (gDP.loadTile->size == G_IM_SIZ_32b) ? TRUE : FALSE );
 
 			src += gDP.textureImage.bpl;
+			fila += gDP.textureImage.bpl;
 			tq += line;
 		}
 	}
@@ -1389,26 +1556,24 @@ void gDPLoadBlock( u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt )
 
 	/* [Xbox360] La TMEM se envuelve (ver _gDPCopiaTMEMEnvuelta). */
 	const BOOL envuelve = (((gDP.loadTile->tmem << 3) + bytes) > 4096) ? TRUE : FALSE;
-#ifndef _BIG_ENDIAN
-	if (envuelve)
-		return;
-#endif // _BIG_ENDIAN
 
 	gDP.loadInfo[gDP.loadTile->tmem & 0x1FF].texAddress = address;
 
 	u64* src = (u64*)&RDRAM[address];
 	u64* dest = &TMEM[gDP.loadTile->tmem];
 
-#ifndef _BIG_ENDIAN
-	UnswapCopy( src, dest, bytes );
-#else // !_BIG_ENDIAN
 	if (!envuelve)
+	{
+#ifndef _BIG_ENDIAN
+		UnswapCopy( src, dest, bytes );
+#else // !_BIG_ENDIAN
 		memcpy( dest, src, bytes );
+#endif // _BIG_ENDIAN
+	}
 	else
 	{
 		_gDPCopiaTMEMEnvuelta( gDP.loadTile->tmem, (const u8*)src, bytes );
 	}
-#endif // _BIG_ENDIAN
 
 	if (dxt != 0)
 	{
@@ -1548,7 +1713,6 @@ void gDPBufferChanged( f32 maxY )
 		DepthCopy_NoteDepthImageWritten();
 
 	gDP.colorImage.changed = TRUE;
-	gDP.colorImage.height = MAX( gDP.colorImage.height, (u32)maxY );
 	/* [Xbox360] ★★ [Worms Armageddon, a los ~3,5 min en la misma pantalla:
 	 * corrupciones y 13 img/s, logs (5) 2026-10-24] EL ALTO SE ACOTA AL
 	 * SCISSOR, como GLideN64 (FrameBufferList::setBufferChanged,
@@ -1564,9 +1728,28 @@ void gDPBufferChanged( f32 maxY )
 	 * [FBALTO] (logs (6), sonda retirada): llegaban maxY = -1, -2, -3, o sea
 	 * alto 4294967295 -> 240 con el scissor en 240.  Con el scissor
 	 * aun sin poner (0 hasta el primer SetScissor, ver OGL_DrawRect) no se
-	 * acota: dejaria el alto a 0. */
-	if (gDP.scissor.lry > 0.0f && gDP.colorImage.height > (u32)gDP.scissor.lry)
-		gDP.colorImage.height = (u32)gDP.scissor.lry;
+	 * acota: dejaria el alto a 0.
+	 *
+	 * ★★ [Zelda OoT, lento tras cerrar el menu de pausa, 2026-10-25] SE
+	 * ACOTA EL DIBUJO, NO EL ALTO ACUMULADO.  Acotar gDP.colorImage.height
+	 * entero (como estaba) ENCOGIA los buffers principales por debajo del alto
+	 * del VI: aqui ese alto empieza en VI.height al poner un color image del
+	 * ancho del VI (gDPSetColorImage) y es lo que recibe SaveBuffer.  GLideN64
+	 * no los encoge nunca: su gDP.colorImage.height empieza en 0, y el alto
+	 * del BUFFER solo crece -- `m_height = max(m_height, min(alto, VI.height))`
+	 * en los principales, que nacen con VI.height (FrameBuffer::init), y
+	 * `max(m_height, alto)` en los auxiliares (FrameBuffer.cpp:664-668) --.
+	 * Aqui gDP.colorImage.height hace de m_height, asi que lo fiel es
+	 * max(alto, min(maxY, scissor)).  MEDIDO: sin ninguna cota Zelda iba bien
+	 * (y Worms no); con esta, la sonda [FBALTO] (logs (18), retirada) salia
+	 * justo ahi -- `003DA800 w=320: alto 240 > scissor 208` -- y el consumidor
+	 * D3D volvio a ~1,5 ms por frame (antes 5,2 de media, picos de 15,7). */
+	{
+		u32 altoDibujo = (u32)maxY;
+		if (gDP.scissor.lry > 0.0f && altoDibujo > (u32)gDP.scissor.lry)
+			altoDibujo = (u32)gDP.scissor.lry;
+		gDP.colorImage.height = MAX( gDP.colorImage.height, altoDibujo );
+	}
 }
 
 void gDPSetScissor( u32 mode, f32 ulx, f32 uly, f32 lrx, f32 lry )
@@ -1651,6 +1834,20 @@ static void _gDPFillRDRAM( s32 ulx, s32 uly, s32 lrx, s32 lry )
 			_gDPWriteRDRAM( start + (u32)(y - uly) * stride, NULL, gDP.fillColor.color, rowBytes );
 
 	FrameBuffer_RestampMarkers( start, start + (u32)(lry - uly - 1) * stride + rowBytes - 1 );
+
+	/* [Xbox360] [Pokemon Stadium] GLideN64 fillRDRAM ->
+	 * m_pCurrent->setBufferClearParams: el relleno queda apuntado en la imagen
+	 * de color (no en el depth image), con ulx/lrx en palabras de 32 bits como
+	 * alli.  FrameBuffer_SaveBuffer lo pasa al buffer si es auxiliar. */
+	if (gDP.colorImage.address != gDP.depthImageAddress)
+	{
+		gDP.colorImage.cleared    = TRUE;
+		gDP.colorImage.clearColor = gDP.fillColor.color;
+		gDP.colorImage.clearUlx   = ulx >> 1;
+		gDP.colorImage.clearUly   = uly;
+		gDP.colorImage.clearLrx   = lrx >> 1;
+		gDP.colorImage.clearLry   = lry;
+	}
 }
 
 /* [Xbox360] ★ La profundidad que escribe un relleno sobre el depth image: el
@@ -1725,6 +1922,20 @@ void gDPFillRectangle( s32 ulx, s32 uly, s32 lrx, s32 lry )
 				 * ancho y no lo sufre. */
 				const BOOL entero = (ulx <= 0 &&
 				                     lrx >= (s32)gDP.colorImage.width) ? TRUE : FALSE;
+#ifdef __GX__
+				/* [Top Gear Hyper-Bike] hack_zAuxAparte: el Z de un AUXILIAR;
+				 * antes de borrarlo, el de la escena a un lado (una vez hasta que
+				 * se reponga en gDPSetColorImage).  Ver s_zAuxGuardado. */
+				if ((config.generalEmulation.hacks & hack_zAuxAparte) != 0 &&
+				    gDP.colorImage.width != VI.width && !s_zAuxGuardado)
+				{
+					if (OGL.numTriangles)
+						OGL_DrawTriangles();
+					OGL_ApplyPendingClears();
+					GXD3D_GuardaZ( GLN64_ZAUX_TAG );
+					s_zAuxGuardado = TRUE;
+				}
+#endif
 				if (entero || gDP.otherMode.cycleType != G_CYC_FILL)
 					OGL_ClearDepthBuffer();
 				else
@@ -1856,7 +2067,32 @@ void gDPFillRectangle( s32 ulx, s32 uly, s32 lrx, s32 lry )
 	                 gDP.depthImageAddress, 3 );
 #endif
 
-	OGL_DrawRect( ulx, uly, lrx, lry, (gDP.otherMode.cycleType == G_CYC_FILL) ? _gDPFillColorActual() : &gDP.blendColor.r );
+	/* [Xbox360] ★ [Command & Conquer, fondos VERDES en los menus, 2026-10-26]
+	 * FUERA DEL MODO FILL EL RECTANGULO VA CON COLOR 0, como GLideN64 desde
+	 * 1c72ef16 (`gDP.rectColor = gDPInfo::Color()`, hoy src/gDP.cpp:944-946):
+	 * un rectangulo del RDP no lleva coeficientes de sombreado, asi que SHADE
+	 * vale 0 y el color lo pone el combinador (PRIM, ENV...).  glN64 le daba el
+	 * BLEND COLOR, que entra por el color de vertice (= SHADE en el combinador).
+	 * Antes, f40ecc7a ("Fixed background in C&C") ya lo ponia a 0 con un
+	 * combinador solo SHADE.  MEDIDO ([FILL-GX], logs (4)): C&C borra a negro y
+	 * luego pinta 0,0-640,240 en 1 ciclo ("rect normal"), con el combinador
+	 * solo SHADE (00FFFFFF:FFFE793C) y blend 80FF80FF, el verde (sonda [RECT0],
+	 * logs (5), retirada).  Mario 64, Conker y Quake II de control: bien. */
+	f32 colorRectCero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	OGL_DrawRect( ulx, uly, lrx, lry, (gDP.otherMode.cycleType == G_CYC_FILL) ? _gDPFillColorActual() : colorRectCero );
+
+	/* [Xbox360] ★ [Pokemon Stadium] UN RELLENO EN MODO FILL SOBRE UN AUXILIAR
+	 * TAMBIEN VA A LA RDRAM, como en la consola (la RDP escribe la RDRAM) y en
+	 * GLideN64 (gDPFillRectangle -> fillRDRAM en todo relleno FILL, recortado al
+	 * scissor).  Hace falta para que el auxiliar quede BORRADO -- sin huella y
+	 * validado por su color (FrameBuffer_IsValid) -- y no se le machaquen sus
+	 * primeras palabras.  Solo auxiliares: los principales siguen con su copia
+	 * de la RDRAM y sus rellenos parciales como estaban. */
+	if (gDP.otherMode.cycleType == G_CYC_FILL && OGL.frameBufferTextures &&
+	    gDP.colorImage.address != gDP.depthImageAddress &&
+	    (config.generalEmulation.hacks & hack_copyFromRDRAM) == 0 &&
+	    FrameBuffer_EsAuxiliar( gDP.colorImage.width, gDP.colorImage.size ))
+		_gDPFillRDRAM( ulx, uly, lrx, lry );
 
 	if (depthBuffer.current) depthBuffer.current->cleared = FALSE;
 	if (gDP.otherMode.cycleType == G_CYC_FILL)
@@ -1933,7 +2169,7 @@ static void _gDPWriteRDRAM( u32 dst, const u8 *src, u32 fill, u32 numBytes )
 			memcpy( &RDRAM[dst], src, numBytes );
 		else
 			for (u32 a = dst; a < end; a++)
-				RDRAM[a] = _gDPFillByte( fill, a );
+				RDRAM[a ^ N64_BYTE_XOR] = _gDPFillByte( fill, a );   /* [Windows] byte N64 */
 		return;
 	}
 
@@ -1946,12 +2182,26 @@ static void _gDPWriteRDRAM( u32 dst, const u8 *src, u32 fill, u32 numBytes )
 	if (src)
 	{
 		const u8 *s = src + head;
+#if defined(_XBOX)
 		for (u32 n = span >> 3; n; --n, s += 8)
 		{
 			f64 quad;
 			memcpy( &quad, s, 8 );
 			wgPipe->F64 = quad;
 		}
+#else
+		/* [Windows, 2026-10-26] En x86 un `double` puede pasar por la pila x87,
+		 * y `fld` convierte los NaN de senal en silenciosos: 8 bytes de RDRAM
+		 * que casualmente lo parezcan saldrian con un bit cambiado.  En PowerPC
+		 * lfd/stfd no tocan los bits.  Aqui van como dos u32, que el anillo
+		 * escribe igual en orden. */
+		for (u32 n = span >> 2; n; --n, s += 4)
+		{
+			u32 palabra;
+			memcpy( &palabra, s, 4 );
+			wgPipe->U32 = palabra;
+		}
+#endif
 	}
 	else
 	{
@@ -1970,9 +2220,9 @@ static void _gDPWriteRDRAM( u32 dst, const u8 *src, u32 fill, u32 numBytes )
 	else
 	{
 		for (u32 a = dst; a < wgStart; a++)
-			RDRAM[a] = _gDPFillByte( fill, a );
+			RDRAM[a ^ N64_BYTE_XOR] = _gDPFillByte( fill, a );   /* [Windows] byte N64 */
 		for (u32 a = wgEnd; a < end; a++)
-			RDRAM[a] = _gDPFillByte( fill, a );
+			RDRAM[a ^ N64_BYTE_XOR] = _gDPFillByte( fill, a );
 	}
 }
 
@@ -2099,7 +2349,7 @@ static void _gDPArtifactEscribe( u32 address, u16 value )
 {
 	if ((address + 1) >= RDRAMSize)
 		return;
-	*(u16*)&RDRAM[address] = value;
+	*(u16*)&RDRAM[address ^ N64_HALF_XOR] = value;   /* [Windows] media palabra N64 */
 }
 
 static u16 _gDPPeekDepth( u16 x, u16 y )
@@ -2316,7 +2566,7 @@ static BOOL _gDPTexrectPaletteMod( f32 lrx, f32 lry )
 	const u16 prim16 = (u16)((prmr << 11) | (prmg << 6) | (prmb << 1) | 1);
 	for (u32 i = 0; i < 16; ++i)
 	{
-		const u16 entrada = *(const u16*)&TMEM[256 + i];
+		const u16 entrada = N64_BE16(*(const u16*)&TMEM[256 + i]);   /* [Windows] TMEM en orden N64 */
 		_gDPArtifactEscribe( gDP.colorImage.address + (i << 1), (entrada & 0x0001) ? prim16 : env16 );
 	}
 	return TRUE;
@@ -2425,7 +2675,7 @@ void gDPTextureRectangle( f32 ulx, f32 uly, f32 lrx, f32 lry, s32 tile, f32 s, f
 		GXColor color;
 		u32 i;
 		for (i = 0; i < 256; i++)
-			alfa[i] = (u8)((*(const u16*)&TMEM[256 + i]) >> 8);
+			alfa[i] = (u8)(N64_BE16(*(const u16*)&TMEM[256 + i]) >> 8);   /* [Windows] TMEM en orden N64 */
 		color.r = GXcastf32u8( gDP.fogColor.r );
 		color.g = GXcastf32u8( gDP.fogColor.g );
 		color.b = GXcastf32u8( gDP.fogColor.b );
@@ -3019,6 +3269,80 @@ static void _gDPCopiaColorARDRAM()
 	GXD3D_PideColorARDRAM( (u16*)&rdramb[dirCI], dirCI, (u16)x, (u16)y, (u16)w, (u16)h,
 	                       (u16)n64w, (u16)n64h );
 }
+
+/* [Xbox360] ★ [Top Gear Hyper-Bike, el suelo con cuadros negros o perdidos y
+ * lineas negras, 2026-10-29] LOS AUXILIARES A LA RDRAM (hack_copyAuxToRDRAM),
+ * como GLideN64 con copyAuxToRDRAM (FrameBufferList::saveBuffer:
+ *
+ *     if (m_pCurrent != nullptr && copyAuxToRDRAM != 0) {
+ *         if (m_pCurrent->isAuxiliary()) {
+ *             FrameBuffer_CopyToRDRAM(m_pCurrent->m_startAddress, true);
+ *             removeBuffer(m_pCurrent->m_startAddress);
+ *         }
+ *     }
+ *
+ * y su FrameBuffer::init, que con la opcion los dibuja a escala 1).  Aqui al
+ * DEJAR el auxiliar (gDPSetColorImage), con el EFB todavia pintado: la copia
+ * SINCRONA del rect (la de Banjo, GXD3D_CopiaColorARDRAMSincrona), reducida a
+ * la resolucion N64, y el buffer fuera de la lista.  Cuando el juego vuelve a
+ * pintar en el, el buffer nace de nuevo desde la RDRAM
+ * (FrameBuffer_GX_CargaNuevoDesdeRDRAM), con la base que puso la CPU; y
+ * cuando lo usa como textura, la carga sale de la RDRAM, como en la consola.
+ *
+ * MEDIDO (sondas [FBQUITA]/[FBHUELLA], logs del 2026-10-29, retiradas): el
+ * juego escribe con la CPU la base de cada cuadro de 32x32 del terreno y
+ * pinta encima con el RDP; como textura de framebuffer la CPU pisaba la
+ * huella y el buffer se quitaba (las cargas salian de una RDRAM sin lo
+ * pintado), la cache desalojaba otros y en los bordes de la textura (72x480
+ * por un cuadro de 32) salian juntas: las lineas negras.  GLideN64 por
+ * defecto falla igual; con la opcion, bien (usuario, mupen64plus-next).
+ * Con [AUXCP] (retirada): 1.200 copias, todas de 32x32 y ninguna fuera de su
+ * cuadro.  Los cuadros de RUIDO que quedaban despues eran otra cosa: el
+ * combinador de dos ciclos (hack_cicloDosCruzado, Combiner.cpp).
+ *
+ * Solo 16 bits (lo que escribe la conversion) y no el depth image.  El alto
+ * es el pintado (gDP.colorImage.height, acotado al scissor). */
+static BOOL _gDPCopiaAuxARDRAM( void )
+{
+	const u32 dir  = gDP.colorImage.address;
+	const u32 n64w = gDP.colorImage.width;
+	u32 n64h = gDP.colorImage.height;
+	u32 bytes = 0;
+	FrameBuffer *buffer;
+
+	if (gDP.colorImage.size != G_IM_SIZ_16b || dir == gDP.depthImageAddress ||
+	    n64w == 0 || n64h == 0 || !FrameBuffer_EsAuxiliar( n64w, gDP.colorImage.size ))
+		return FALSE;
+	// Con foto (Cruis'n), lo escrito no llegaria a la RDRAM real.
+	if (rdramb != RDRAM)
+		return FALSE;
+	// RDRAMSize es una MASCARA (ultima direccion valida), no un tamano.
+	if (dir + n64w * 2 > RDRAMSize + 1)
+		return FALSE;
+	if (dir + n64w * n64h * 2 > RDRAMSize + 1)
+		n64h = (RDRAMSize + 1 - dir) / (n64w * 2);
+
+	{
+		const u32 x = OGL.GXorigX;
+		const u32 y = OGL.GXorigY;
+		const u32 w = (u32)((f32)n64w * OGL.GXscaleX + 0.5f);
+		const u32 h = (u32)((f32)n64h * OGL.GXscaleY + 0.5f);
+		if (w == 0 || h == 0)
+			return FALSE;
+		GXD3D_ColorARDRAMAzulPM( 0 );
+		if (!GXD3D_CopiaColorARDRAMSincrona( (u16*)&rdramb[dir], dir, (u16)x, (u16)y,
+		                                     (u16)w, (u16)h, (u16)n64w, (u16)n64h, &bytes ))
+			bytes = 0;
+	}
+
+	// Fuera de la lista ANTES de reponer marcas: la suya pisaria lo copiado.
+	buffer = FrameBuffer_GetBuffer( dir );
+	if (buffer != NULL)
+		FrameBuffer_Remove( buffer );
+	if (bytes != 0)
+		FrameBuffer_RestampMarkers( dir, dir + bytes - 1 );   // escritura nuestra
+	return TRUE;
+}
 #endif // __GX__
 
 void gDPFullSync()
@@ -3028,6 +3352,17 @@ void gDPFullSync()
 #ifdef __GX__
 	if ((config.generalEmulation.hacks & hack_copyToRDRAM) != 0)
 		_gDPCopiaColorARDRAM();
+
+	/* [Xbox360] [Top Gear Hyper-Bike] hack_copyAuxToRDRAM, la otra mitad de
+	 * GLideN64 (gDPFullSync: `if (copyAuxToRDRAM) { copyAux(); removeAux(); }`):
+	 * el auxiliar que sigue siendo el color image al acabar la lista, a la
+	 * RDRAM ahora, con el EFB todavia suyo, y ya guardado: que el cambio de
+	 * color image no lo vuelva a guardar ni a copiar.  En los logs de Hyper-Bike
+	 * no se dio nunca (sus listas no acaban en un cuadro); se deja por ser lo
+	 * de la referencia. */
+	if ((config.generalEmulation.hacks & hack_copyAuxToRDRAM) != 0 &&
+	    gDP.colorImage.changed && _gDPCopiaAuxARDRAM())
+		gDP.colorImage.changed = FALSE;
 #endif // __GX__
 
 	if (gDP.m_subscreen &&

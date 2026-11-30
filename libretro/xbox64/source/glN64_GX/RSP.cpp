@@ -351,6 +351,16 @@ void RSP_ProcessDList()
 		/* [Xbox360] [Conker] Como GLideN64 (RSP.cpp:151): la luz avanzada de
 		 * F3DCBFD dura lo que la display list que la encendio. */
 		gSP.cbfd.advancedLighting = FALSE;
+		/* [Xbox360] El modo de geometria, como GLideN64 (RSP.cpp:141,
+		 * 3d74542d).  Ver gSPReiniciaGeometria. */
+		gSPReiniciaGeometria();
+		/* [Xbox360] [Chopper Attack] Y los vectores del lookat vuelven a (0,1,0)
+		 * y (1,0,0), como GLideN64 430798dd ("Fixes Super Mario 64 water bomb
+		 * texture has wrong orientation with HLE #2899").  Su lookatEnable no
+		 * esta en esa estructura y no se toca; aqui tampoco. */
+		memset( gSP.lookat.xyz, 0, sizeof( gSP.lookat.xyz ) );
+		gSP.lookat.xyz[0][1] = 1.0f;
+		gSP.lookat.xyz[1][0] = 1.0f;
 
 		/* [Xbox360] ★ [Virtual Pool 64, bolas y fondo "con zoom" segun la camara]
 		 * La perspectiva de textura SI se reinicia en cada lista, como GLideN64
@@ -537,8 +547,15 @@ static void _RSP_SetGameHacks()
 
 	if (HEADER != NULL)
 	{
+		/* [Windows] En little-endian la cabecera llega en el orden de la ROM
+		 * (palabras del anfitrion), como en mupen64: GLideN64 lee aqui
+		 * HEADER[(32 + i) ^ 3].  Ver rom_gc.c, rom_cabecera_a_struct. */
 		for (int i = 0; i < 20; i++)
+#ifdef _BIG_ENDIAN
 			RSP.romname[i] = (char)HEADER[32 + i];
+#else
+			RSP.romname[i] = (char)HEADER[(32 + i) ^ 3];
+#endif
 		RSP.romname[20] = 0;
 
 		// Remove all trailing spaces.
@@ -582,6 +599,22 @@ static void _RSP_SetGameHacks()
 		config.generalEmulation.hacks |= hack_rectDepthBufferCopyPD; // TODO check if this works here
 	else if (strstr( RSP.romname, "GOLDENEYE" ) != NULL)
 		config.generalEmulation.hacks |= hack_clearAloneDepthBuffer;
+	/* [Xbox360] [StarCraft 64, tiras fuera de sitio al empezar una mision con
+	 * el framebuffer, 2026-10-26] Como GLideN64 751fe2b3.  Ver
+	 * _gDPCheckForFrameBufferTextureCuerpo. */
+	else if (strstr( RSP.romname, "STARCRAFT 64" ) != NULL)
+		config.generalEmulation.hacks |= hack_StarCraftBackgrounds;
+	/* [Xbox360] [Top Gear Rally, el polvo de las ruedas, 2026-10-26] NO es de
+	 * GLideN64: imita lo que se ve en angrylion.  Ver OGL_DrawTexturedRect. */
+	else if (strstr( RSP.romname, "TOP GEAR RALLY" ) != NULL &&
+	         strstr( RSP.romname, "TOP GEAR RALLY 2" ) == NULL)
+		config.generalEmulation.hacks |= hack_alfaAleatoria;
+	/* [Xbox360] [Bottom of the 9th, intro en negro, 2026-10-26] Como GLideN64
+	 * 74c0980d.  Ver OGL_DrawTexturedRect.  Y la cara del jugador, que lee su
+	 * auxiliar 3 filas mas alla de lo pintado (hack_fbAuxFilasDeMas, NO es de
+	 * GLideN64; ver _gDPCheckForFrameBufferTextureCuerpo). */
+	else if (strstr( RSP.romname, "Bottom of the 9th" ) != NULL)
+		config.generalEmulation.hacks |= hack_texrectShadeAlpha | hack_fbAuxFilasDeMas;
 	else if (strstr( RSP.romname, "CONKER BFD" ) != NULL ||
 	         strstr( RSP.romname, "MarioTennis" ) != NULL)
 	{
@@ -591,6 +624,13 @@ static void _RSP_SetGameHacks()
 		 * (GraphicsDrawer::_setSpecialTexrect).  Ver gDPTextureRectangle. */
 		if (strstr( RSP.romname, "CONKER BFD" ) != NULL)
 			config.generalEmulation.hacks |= hack_texrectCopyToItself;
+		/* [Xbox360] [Mario Tennis, letras de la repeticion, 2026-10-25] El
+		 * panel de la repeticion se sirve del framebuffer aunque la CPU haya
+		 * escrito en su RDRAM.  NO es de GLideN64.  Ver
+		 * _gDPCheckForFrameBufferTextureCuerpo (gDP.cpp).  Y la mascara de la
+		 * estela en su propio render target: ver FrameBuffer_EntraMascara. */
+		if (strstr( RSP.romname, "MarioTennis" ) != NULL)
+			config.generalEmulation.hacks |= hack_fbImagenPropia | hack_ziComoColor;
 	}
 	/* [Xbox360] [Zelda MM, Lente de la Verdad] Y hack_zeldaMMLente: la copia del
 	 * Z por los rectangulos de fondo de S2DEX de GLideN64 5347689b, que alli va
@@ -668,6 +708,16 @@ static void _RSP_SetGameHacks()
 	 * necesite. */
 	else if (strstr( nombreIni, "HEXEN" ) != NULL)
 		config.generalEmulation.hacks |= hack_copyToRDRAM;
+	/* [Xbox360] [Micro Machines 64 Turbo, el tapete del billar que se oscurece
+	 * y el fondo de los menus en un color liso, 2026-10-26] La copia del color a
+	 * la RDRAM, que GLideN64 hace POR DEFECTO (Config.cpp: copyToRDRAM =
+	 * ctSync/ctDoubleBuffer; su ini no tiene entrada para este juego).  El juego
+	 * carga texturas desde su propio framebuffer (tex 4D558A87 desde 003DA800,
+	 * volcados de logs (19)) y en angrylion los menus llevan de fondo el
+	 * escenario: lee de la RDRAM lo que pinto.  La de 1-3 frames tarde; si no
+	 * basta, la sincrona (hack_copyToRDRAMSync, como Banjo). */
+	else if (strstr( nombreIni, "MICROMACHINES64TURBO" ) != NULL)
+		config.generalEmulation.hacks |= hack_copyToRDRAM;
 	/* [Xbox360] ★ [1080 Snowboarding, 2026-10-22] GLideN64 d4dce42e/d4692426:
 	 * [1080%20SNOWBOARDING] copyToRDRAM=1 y copyDepthToRDRAM=1, "essential for
 	 * correct work" (hoy sin entrada: son los valores por defecto de GLideN64).
@@ -699,6 +749,22 @@ static void _RSP_SetGameHacks()
 	 * se activaria (ver la nota de arriba). */
 	else if (strstr( nombreIni, "EXCITEBIKE" ) != NULL)
 		config.generalEmulation.hacks |= hack_copyDepthToRDRAM;
+	/* [Xbox360] ★ [Top Gear Hyper-Bike, el suelo con cuadros negros o perdidos
+	 * y lineas negras, 2026-10-29] GLideN64 copyAuxToRDRAM ("Copy auxiliary
+	 * color buffers to N64 memory", apagado por defecto).  El juego escribe
+	 * con la CPU la base de cada cuadro de terreno de 32x32 en la RDRAM, pinta
+	 * encima con el RDP (color image de 32 de ancho) y lo usa como textura:
+	 * como textura de framebuffer se perdian (la CPU pisa la huella al
+	 * reescribirlos, [FBHUELLA]) y dejaban juntas.  GLideN64 por defecto falla
+	 * igual; con esa opcion sale bien (comprobado por el usuario en
+	 * mupen64plus-next).  Nombre interno "Top Gear Hyper Bike".  Ver
+	 * _gDPCopiaAuxARDRAM (gDP.cpp). */
+	/* ★ [Top Gear Hyper-Bike, cuadros de ruido] hack_cicloDosCruzado: ver
+	 * Combiner_Compile (Combiner.cpp).
+	 * ★ [Top Gear Hyper-Bike, objetos a traves de las montanas, la moto encima
+	 * del piloto] hack_zAuxAparte: ver gDPFillRectangle (gDP.cpp). */
+	else if (strstr( nombreIni, "TOP GEAR HYPER BIKE" ) != NULL)
+		config.generalEmulation.hacks |= hack_copyAuxToRDRAM | hack_cicloDosCruzado | hack_zAuxAparte;
 	/* [Xbox360] [Paper Mario / Mario Story] GLideN64.custom.ini [PAPER%20MARIO]
 	 * y [MARIO%20STORY]: copyToRDRAM=1 (0ad54a88).  Y lo que GLideN64 pone en
 	 * su RSP.cpp para los mismos nombres y que solo actua sobre esa copia:
@@ -747,14 +813,21 @@ static void _RSP_SetGameHacks()
 	 * temporal: Donkey Kong 64 se llama "DONKEY KONG 64".  Desde Wii64
 	 * 443f68b tiene su propia entrada (hack_copyDepthToRDRAM). */
 
+	/* [Xbox360] ★ [2026-10-30] Los de ESTE juego, y encima los que el usuario
+	 * fuerza desde las core options de la categoria "GL" (xenon/gln64_hacks.h).
+	 * Despues de esta linea `config.generalEmulation.hacks` ya es el valor
+	 * efectivo. */
+	const u32 hacksJuego = config.generalEmulation.hacks;
+	Config_HacksDelJuego( hacksJuego );
+
 	/* [Xbox360] Una linea por carga: el nombre interno y los arreglos por
 	 * juego que han quedado puestos.  Sin ella, que una entrada no case solo
 	 * se ve por sus efectos (Banjo, log 2). */
 #if XBOX64_TRAZAS
 	{
-		char l[96];
-		sprintf( l, "[GLN64] rom interna=\"%s\" hacks=%08X",
-		         RSP.romname, (unsigned)config.generalEmulation.hacks );
+		char l[128];
+		sprintf( l, "[GLN64] rom interna=\"%s\" hacks=%08X (del juego %08X)",
+		         RSP.romname, (unsigned)config.generalEmulation.hacks, (unsigned)hacksJuego );
 		DebugOutputString( l );
 	}
 #endif
@@ -812,6 +885,13 @@ void RSP_Init()
 	 * Force Gemini de control. */
 	gSP.texture.scales = 1.0f;
 	gSP.texture.scalet = 1.0f;
+	/* [Xbox360] [Chopper Attack] EL LOOKAT EMPIEZA ACTIVO, con (0,1,0) y
+	 * (1,0,0), como GLideN64 bd49fff7 ("Fixed G_TEXTURE_GEN doesn't work
+	 * correctly (HLE) #1232", hoy RSP_SetDefaultState).  Con el memset quedaba
+	 * desactivado y a cero.  Ver el texgen de gSPProcessVertex. */
+	gSP.lookat.xyz[0][1] = 1.0f;
+	gSP.lookat.xyz[1][0] = 1.0f;
+	gSP.lookat.enable = TRUE;
 	gDP.otherMode._u64 = 0;
 	gDP.m_subscreen = false;
 	gDP.m_fbCopyPending = 0;

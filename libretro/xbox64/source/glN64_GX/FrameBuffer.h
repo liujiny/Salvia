@@ -38,6 +38,13 @@ struct FrameBuffer
 	// FrameBuffer_ActivateBufferTexture().
 	u32 loadType;
 	u32 loadUls, loadUlt;
+	// [Xbox360] [Pokemon Stadium] GLideN64's m_cleared / m_clearParams, only for
+	// AUXILIARY buffers: cleared by a fill written to RDRAM, so no fingerprint is
+	// stamped over its start and validity is "the fill color is still there". See
+	// FrameBuffer_IsValid().
+	BOOL cleared;
+	u32 clearColor;
+	s32 clearUlx, clearUly, clearLrx, clearLry;
 };
 
 struct FrameBufferInfo
@@ -55,6 +62,11 @@ void FrameBuffer_SaveBuffer( u32 address, u16 size, u16 width, u16 height );
 void FrameBuffer_RenderBuffer( u32 address );
 void FrameBuffer_RestoreBuffer( u32 address, u16 size, u16 width );
 #ifdef __GX__
+// [Xbox360] hack_ziComoColor (Mario Tennis): el depth image como color se pinta
+// en su propio render target.  Entra devuelve TRUE si se cambio a el; Sale,
+// TRUE si estaba en el (y vuelve al EFB).
+BOOL FrameBuffer_EntraMascara( u32 address, u16 size, u16 width );
+BOOL FrameBuffer_SaleMascara();
 // [Xbox360] GLideN64 8b359761: un buffer nuevo empieza con su RDRAM.
 void FrameBuffer_GX_CargaNuevoDesdeRDRAM();
 // [Xbox360] [Paper Mario] La misma carga, APLAZADA al primer dibujo: la hace
@@ -83,6 +95,9 @@ extern u32 FB_frame;
 // Restamp any buffer starting in [start,end] after deliberately rewriting RDRAM
 // underneath it (upstream does the same after copyWhiteToRDRAM()).
 void FrameBuffer_RestampMarkers( u32 start, u32 end );
+// [Xbox360] [Pokemon Stadium] TRUE if a colour image of this width and texel size
+// would be an AUXILIARY buffer (same rule as the buffers themselves).
+BOOL FrameBuffer_EsAuxiliar( u32 width, u32 size );
 // TRUE while this texture's buffer is being scanned out or rendered into. The
 // texture cache asks before its eviction of last resort takes a frame buffer.
 BOOL FrameBuffer_IsTextureLive( const CachedTexture *texture );

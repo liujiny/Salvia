@@ -7,6 +7,8 @@
 #include <io/dirutil.h>
 #include <io/fileio.h>
 #include <video/shaderpreset.h>
+#include <audio/sc55synth.h>
+#include <audio/mt32synth.h>
 
 #include <libretro/libretro.h>
 
@@ -22,8 +24,14 @@ extern "C"{
 
 cfg::t_cfg_props CfgLoader::configMain [cfg::MAIN_CFG_MAX];
 std::string CfgLoader::appliedFileParmsCore;
+std::string CfgLoader::appliedFileJoystick;
+
+const std::string CfgLoader::CONFIGFILE = "salvia.cfg";
 
 CfgLoader::CfgLoader(){
+	sc55ListIndex = -1;
+	mt32ListIndex = -1;
+	cm32lListIndex = -1;
 	emuCfgPos = 0;
 	idxRegion = 0;
 	idxIdioma = 0;
@@ -201,8 +209,11 @@ void CfgLoader::initMainConfig(){
 	configMain[cfg::apikeytgdb].desc = "#Api key for thegamesdb";
 
 	configMain[cfg::mainLang] = cfg::t_cfg_props("mainLang", "");
-	configMain[cfg::mainLang].desc = "#mainLang: Main system lang. If not specified on xbox 360, it will try to find the configured"
-									 "\n#from the console with some of this values: es, en, fr, de, it (although only 'es' and 'en' are actually supported)";
+	configMain[cfg::mainLang].desc = "#mainLang: Menu language. Supported values: en, es, de, fr, it, pt, pl, ru, sv, tr, no, nl,"
+									 "\n#ja (Japanese), kr (Korean), tw (Traditional Chinese) and zh (Simplified Chinese)."
+									 "\n#If empty, on xbox 360 the console language is used, and English if it is not supported. On Windows, English."
+									 "\n#Chinese, Japanese and Korean texts need the fonts in assets\\fonts (NotoSansJP/KR/TC/SC-Regular.ttf),"
+									 "\n#chosen by this language (Japanese for any other language).";
 
 	configMain[cfg::scrapRegion] = cfg::t_cfg_props("scrapRegion", "eu");
 	configMain[cfg::scrapRegion].desc = "#Region for the artwork scraper";
@@ -255,8 +266,15 @@ void CfgLoader::initMainConfig(){
 
 	configMain[cfg::lightgunThickness] = cfg::t_cfg_props("lightgunThickness", (int)1);
 	configMain[cfg::lightgunThickness].desc = "#Set the thickness of the lightgun crosshair";
+
+	configMain[cfg::refresh50Hz] = cfg::t_cfg_props("refresh50Hz", (int)REFRESH50_AUTO);
+	configMain[cfg::refresh50Hz].desc = "#Xbox 360 only. Switch the display to 50 Hz while a PAL game (49-51 fps) is running"
+										"\n#REFRESH50_NO        0  never"
+										"\n#REFRESH50_AUTO      1  only if the console settings say the display supports 50 Hz"
+										"\n#REFRESH50_CONFIRM   2  always, and keep it only if confirmed with A within 10 seconds";
 	
-	
+	configMain[cfg::smoothFonts] = cfg::t_cfg_props("smoothFonts", (bool) true);
+	configMain[cfg::smoothFonts].desc = "#Set the font smoothing and menu's transparencies";
 
 	struct retro_system_info info;
 	memset(&info, 0, sizeof(info));
@@ -331,9 +349,10 @@ void CfgLoader::loadMainConfig(){
 		vector<std::string> emulators = Constant::splitChar(emulist, ' ');
 
 		for (std::size_t i=0; i < emulators.size(); i++){
-			loadEmuConfig(emulators.at(i));
-		}
-		if (isDebug()) cout << endl;         
+			std::string emuname = emulators.at(i);
+			if (!Constant::Trim(emuname).empty())
+				loadEmuConfig(emuname);
+		}   
 	}
 
 	//Adding always the configuration options
@@ -407,20 +426,54 @@ void CfgLoader::checkSystemLang(){
 
 		std::string langXbox;
 		switch (dwLanguage) {
-			case XC_LANGUAGE_SPANISH:
-				langXbox = "es";
-				break;
 			case XC_LANGUAGE_ENGLISH:
 				langXbox = DEFAULT_LANG;
 				break;
-			case XC_LANGUAGE_FRENCH:
-				langXbox = "fr";
+			case XC_LANGUAGE_JAPANESE:
+				langXbox = "ja";
 				break;
 			case XC_LANGUAGE_GERMAN:
 				langXbox = "de";
 				break;
+			case XC_LANGUAGE_FRENCH:
+				langXbox = "fr";
+				break;
+			case XC_LANGUAGE_SPANISH:
+				langXbox = "es";
+				break;
 			case XC_LANGUAGE_ITALIAN:
 				langXbox = "it";
+				break;
+			case XC_LANGUAGE_KOREAN:
+				langXbox = "kr";
+				break;
+			case XC_LANGUAGE_TCHINESE:
+				langXbox = "tw";   // chino tradicional (ScreenScraper: tw)
+				break;
+			case XC_LANGUAGE_PORTUGUESE:
+				langXbox = "pt";
+				break;
+			case XC_LANGUAGE_POLISH:
+				langXbox = "pl";
+				break;
+			case XC_LANGUAGE_RUSSIAN:
+				langXbox = "ru";
+				break;
+			case XC_LANGUAGE_SWEDISH:
+				langXbox = "sv";
+				break;
+			case XC_LANGUAGE_TURKISH:
+				langXbox = "tr";
+				break;
+			case XC_LANGUAGE_BNORWEGIAN:
+				langXbox = "no";
+				break;
+			case XC_LANGUAGE_DUTCH:
+				langXbox = "nl";
+				break;
+			case XC_LANGUAGE_SCHINESE_DEPRECATED:   // 0x0A, consolas anteriores a 2012
+			case XC_LANGUAGE_SCHINESE:
+				langXbox = "zh";   // chino simplificado
 				break;
 			default:
 				// Idioma por defecto si no coincide
@@ -435,7 +488,7 @@ void CfgLoader::checkSystemLang(){
 
 	bool fileFound = LanguageManager::instance()->loadLanguage(Constant::getAppDir() + "\\assets\\i18n\\" + mainLang + ".ini");
 	if (!fileFound){
-		LOG_DEBUG("Language %s not found", mainLang);
+		LOG_DEBUG("Language %s not found", mainLang.c_str());
 		mainLang = DEFAULT_LANG;
 		fileFound = LanguageManager::instance()->loadLanguage(Constant::getAppDir() + "\\assets\\i18n\\" + mainLang + ".ini");
 		if (!fileFound){
@@ -477,6 +530,9 @@ void CfgLoader::parsearIdiomas(const char* xmlData, const std::string& isoCode,
         // Obtenemos los valores. child_value() devuelve "" si no lo encuentra.
         const char* nomcourt = langue.child_value("nomcourt");
         const char* desc = langue.child_value(nombreNodo.c_str());
+        // Sin descripcion en el idioma del menu (los XML solo traen fr, de, en, es,
+        // it y pt): se usa la inglesa.
+        if (desc[0] == '\0') desc = langue.child_value("nom_en");
 		const int id = Constant::strToTipo<int>(langue.child_value("id"));
 
         idioma.push_back(FieldIdDesc(id, nomcourt, desc));
@@ -510,6 +566,9 @@ void CfgLoader::parsearRegiones(const char* xmlData, const std::string& isoCode,
         // Obtenemos los valores. child_value() devuelve "" si no lo encuentra.
         const char* nomcourt = langue.child_value("nomcourt");
         const char* desc = langue.child_value(nombreNodo.c_str());
+        // Sin descripcion en el idioma del menu (los XML solo traen fr, de, en, es,
+        // it y pt): se usa la inglesa.
+        if (desc[0] == '\0') desc = langue.child_value("nom_en");
 		const int id = Constant::strToTipo<int>(langue.child_value("id"));
 
         region.push_back(FieldIdDesc(id, nomcourt, desc));
@@ -851,6 +910,25 @@ void CfgLoader::loadCoreParams(){
 	}
 #endif
 	applyCoreParamsFile(getCoreCfgPath());
+
+	// We do this only one time at the core initialization. It was previously in the emulator loop like 
+	// the aspect ratio or filters options, which have specific hotkeys attached and menu options. I found that at that level,
+	// it can be a bit confusing for the user to select the synchronization mode in combination with the core overrides.
+
+	// Valor inicial; se vuelve a resolver al lanzar cada juego (launchGame).
+	current_video_settings.sync_type = effectiveSyncType();
+}
+
+int CfgLoader::effectiveSyncType(){
+	// Overriding the video synchronization mode if the core has specified something greater than 0. 
+	// 0 is actually -1 in the cfg file which represents "Auto"
+	const int coreOverrideSync = emulators.empty() ? 0 : getCfgEmu()->syncMode;
+	// The salvia config starts in 0
+	const int salviaSync = configMain[cfg::syncMode].valueInt;
+	// if the auto mode is selected, choose the salvia configured value. If not, the core overrides
+	if (coreOverrideSync > 0 && coreOverrideSync - 1 < TOTAL_VIDEO_SYNC)
+		return coreOverrideSync - 1;
+	return salviaSync;
 }
 
 // Aplica un fichero de opciones de core (lineas "key=indice", '#'=comentario)
@@ -1062,6 +1140,33 @@ void CfgLoader::findAllSoundfonts(){
 	dir.listFiles(configMain[cfg::libretrosystem].valueStr.c_str(), files, ".sf2", "", true, false);
 	for (unsigned int i = 0; i < files.size(); i++){
 		soundfontFiles.push_back(files[i]->filename);
+	}
+
+	/* Roland SC-55 (Nuked-SC55), si estan sus ROMs en 'system' o en una de sus
+	 * subcarpetas habituales (ver Sc55Synth::findRomSet).  Al final de la lista
+	 * para no mover los indices de los .sf2. */
+	sc55ListIndex = -1;
+	sc55RomDir.clear();
+	bool mk2 = false;
+	if (Sc55Synth::findRomSet(configMain[cfg::libretrosystem].valueStr, sc55RomDir, mk2)){
+		sc55ListIndex = (int)soundfontFiles.size();
+		soundfontFiles.push_back(mk2 ? "Roland SC-55mkII" : "Roland SC-55");
+	}
+
+	/* Roland MT-32 y CM-32L (Munt), igual: su par de ROMs (control + PCM) en
+	 * 'system' o en sus subcarpetas (ver Mt32Synth::findRomSet), detras del
+	 * SC-55. */
+	mt32ListIndex = -1;
+	mt32RomDir.clear();
+	if (Mt32Synth::findRomSet(configMain[cfg::libretrosystem].valueStr, Mt32Synth::MODEL_MT32, mt32RomDir)){
+		mt32ListIndex = (int)soundfontFiles.size();
+		soundfontFiles.push_back("Roland MT-32");
+	}
+	cm32lListIndex = -1;
+	cm32lRomDir.clear();
+	if (Mt32Synth::findRomSet(configMain[cfg::libretrosystem].valueStr, Mt32Synth::MODEL_CM32L, cm32lRomDir)){
+		cm32lListIndex = (int)soundfontFiles.size();
+		soundfontFiles.push_back("Roland CM-32L");
 	}
 }
 
