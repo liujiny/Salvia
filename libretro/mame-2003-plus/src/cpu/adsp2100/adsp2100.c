@@ -16,6 +16,18 @@
 #include "mamedbg.h"
 #include "adsp2100.h"
 #include "../../round4p_profile.h"
+#include "state.h"
+#include "common.h"
+
+/* the sljit build shared by the recompilers decides where adsp2100jit.c runs */
+#include "../../lib/sljit/sljit_mame.h"
+#define ADSP2100_JIT_SUPPORTED	SLJIT_MAME_SUPPORTED
+
+#if defined(__GNUC__)
+#define ADSP_ALWAYS_INLINE	__attribute__((always_inline))
+#else
+#define ADSP_ALWAYS_INLINE
+#endif
 
 
 /*###################################################################################################
