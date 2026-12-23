@@ -645,6 +645,638 @@ int main() {
   }
   printf("EDGE AOT priority seed accepted / wrong opcode, odd and out-of-range rejected PASS\n");
  }
+ {
+  // Shared emit_tail stubs + 16-entry RAS return address stack tests.
+  Sh3SetDrcReadMirror(NULL,0,0,0);
+  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_RAM);
+  Sh3SetDrcRam(NULL,0,0,0);
+  memset(ram,0xff,0x10000);
+  if(Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000)) return 39;
+  if(!Sh3Ppc::shared_tail_pc || !Sh3Ppc::shared_tail_nopc || !Sh3Ppc::shared_rts_tail) return 40;
+  if(Sh3Ppc::shared_tail_pc < Sh3Ppc::code || Sh3Ppc::shared_rts_tail >= Sh3Ppc::code + Sh3Ppc::TRAMPOLINE_WORDS) return 41;
+
+  // 1) Verify shared tail eliminates per-block shadow lookup bloat.
+  {
+   UINT16 *p = (UINT16*)(ram + 0x500);
+   p[0] = 0x000b; // rts
+   p[1] = 0x0009; // nop
+   unsigned before_used = Sh3Ppc::used;
+   Sh3Ppc::Block probe;
+   Sh3Ppc::compile(probe, 0x0c000500, p);
+   if(!probe.entry || (Sh3Ppc::used - before_used) >= 16) return 42;
+   sh3_drc_reset();
+  }
+
+  // Helper lambda-free chained differential check (stops on 0xffff sentinel or icount<=0).
+  unsigned ras_cases = 0;
+  // 2) BSR / BSRF / JSR -> RTS loop in chained mode: verifies RAS push, pop, LinkSite patching.
+  {
+   // Caller at 0x0c000500: loop R4 times calling 0x0c000600 via BSR, BSRF, JSR.
+   // 0x500: bsr 0x600 (disp=(0x600-0x504)/2 = 0x7e -> 0xb07e)
+   // 0x502: add #1, r0 (0x7001)  [delay slot]
+   // 0x504: bsrf r5    (0x0503)  [r5 = 0x600 - 0x508 = 0xf8]
+   // 0x506: add #2, r0 (0x7002)  [delay slot]
+   // 0x508: jsr @r6    (0x460b)  [r6 = 0x0c000600]
+   // 0x50a: add #3, r0 (0x7003)  [delay slot]
+   // 0x50c: dt r4      (0x4410)
+   // 0x50e: bf 0x500   (disp=(0x500-0x512)/2 = -9 = 0xf7 -> 0x8bf7)
+   // 0x510: 0xffff (sentinel)
+   // Callee at 0x0c000600:
+   // 0x600: add #10, r0 (0x700a)
+   // 0x602: rts         (0x000b)
+   // 0x604: add #1, r1  (0x7101) [delay slot]
+   UINT16 *c = (UINT16*)(ram + 0x500);
+   c[0] = 0xb07e; c[1] = 0x7001;
+   c[2] = 0x0503; c[3] = 0x7002;
+   c[4] = 0x460b; c[5] = 0x7003;
+   c[6] = 0x4410; c[7] = 0x8bf7;
+   c[8] = 0xffff;
+   UINT16 *f = (UINT16*)(ram + 0x600);
+   f[0] = 0x700a; f[1] = 0x000b; f[2] = 0x7101;
+   state(1);
+   m_pc = 0x0c000500; m_r[0] = 0; m_r[1] = 0; m_r[4] = 5; m_r[5] = 0xf8; m_r[6] = 0x0c000600;
+   m_sh4_icount = 400;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 2000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 43;
+   if (got.pc != 0x0c000510 || got.r[0] != 5 * (1+2+3+30) || got.r[1] != 15) return 44;
+   // Confirm at least one RAS LinkSite targeting a return address (0x504/0x508/0x50c) got linked.
+   bool linked_ret = false;
+   for (unsigned i = 1; i <= Sh3Ppc::link_site_count; ++i) {
+    UINT32 t = Sh3Ppc::link_sites[i].target_pc;
+    if ((t == 0x0c000504 || t == 0x0c000508 || t == 0x0c00050c) && Sh3Ppc::link_sites[i].dst_sector != 0xFF)
+     linked_ret = true;
+   }
+   if (!linked_ret) return 45;
+   ++ras_cases;
+  }
+
+  // 3) Deep recursion (depth 18 > 16 RAS entries): exercises circular wrap-around and shadow fallback.
+  {
+   sh3_drc_reset();
+   // Recursive function at 0x0c000800:
+   // 0x800: dt r4         (0x4410)
+   // 0x802: bt 0x812      (disp=(0x812-0x806)/2 = 6 -> 0x8906)
+   // 0x804: sts.l pr,@-r15(0x4f22)
+   // 0x806: bsr 0x800     (disp=(0x800-0x80a)/2 = -5 = 0xffb -> 0xbffb)
+   // 0x808: add #1, r0    (0x7001) [delay slot]
+   // 0x80a: lds.l @r15+,pr(0x4f26)
+   // 0x80c: add #2, r1    (0x7102)
+   // 0x80e: rts           (0x000b)
+   // 0x810: nop           (0x0009)
+   // 0x812: rts           (0x000b) [base case]
+   // 0x814: add #100, r0  (0x7064) [delay slot]
+   // Driver at 0x0c000700:
+   // 0x700: bsr 0x800     (disp=(0x800-0x704)/2 = 0x7e -> 0xb07e)
+   // 0x702: nop           (0x0009)
+   // 0x704: add #7, r2    (0x7207)
+   // 0x706: 0xffff
+   UINT16 *d = (UINT16*)(ram + 0x700);
+   d[0] = 0xb07e; d[1] = 0x0009; d[2] = 0x7207; d[3] = 0xffff;
+   UINT16 *r = (UINT16*)(ram + 0x800);
+   r[0] = 0x4410; r[1] = 0x8906; r[2] = 0x4f22; r[3] = 0xbffb;
+   r[4] = 0x7001; r[5] = 0x4f26; r[6] = 0x7102; r[7] = 0x000b;
+   r[8] = 0x0009; r[9] = 0x000b; r[10] = 0x7064;
+   state(1);
+   m_pc = 0x0c000700; m_r[0] = 0; m_r[1] = 0; m_r[2] = 0; m_r[4] = 19; m_r[15] = 0x0c004800;
+   m_sh4_icount = 2000;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 4000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 46;
+   if (got.pc != 0x0c000706 || got.r[0] != 118 || got.r[1] != 36 || got.r[2] != 7) return 47;
+   ++ras_cases;
+  }
+
+  // 4) PR tampering / RAS misprediction fallback.
+  {
+   sh3_drc_reset();
+   // 0x900: bsr 0x920 (disp=(0x920-0x904)/2 = 0xe -> 0xb00e)
+   // 0x902: nop       (0x0009)
+   // 0x904: add #1,r0 (0x7001) [expected return if not tampered]
+   // 0x906: 0xffff
+   // 0x910: add #9,r0 (0x7009) [tampered return target]
+   // 0x912: 0xffff
+   // 0x920: lds r5,pr (0x452a) [overwrite PR with 0x0c000910]
+   // 0x922: rts       (0x000b)
+   // 0x924: nop       (0x0009)
+   UINT16 *p = (UINT16*)(ram + 0x900);
+   p[0] = 0xb00e; p[1] = 0x0009; p[2] = 0x7001; p[3] = 0xffff;
+   p[8] = 0x7009; p[9] = 0xffff;
+   p[16] = 0x452a; p[17] = 0x000b; p[18] = 0x0009;
+   state(1);
+   m_pc = 0x0c000900; m_r[0] = 0; m_r[5] = 0x0c000910; m_sh4_icount = 200;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 500) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 48;
+   if (got.pc != 0x0c000912 || got.r[0] != 9) return 49;
+   ++ras_cases;
+  }
+
+  // 5) Self-modifying code at return target PC: code_stamp must invalidate linked ras_stub.
+  {
+   sh3_drc_reset();
+   // 0xa00: bsr 0xa20 (disp=(0xa20-0xa04)/2 = 0xe -> 0xb00e)
+   // 0xa02: nop       (0x0009)
+   // 0xa04: add #1,r0 (0x7001) -> overwritten on 2nd call to add #7,r0 (0x7007)
+   // 0xa06: dt r4     (0x4410)
+   // 0xa08: bf 0xa00  (disp=(0xa00-0xa0c)/2 = -6 = 0xfa -> 0x8bfa)
+   // 0xa0a: 0xffff
+   // 0xa20: tst r5,r5 (0x2558) -> first call r5=0 (T=1, skip write); second call r5=1 (T=0, write!)
+   // 0xa22: bt 0xa28  (disp=(0xa28-0xa26)/2 = 1 -> 0x8901)
+   // 0xa24: mov.w r7,@r6 (0x2671) [writes 0x7007 to 0x0c000a04!]
+   // 0xa26: nop       (0x0009)
+   // 0xa28: add #1,r5 (0x7501)
+   // 0xa2a: rts       (0x000b)
+   // 0xa2c: nop       (0x0009)
+   UINT16 *p = (UINT16*)(ram + 0xa00);
+   p[0] = 0xb00e; p[1] = 0x0009; p[2] = 0x7001; p[3] = 0x4410; p[4] = 0x8bfa; p[5] = 0xffff;
+   UINT16 *c = (UINT16*)(ram + 0xa20);
+   c[0] = 0x2558; c[1] = 0x8901; c[2] = 0x2671; c[3] = 0x0009; c[4] = 0x7501; c[5] = 0x000b; c[6] = 0x0009;
+   state(1);
+   m_pc = 0x0c000a00; m_r[0] = 0; m_r[4] = 3; m_r[5] = 0; m_r[6] = 0x0c000a04; m_r[7] = 0x7007;
+   m_sh4_icount = 400;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 1000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 50;
+   // Iteration 1: +1, Iteration 2: +7, Iteration 3: +7 -> total 15.
+   if (got.pc != 0x0c000a0a || got.r[0] != 15) return 51;
+   ++ras_cases;
+  }
+
+  // 6) Lifecycle: arena_reuse_sector(0) and sh3_drc_reset() clear ras_state cleanly.
+  {
+   Sh3Ppc::arena_reuse_sector(0);
+   if (Sh3Ppc::ras_state.top != 0) return 52;
+   for (unsigned i = 0; i < Sh3Ppc::RAS_ENTRIES; ++i)
+    if (Sh3Ppc::ras_state.entries[i].pc != 0 || Sh3Ppc::ras_state.entries[i].stub != 0) return 53;
+   sh3_drc_reset();
+   // 7) Short icount budget sweep (1..24) across BSR -> callee -> RTS in chained & non-chained modes.
+   UINT16 *p = (UINT16*)(ram + 0xb00);
+   p[0] = 0xb00e; p[1] = 0x7001; p[2] = 0x7002; p[3] = 0xffff; // bsr 0xb20; add #1,r0; add #2,r0
+   p[16] = 0x7004; p[17] = 0x000b; p[18] = 0x7008;            // add #4,r0; rts; add #8,r0
+   for (int budget = 1; budget <= 24; ++budget) {
+    state(1); m_pc = 0x0c000b00; m_r[0] = 0; m_sh4_icount = budget;
+    Sh3PpcState before = sh3_ppc_state;
+    memcpy(saved, ram, 0x10000);
+    sh3_drc_dispatch_impl<true, false>();
+    Sh3PpcState got = sh3_ppc_state;
+    memcpy(actual, ram, 0x10000);
+    sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+    unsigned wd = 0;
+    while (m_sh4_icount > got.icount && wd++ < 500) step();
+    if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 54;
+    ++ras_cases;
+   }
+  }
+  printf("EDGE shared emit_tail + 16-entry RAS / linking / recursion-18 / PR-tamper / SMC-stamp / budgets PASS cases=%u\n", ras_cases);
+ }
+ {
+  // Verify P0-1 microcode elimination (no mfcr, no andi./andis., no and./or. Rc=1)
+  // and full 256-mask differential coverage for TST #imm / AND #imm + TST / CMP/STR.
+  unsigned mc_cases = 0, mfocrf_seen = 0;
+  for (int direct = 0; direct < 2; ++direct) {
+   Sh3SetDrcReadMirror(NULL,0,0,0);
+   Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_RAM);
+   Sh3SetDrcRam(NULL,0,0,0);
+   if (direct && Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000)) return 55;
+   UINT16 *p = (UINT16*)(ram + 0xc00);
+   // Representative sequence covering TST, CMP/STR, TST/AND #imm (0, contiguous, non-contiguous),
+   // NEGC, DIV1, ADDC, SUBC, CMP/EQ, aligned mem load, BT/BF/ColdLongBranch/short-forward, BSR/RTS.
+   const UINT16 seq[] = {
+    0x2128, // tst r2, r1
+    0x212c, // cmp/str r2, r1
+    0xc800, 0xc801, 0xc83c, 0xc855, 0xc8ff, // tst #imm
+    0xc900, 0xc90f, 0xc93c, 0xc9aa, 0xc9ff, // and #imm
+    0x612a, // negc r2, r1
+    0x3124, // div1 r2, r1
+    0x312e, // addc r2, r1
+    0x312a, // subc r2, r1
+    0x3120, // cmp/eq r2, r1
+    0x6011, 0x6012, // mov.w/mov.l @r1, r0 (tests slow-path alignment when direct==0)
+    0x8901, 0x7001, 0x0009, // short-forward bt +1
+    0x8b02, 0x0009, 0xa003, 0x7002, // cold long branch
+    0xb004, 0x0009, // bsr (emits direct_chain + ras_stub)
+    0xffff
+   };
+   for (unsigned i = 0; i < sizeof(seq)/2; ++i) p[i] = seq[i];
+   Sh3Ppc::Block blk;
+   Sh3Ppc::compile(blk, 0x0c000c00, p);
+   if (!blk.entry) return 56;
+   for (int seg = 0; seg < 2; ++seg) {
+    UINT32 *start_ptr = seg ? Sh3Ppc::last_cold_ptr : Sh3Ppc::last_hot_ptr;
+    unsigned nwords   = seg ? Sh3Ppc::last_cold_words : Sh3Ppc::last_hot_words;
+    for (unsigned wi = 0; wi < nwords; ++wi) {
+     UINT32 insn = start_ptr[wi];
+     UINT32 op6 = insn >> 26;
+     if (op6 == 28u || op6 == 29u) return 57; // forbidden andi. / andis.
+     if ((insn & 0xfc1007feu) == 0x7c000026u) return 58; // forbidden full mfcr (bit 11 == 0)
+     if ((insn & 0xfc0007ffu) == 0x7c000039u) return 59; // forbidden and. (Rc=1)
+     if ((insn & 0xfc0007ffu) == 0x7c000379u) return 60; // forbidden or. (Rc=1)
+     if ((insn & 0xfc1fffffu) == 0x7c180026u) ++mfocrf_seen; // mfocrf rD, 0x80
+    }
+   }
+   ++mc_cases;
+  }
+  if (!mfocrf_seen) return 61;
+
+  // Exhaustive 256-mask differential sweep for TST #imm (0xc8xx) & AND #imm (0xc9xx),
+  // plus edge patterns for TST Rm,Rn (0x2008) & CMP/STR (0x200c).
+  const UINT32 vals[] = {0u, 1u, 0xffu, 0x55555555u, 0xaaaaaaaau, 0x80000000u, 0x12345678u, 0xffffffffu};
+  for (unsigned m = 0; m < 256; ++m) {
+   for (unsigned vi = 0; vi < sizeof(vals)/4; ++vi) {
+    state(1);
+    m_r[0] = vals[vi]; m_sr = (m_sr & ~T) | (vi & 1);
+    UINT16 *p = (UINT16*)(ram + 0x100);
+    p[0] = (UINT16)(0xc800u | m);
+    p[1] = (UINT16)(0xc900u | (m ^ 0x5au));
+    p[2] = 0xffff;
+    check();
+    ++mc_cases;
+   }
+  }
+  for (unsigned i = 0; i < sizeof(vals)/4; ++i) {
+   for (unsigned j = 0; j < sizeof(vals)/4; ++j) {
+    state(1);
+    m_r[1] = vals[i]; m_r[2] = vals[j];
+    UINT16 *p = (UINT16*)(ram + 0x100);
+    p[0] = 0x2128; // tst r2, r1
+    p[1] = 0x212c; // cmp/str r2, r1
+    p[2] = 0xffff;
+    check();
+    ++mc_cases;
+   }
+  }
+  printf("EDGE microcode-free audit (mfocrf=%u, 0 mfcr/andi./and./or.) + 256-mask TST/AND & CMP/STR PASS cases=%u\n", mfocrf_seen, mc_cases);
+ }
+ {
+  // 128 KiB direct-mapped DYN_IC tests: JMP @Rn / BRAF Rn / ROM target / SMC / AOT / invalidation.
+  unsigned dic_cases = 0;
+  Sh3SetDrcReadMirror(NULL,0,0,0);
+  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_RAM);
+  Sh3SetDrcRam(NULL,0,0,0);
+  memset(ram,0xff,0x10000);
+  if (Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000)) return 62;
+  if (((uintptr_t)&Sh3Ppc::dyn_ic[0] & 127u) != 0) return 63;
+
+  // 1) Indirect jump-table ping-pong (JMP @R5 -> BRAF R6 -> loop) in RAM.
+  {
+   // 0x0c000d00: jmp @r5 (0x452b); add #1, r0 (0x7001)
+   // 0x0c000d20: braf r6 (0x0623); add #2, r0 (0x7002) [r6 = 0xd40 - 0xd24 = 0x1c]
+   // 0x0c000d40: dt r4   (0x4410); bf 0xd00 (disp=(0xd00-0xd46)/2 = -35 = 0xdd -> 0x8bdd); 0xffff
+   UINT16 *p0 = (UINT16*)(ram + 0xd00);
+   p0[0] = 0x452b; p0[1] = 0x7001;
+   UINT16 *p1 = (UINT16*)(ram + 0xd20);
+   p1[0] = 0x0623; p1[1] = 0x7002;
+   UINT16 *p2 = (UINT16*)(ram + 0xd40);
+   p2[0] = 0x4410; p2[1] = 0x8bdd; p2[2] = 0xffff;
+   state(1);
+   m_pc = 0x0c000d00; m_r[0] = 0; m_r[4] = 8; m_r[5] = 0x0c000d20; m_r[6] = 0x1c;
+   m_sh4_icount = 400;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 2000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 64;
+   if (got.pc != 0x0c000d44 || got.r[0] != 24) return 65;
+   UINT32 i1 = Sh3Ppc::dyn_ic_index(0x0c000d20);
+   UINT32 i2 = Sh3Ppc::dyn_ic_index(0x0c000d40);
+   if (Sh3Ppc::dyn_ic[i1].pc != 0x0c000d20 || !Sh3Ppc::dyn_ic[i1].entry) return 66;
+   if (Sh3Ppc::dyn_ic[i2].pc != 0x0c000d40 || !Sh3Ppc::dyn_ic[i2].entry) return 67;
+   ++dic_cases;
+  }
+
+  // 2) Cross-block self-modifying code at JMP @R5 target (separate 64B stamp line):
+  // native store in caller marks code_stamp dirty, forcing DYN_IC bail & recompile.
+  {
+   sh3_drc_reset();
+   // Caller at 0x0c000e00 (stamp line 0x38):
+   // 0x0c000e00: tst r8, r8      (0x2888) [iter 1: r8==0 -> T=1, skip write]
+   // 0x0c000e02: bt 0x0c000e06   (0x8900) [disp=0 -> pc+4=0xe06]
+   // 0x0c000e04: mov.w r7, @r6   (0x2671) [writes 0x7009 to 0x0c000e40]
+   // 0x0c000e06: add #1, r8      (0x7801)
+   // 0x0c000e08: jmp @r5         (0x452b)
+   // 0x0c000e0a: nop             (0x0009)
+   // Target at 0x0c000e40 (stamp line 0x39):
+   // 0x0c000e40: add #1, r0      (0x7001) -> overwritten on iter 2 to add #9, r0 (0x7009)
+   // 0x0c000e42: dt r4           (0x4410)
+   // 0x0c000e44: bf 0x0c000e00   (0x8bdc) [disp=(0xe00-0xe48)/2 = -36 = 0xdc]
+   // 0x0c000e46: 0xffff
+   UINT16 *p0 = (UINT16*)(ram + 0xe00);
+   p0[0] = 0x2888; p0[1] = 0x8900; p0[2] = 0x2671; p0[3] = 0x7801; p0[4] = 0x452b; p0[5] = 0x0009;
+   UINT16 *p1 = (UINT16*)(ram + 0xe40);
+   p1[0] = 0x7001; p1[1] = 0x4410; p1[2] = 0x8bdc; p1[3] = 0xffff;
+   state(1);
+   m_pc = 0x0c000e00; m_r[0] = 0; m_r[4] = 4; m_r[5] = 0x0c000e40;
+   m_r[6] = 0x0c000e40; m_r[7] = 0x7009; m_r[8] = 0;
+   m_sh4_icount = 400;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 2000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 68;
+   // Iter 1: +1, Iter 2..4: +9*3 = 27 -> total 28.
+   if (got.pc != 0x0c000e46 || got.r[0] != 28 || got.r[8] != 4) return 69;
+   ++dic_cases;
+  }
+
+  // 3) ROM indirect jump target (separate non-RAM ROM buffer -> stamp_ok == 2 -> &dyn_ic_zero) + sector & map invalidation.
+  {
+   sh3_drc_reset();
+   UINT8 *rom_buf = (UINT8*)calloc(1, 0x10000);
+   memset(rom_buf, 0xff, 0x10000);
+   // 0x00000f00 (MAP_ROM -> backed by rom_buf, MemMapW[0] == NULL, outside ram_window):
+   // 0x00000f00: jmp @r5 (0x452b); nop (0x0009)
+   // 0x00000f20: add #5, r0 (0x7005); dt r4 (0x4410); bf 0xf00 (disp=(0xf00-0xf28)/2 = -20 = 0xec -> 0x8bec); 0xffff
+   Sh3MapMemory(rom_buf, 0x00000000, 0x0000ffff, MAP_ROM);
+   UINT16 *r0 = (UINT16*)(rom_buf + 0xf00);
+   r0[0] = 0x452b; r0[1] = 0x0009;
+   UINT16 *r1 = (UINT16*)(rom_buf + 0xf20);
+   r1[0] = 0x7005; r1[1] = 0x4410; r1[2] = 0x8bec; r1[3] = 0xffff;
+   state(1);
+   m_pc = 0x00000f00; m_r[0] = 0; m_r[4] = 4; m_r[5] = 0x00000f20; m_sh4_icount = 200;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 1000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) { free(rom_buf); return 70; }
+   if (got.pc != 0x00000f26 || got.r[0] != 20) { free(rom_buf); return 71; }
+   UINT32 ir = Sh3Ppc::dyn_ic_index(0x00000f20);
+   UINT32 zaddr = (UINT32)(uintptr_t)&Sh3Ppc::dyn_ic_zero;
+   if (Sh3Ppc::dyn_ic[ir].pc != 0x00000f20 || Sh3Ppc::dyn_ic[ir].stamp_addr1 != zaddr || Sh3Ppc::dyn_ic[ir].stamp_addr2 != zaddr) { free(rom_buf); return 72; }
+
+   // Sector reuse must invalidate sector 0 entries in DYN_IC.
+   Sh3Ppc::arena_reuse_sector(0);
+   if (Sh3Ppc::dyn_ic[ir].pc != 0xFFFFFFFFu) { free(rom_buf); return 73; }
+
+   // AOT precompile must populate DYN_IC directly.
+   sh3_drc_reset();
+   UINT16 *ap = (UINT16*)(ram + 0x1000);
+   ap[0] = 0x2fe6; ap[1] = 0x7001; ap[2] = 0x000b; ap[3] = 0x0009;
+   Sh3DrcPrecompile(0x0c000000, 0x10000);
+   if (Sh3Ppc::dyn_ic[Sh3Ppc::dyn_ic_index(0x0c001000)].pc != 0x0c001000) { free(rom_buf); return 74; }
+
+   // Mapping change outside RAM window must clear DYN_IC cleanly.
+   Sh3MapMemory(ram, 0x00000000, 0x0000ffff, MAP_ROM);
+   free(rom_buf);
+   if (Sh3Ppc::dyn_ic[Sh3Ppc::dyn_ic_index(0x0c001000)].pc != 0xFFFFFFFFu) return 75;
+   ++dic_cases;
+  }
+  printf("EDGE 128KiB DYN_IC / JMP+BRAF / SMC-stamp / ROM-zero / sector-evict / AOT / map-reset PASS cases=%u\n", dic_cases);
+ }
+ {
+  // Enhanced JIT T COPY tests: T_CR0 direct branch, T_COPY (r9) across CR0 clobbers,
+  // T_ZERO/T_ONE folding (CLRT/SETT/DIV0U/TST#0), DT/CMP.PZ, ColdLongBranch & diamond merge.
+  unsigned tc_cases = 0;
+  Sh3SetDrcReadMirror(NULL,0,0,0);
+  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_RAM);
+  Sh3SetDrcRam(NULL,0,0,0);
+  if (Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000)) return 76;
+
+  // 1) T producers (CR0 & non-CR0 & constant) x intervening op (none / ADD / MOV.L memguard)
+  //    x consumer (BT / BF / BT.S / BF.S / ColdLongBranch / short-forward diamond + trailing BT).
+  const UINT16 t_prods[] = {
+   0x3120, 0x3122, 0x3123, 0x3126, 0x3127, // CMP/EQ, HS, GE, HI, GT
+   0x8805, 0x2128, 0xc80f, 0xc855, 0xc800, // CMP/EQ #5, TST, TST #0f/#55/#00
+   0x212c, 0x4111, 0x4115,                 // CMP/STR, CMP/PZ, CMP/PL
+   0x4100, 0x4101, 0x4124, 0x4125,         // SHLL, SHLR, ROTCL, ROTCR
+   0x612a, 0x312e, 0x312a, 0x2127, 0x3124, // NEGC, ADDC, SUBC, DIV0S, DIV1
+   0x0008, 0x0018, 0x0019                  // CLRT, SETT, DIV0U
+  };
+  const UINT16 mid_ops[] = { 0x0009, 0x7301, 0x6452 }; // NOP, ADD #1,R3 (CR0-clean), MOV.L @R5,R4 (CR0-clobber)
+  const UINT16 br_ops[]  = { 0x8904, 0x8b04, 0x8d04, 0x8f04 }; // BT, BF, BT/S, BF/S +4
+  const UINT32 t_vals[]  = { 0u, 1u, 5u, 0x7fffffffu, 0x80000000u, 0xffffffffu, 0x12345678u };
+  for (unsigned pi = 0; pi < sizeof(t_prods)/2; ++pi) {
+   for (unsigned mi = 0; mi < sizeof(mid_ops)/2; ++mi) {
+    for (unsigned bi = 0; bi < sizeof(br_ops)/2; ++bi) {
+     for (unsigned vi = 0; vi < 4; ++vi) {
+      state(1);
+      m_r[0] = t_vals[(pi + vi) % 7];
+      m_r[1] = t_vals[(pi + vi + 1) % 7];
+      m_r[2] = t_vals[(pi + vi + 2) % 7];
+      m_r[5] = 0x0c004000;
+      m_sr = (m_sr & ~T) | (vi & 1);
+      UINT16 *p = (UINT16*)(ram + 0x100);
+      p[0] = t_prods[pi];
+      p[1] = mid_ops[mi];
+      p[2] = 0x0629; // MOVT R6 (verifies MOVT under T_ZERO/T_ONE/T_COPY/T_CR0)
+      p[3] = br_ops[bi];
+      p[4] = 0x7302; // delay slot or fallthrough
+      p[5] = 0x0729; // MOVT R7 after branch fallthrough (verifies inferred T_ZERO/T_ONE)
+      p[6] = 0xffff;
+      p[9] = 0x7309; p[10] = 0xffff; // target at +4 from p[3]
+      check();
+      ++tc_cases;
+     }
+    }
+   }
+  }
+
+  // 2) Short-forward diamond merge must NOT keep stale T after inner body modifies T!
+  for (int t0 = 0; t0 < 2; ++t0) {
+   for (int bf = 0; bf < 2; ++bf) {
+    state(1);
+    m_sr = (m_sr & ~T) | t0;
+    m_r[0] = 0; m_r[1] = 0;
+    UINT16 *p = (UINT16*)(ram + 0x100);
+    // p[0]: BT/BF +2 (skips p[1], p[2], p[3] -> lands at p[4])
+    // p[1]: SETT/CLRT (flips T on not-taken path!)
+    // p[2]: ADD #1, R0
+    // p[3]: NOP
+    // p[4]: BT +2 (consumes merged T!)
+    // p[5]: ADD #10, R1
+    // p[6]: 0xffff
+    p[0] = bf ? 0x8b02 : 0x8902;
+    p[1] = t0 ? 0x0008 : 0x0018;
+    p[2] = 0x7001;
+    p[3] = 0x0009;
+    p[4] = 0x8904;
+    p[5] = 0x710a;
+    p[6] = 0x0229; // MOVT R2
+    p[7] = 0xffff;
+    p[10] = 0x7105;
+    p[11] = 0xffff;
+    check();
+    ++tc_cases;
+   }
+  }
+
+  // 3) ColdLongBranch with T_CR0 & T_COPY & subsequent MOVT/BT on hot path.
+  for (int eq = 0; eq < 2; ++eq) {
+   for (int clobber = 0; clobber < 2; ++clobber) {
+    state(1);
+    m_r[1] = 42; m_r[2] = eq ? 42 : 99; m_r[5] = 0x0c004000; m_r[6] = 10;
+    UINT16 *p = (UINT16*)(ram + 0x100);
+    p[0] = 0x3120; // cmp/eq r2, r1
+    p[1] = clobber ? 0x6452 : 0x0009; // MOV.L @R5,R4 (forces T_COPY) or NOP (T_CR0)
+    p[2] = 0x8902; // bt 0x10a (ColdLongBranch)
+    p[3] = 0x0009; // nop
+    p[4] = 0xa004; // bra 0x114
+    p[5] = 0x76ff; // add #-1, r6 (delay slot)
+    p[6] = 0x0729; // movt r7 (hot taken path: T must be 1)
+    p[7] = 0x7605; // add #5, r6
+    p[8] = 0xffff;
+    p[10] = 0x760a; p[11] = 0xffff;
+    check();
+    ++tc_cases;
+   }
+  }
+
+  // 4) DT + BF self-loop and DT + MOV.L + BF (T_COPY across CR0 clobber).
+  for (int clobber = 0; clobber < 2; ++clobber) {
+   for (int init = 1; init <= 5; ++init) {
+    state(1);
+    m_r[3] = init; m_r[0] = 0; m_r[5] = 0x0c004000;
+    UINT16 *p = (UINT16*)(ram + 0x100);
+    p[0] = 0x7001; // add #1, r0
+    p[1] = 0x4310; // dt r3
+    p[2] = clobber ? 0x6452 : 0x0009;
+    p[3] = 0x8bfb; // bf 0x100 (disp = (0x100 - 0x10a)/2 = -5 = 0xfb)
+    p[4] = 0xffff;
+    m_sh4_icount = 80;
+    check();
+    ++tc_cases;
+   }
+  }
+  printf("EDGE JIT T COPY (T_CR0 / T_COPY r9 / T_ZERO / T_ONE / ColdLongBranch / diamond-merge / DT) PASS cases=%u\n", tc_cases);
+ }
+ {
+  // Level 1 COLD SPLIT: 32 KiB bidirectional sub-window geometry, cold-in-cold
+  // SlowMemStub + BlockExit (ColdLongBranch with memory op), and multi-window rollover.
+  unsigned cs_cases = 0;
+  Sh3SetDrcReadMirror(NULL,0,0,0);
+  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_RAM);
+  Sh3SetDrcRam(NULL,0,0,0);
+  if (Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000)) return 77;
+  sh3_drc_reset();
+
+  // 1) Verify hot/cold physical separation inside the first 32 KiB sub-window.
+  {
+   UINT16 *p = (UINT16*)(ram + 0x100);
+   p[0] = 0x6452; // mov.l @r5, r4 (emits SlowMemStub + BlockExit in cold_buf)
+   p[1] = 0x8902; // bt 0x10a (ColdLongBranch -> emits cold branch in cold_buf)
+   p[2] = 0x6352; // mov.l @r5, r3 (mid_op in cold_buf -> emits cold-to-cold SlowMemStub + guard!)
+   p[3] = 0xa005; // bra 0x114 (pc=0x106+4+5*2=0x114)
+   p[4] = 0x6252; // mov.l @r5, r2 (slot_op in cold_buf -> guarded delay slot in cold_buf!)
+   p[5] = 0x7001; // add #1, r0 (hot taken path)
+   p[6] = 0xffff;
+   p[10] = 0x7009; p[11] = 0xffff; // target 0x114
+   Sh3Ppc::Block blk;
+   Sh3Ppc::compile(blk, 0x0c000100, p);
+   if (!blk.entry || !Sh3Ppc::last_hot_words || !Sh3Ppc::last_cold_words) return 78;
+   unsigned hoff = (unsigned)(Sh3Ppc::last_hot_ptr - Sh3Ppc::code);
+   unsigned coff = (unsigned)(Sh3Ppc::last_cold_ptr - Sh3Ppc::code);
+   if (hoff < Sh3Ppc::win_start || hoff >= coff || coff + Sh3Ppc::last_cold_words > Sh3Ppc::win_end) return 79;
+   if ((coff - hoff) * 4u > 32764u) return 80;
+   // Execute both taken (hot) and not-taken (cold-to-cold SlowMemStub: RAM, unaligned, and handler!)
+   const UINT32 addrs[] = { 0x0c00a000u, 0x0c00a001u, 0x10000400u };
+   for (int t = 0; t < 2; ++t) {
+    for (unsigned ai = 0; ai < 3; ++ai) {
+     state(1);
+     m_pc = 0x0c000100; m_r[0] = 0; m_r[5] = addrs[ai];
+     m_sr = (m_sr & ~T) | t;
+     m_sh4_icount = 40;
+     check();
+     ++cs_cases;
+    }
+   }
+  }
+
+  // 2) Multi-window rollover test: force win_start to roll across >= 2 32 KiB sub-windows
+  //    and verify chained execution + RAS + DYN_IC + guards across window boundaries.
+  {
+   sh3_drc_reset();
+   unsigned initial_win_start = Sh3Ppc::win_start;
+   // Callee at 0x0c000600: add #1, r1; rts; nop
+   UINT16 *callee = (UINT16*)(ram + 0x600);
+   callee[0] = 0x7101; callee[1] = 0x000b; callee[2] = 0x0009;
+   // Fill RAM 0x2000..0x47ff with 320 distinct 32-byte blocks; data lives at 0x0c00a000.
+   const unsigned NBLK = 320;
+   for (unsigned bi = 0; bi < NBLK; ++bi) {
+    UINT32 bpc = 0x0c002000u + bi * 32u;
+    UINT16 *q = (UINT16*)(ram + 0x2000u + bi * 32u);
+    q[0] = 0x6452; // mov.l @r5, r4 (adds SlowMemStub + guard)
+    q[1] = 0x2542; // mov.l r4, @r5 (adds SlowMemStub + CodeWriteCheck + mark_store)
+    q[2] = 0x3440; // cmp/eq r4, r4
+    q[3] = 0x8b02; // bf +2 (conditional exit in cold_buf)
+    q[4] = 0x7001; // add #1, r0
+    q[5] = 0x460b; // jsr @r6 (calls 0x0c000600, emits ras_push + ras_stub in cold_buf)
+    q[6] = 0x0009; // nop
+    if (bi + 1 < NBLK) {
+     // bra next block (bpc + 32): disp = ((bpc+32) - (bpc+14+4))/2 = 14/2 = 7 -> 0xa007
+     q[7] = 0xa007; q[8] = 0x0009;
+    } else {
+     q[7] = 0xffff; q[8] = 0xffff;
+    }
+    Sh3Ppc::Block tmp;
+    Sh3Ppc::compile(tmp, bpc, q);
+    if (!tmp.entry) return 81;
+    Sh3Ppc::Block tmp2;
+    Sh3Ppc::compile(tmp2, bpc + 14u, q + 7);
+    if (!tmp2.entry && bi + 1 < NBLK) return 82;
+   }
+   if (Sh3Ppc::win_start < initial_win_start + Sh3Ppc::WIN_WORDS * 2u) return 83;
+
+   // Execute the entire 320-block cross-window chain (including host 4 KiB page-boundary
+   // delay-slot handoffs, matching sh4.cpp's outer loop) and compare with interpreter!
+   sh3_drc_reset();
+   state(1);
+   m_pc = 0x0c002000u; m_r[0] = 0; m_r[1] = 0; m_r[5] = 0x0c00a000u; m_r[6] = 0x0c000600u;
+   m_sh4_icount = 8000;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   unsigned outer_wd = 0;
+   while (m_sh4_icount > 0 && outer_wd++ < 1000 &&
+          (m_delay || *(UINT16*)(ram + (m_pc & 0xffffu)) != 0xffffu)) {
+    if (m_delay || !sh3_drc_dispatch_impl<true, false>()) step();
+   }
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 25000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 84;
+   if (got.r[0] != NBLK || got.r[1] != NBLK) return 85;
+   if (Sh3Ppc::win_start < initial_win_start + Sh3Ppc::WIN_WORDS * 2u) return 86;
+   ++cs_cases;
+  }
+  printf("EDGE Level 1 COLD SPLIT (32KiB bi-dir windows / cold-in-cold stubs / multi-window rollover) PASS cases=%u\n", cs_cases);
+ }
  Sh3SetDrcRam(NULL,0,0,0);
  printf("PASS %u cases compiled %u fallback %u\n",cases,compiled,fallback);
  Sh3Exit();return 0;

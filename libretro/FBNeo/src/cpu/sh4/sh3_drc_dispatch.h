@@ -238,6 +238,11 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
     for(unsigned l = copy->stamp_first; l <= copy->stamp_last; ++l)
      code_stamp[l & (STAMP_LINES - 1)] = 0;
    }
+#if SALVIA_CV1K_DYN_IC
+   if(copy->stamp_ok) {
+    dyn_ic_populate(copy->pc, copy->entry, copy->sector, copy->stamp_ok, copy->stamp_first, copy->stamp_last);
+   }
+#endif
 #endif
    entry=copy->entry; cycles=copy->cycles; words=copy->words;
    reason=copy->reason; stores=copy->stores;
@@ -415,8 +420,16 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
   }
   if(rebuild) {
    if (b.entry) {
-    if (b.pc != pc) unlink_target_pc(b.pc);
+    if (b.pc != pc) {
+     unlink_target_pc(b.pc);
+#if SALVIA_CV1K_DYN_IC
+     dyn_ic_invalidate_pc(b.pc);
+#endif
+    }
     unlink_target_pc(pc);
+#if SALVIA_CV1K_DYN_IC
+    dyn_ic_invalidate_pc(pc);
+#endif
    }
    compile(b,pc,source);
    arena_note_slot(index*WAYS+way,b);
@@ -452,6 +465,11 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
     } else if(MemMapW[(b.pc & AM) >> SH3_SHIFT] == NULL) {
      dst.stamp_ok = 2;
     }
+#if SALVIA_CV1K_DYN_IC
+    if(dst.stamp_ok && (!b.check_read_map || sh3_drc_check_read_map(phys, page))) {
+     dyn_ic_populate(b.pc, b.entry, dst.sector, dst.stamp_ok, dst.stamp_first, dst.stamp_last);
+    }
+#endif
    }
 #endif
   }
