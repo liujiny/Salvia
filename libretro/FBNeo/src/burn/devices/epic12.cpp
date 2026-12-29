@@ -383,6 +383,40 @@ void epic12_exit()
 	}
 }
 
+static void epic12_init_color_tables()
+{
+	// cache table to avoid divides in blit code, also pre-clamped
+	int x,y;
+	for (y=0;y<0x40;y++)
+	{
+		for (x=0;x<0x20;x++)
+		{
+			epic12_device_colrtable[x][y] = (x*y) / 0x1f;
+			if (epic12_device_colrtable[x][y]>0x1f) epic12_device_colrtable[x][y] = 0x1f;
+
+			epic12_device_colrtable_rev[x^0x1f][y] = (x*y) / 0x1f;
+			if (epic12_device_colrtable_rev[x^0x1f][y]>0x1f) epic12_device_colrtable_rev[x^0x1f][y] = 0x1f;
+		}
+	}
+
+	// preclamped add table
+	for (y=0;y<0x20;y++)
+	{
+		for (x=0;x<0x20;x++)
+		{
+			epic12_device_colrtable_add[x][y] = (x+y);
+			if (epic12_device_colrtable_add[x][y]>0x1f) epic12_device_colrtable_add[x][y] = 0x1f;
+		}
+	}
+
+#if defined(_XBOX) || defined(FBNEO_RENDER_THREADS_TEST) || defined(EPIC12_BLIT_TEST)
+	epic12_init_blend_tables();
+#endif
+#if defined(_XBOX) || defined(EPIC12_GPU_TEST)
+	epic12_gpu_init_tint_luts();
+#endif
+}
+
 void epic12_init(INT32 ram_size, UINT16 *ram, UINT8 *dippy)
 {
 	m_main_ramsize = ram_size;
@@ -438,8 +472,12 @@ void epic12_init(INT32 ram_size, UINT16 *ram, UINT8 *dippy)
 #if defined(_XBOX) || defined(EPIC12_GPU_TEST)
 	epic12_gpu_diag_reset();
 #endif
+	epic12_init_color_tables();
 #ifdef _XBOX
 	SDL_XBOX_SetCoreGpuDiagnostics(epic12_xenos_pause_diagnostics);
+	if (dips && !(dips[3] & 0x20)) {
+		epic12_gpu_warmup();
+	}
 #endif
 
 	sh4_set_cave_blitter_delay_func(blitter_delay_callback);
@@ -477,36 +515,7 @@ void epic12_reset()
 #if defined(_XBOX) || defined(EPIC12_GPU_TEST)
 	epic12_gpu_reset();
 #endif
-	// cache table to avoid divides in blit code, also pre-clamped
-	int x,y;
-	for (y=0;y<0x40;y++)
-	{
-		for (x=0;x<0x20;x++)
-		{
-			epic12_device_colrtable[x][y] = (x*y) / 0x1f;
-			if (epic12_device_colrtable[x][y]>0x1f) epic12_device_colrtable[x][y] = 0x1f;
-
-			epic12_device_colrtable_rev[x^0x1f][y] = (x*y) / 0x1f;
-			if (epic12_device_colrtable_rev[x^0x1f][y]>0x1f) epic12_device_colrtable_rev[x^0x1f][y] = 0x1f;
-		}
-	}
-
-	// preclamped add table
-	for (y=0;y<0x20;y++)
-	{
-		for (x=0;x<0x20;x++)
-		{
-			epic12_device_colrtable_add[x][y] = (x+y);
-			if (epic12_device_colrtable_add[x][y]>0x1f) epic12_device_colrtable_add[x][y] = 0x1f;
-		}
-	}
-
-#if defined(_XBOX) || defined(FBNEO_RENDER_THREADS_TEST) || defined(EPIC12_BLIT_TEST)
-	epic12_init_blend_tables();
-#endif
-#if defined(_XBOX) || defined(EPIC12_GPU_TEST)
-	epic12_gpu_init_tint_luts();
-#endif
+	epic12_init_color_tables();
 
 	m_blitter_busy = 0;
 	sh4_clear_cave_blitter_delay_timer();

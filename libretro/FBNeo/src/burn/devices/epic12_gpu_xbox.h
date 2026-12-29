@@ -1174,30 +1174,14 @@ static bool epic12_xenos_selftest()
 	return ok;
 }
 
-static bool epic12_gpu_render(const Epic12GpuCommand *cmd,int count,const rectangle &bounds)
+static bool epic12_xenos_ensure_ready(D3DDevice *d, unsigned generation, bool *recreated)
 {
-	Epic12GpuTiming sample;
-	bool sampled=epic12_xenos_sample_batch();
-	Epic12GpuTiming *timing=epic12_xenos_validated && sampled?&sample:NULL;
-	if(timing) QueryPerformanceCounter(&timing->stamp[0]);
-	unsigned generation;
-	D3DDevice *d=(D3DDevice*)SDL_XBOX_AcquireCoreGpu(&generation);
-	if(timing) QueryPerformanceCounter(&timing->stamp[1]);
-	if(!d) {
-		if(epic12_xenos_status!=5) epic12_xenos_log("display unavailable; using CPU");
-		epic12_xenos_set_status(5); return false;
-	}
+	if(recreated) *recreated=false;
 	if(d!=epic12_xenos_device || generation!=epic12_xenos_generation) {
-        SDL_XBOX_SetCoreGpuAsync(0); epic12_xenos_present_known=false;
+		SDL_XBOX_SetCoreGpuAsync(0); epic12_xenos_present_known=false;
 		epic12_xenos_release(); epic12_xenos_device=d; epic12_xenos_generation=generation; epic12_xenos_failed=false; epic12_xenos_error=0; epic12_xenos_consecutive_fails=0;
-		timing=NULL; // exclude shader creation and self-test from timings
+		if(recreated) *recreated=true;
 	}
-    unsigned presentSequence=0;
-    epic12_xenos_present_mode=SDL_XBOX_GetCoreGpuFrameInfo(&presentSequence);
-    bool firstAfterPresent=!epic12_xenos_present_known || presentSequence!=epic12_xenos_present_sequence;
-    unsigned timingBucket=(epic12_xenos_present_mode==1?2:0)+(firstAfterPresent?0:1);
-    epic12_xenos_present_sequence=presentSequence; epic12_xenos_present_known=true;
-	bool ok=false;
 	if(!epic12_xenos_failed) {
 		if(!epic12_xenos_target && !epic12_xenos_create()) {
 			epic12_xenos_log("resource/shader initialization failed; using CPU"); epic12_xenos_failed=true; epic12_xenos_error=3;
@@ -1261,26 +1245,67 @@ static bool epic12_gpu_render(const Epic12GpuCommand *cmd,int count,const rectan
 				"pixel self-test passed; GPU compositor active (sprite attributes)":
 				"pixel self-test passed; GPU compositor active (uniform compatible)");
 		}
-		if(!epic12_xenos_failed) {
-            SDL_XBOX_SetCoreGpuAsync(0);
-			ok=epic12_xenos_run(m_bitmaps,cmd,count,bounds,timing);
-			if(ok) {
-				++epic12_xenos_batches; epic12_xenos_commands+=count;
-				for(int i=0;i<count;++i) epic12_xenos_pixels+=cmd[i].w*cmd[i].h;
-                Epic12GpuTimingBucket &bucket=epic12_xenos_timing_buckets[timingBucket];
-                ++bucket.batches;
-				if(timing) {
-					++epic12_xenos_samples; ++bucket.samples;
-					for(int i=0;i<7;++i) epic12_xenos_ticks[i]+=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
-					UINT64 total=timing->stamp[7].QuadPart-timing->stamp[0].QuadPart;
-					if(total>epic12_xenos_peak_ticks) {
-						epic12_xenos_peak_ticks=total;
-						for(int i=0;i<7;++i) epic12_xenos_peak_detail[i]=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
-					}
-                    for(int i=0;i<7;++i) bucket.ticks[i]+=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
-                    if(total>bucket.peak) bucket.peak=total;
-				}
+	}
+	return !epic12_xenos_failed && epic12_xenos_validated;
+}
+
+static void epic12_gpu_warmup()
+{
+	unsigned generation=0;
+	D3DDevice *d=(D3DDevice*)SDL_XBOX_AcquireCoreGpu(&generation);
+	if(!d) return;
+	if(epic12_xenos_ensure_ready(d,generation,NULL)) {
+		epic12_xenos_set_status(epic12_xenos_attributes?1:7);
+	} else if(epic12_xenos_failed && epic12_xenos_error) {
+		epic12_xenos_set_status(epic12_xenos_error);
+	}
+	SDL_XBOX_ReleaseCoreGpu();
+}
+
+static bool epic12_gpu_render(const Epic12GpuCommand *cmd,int count,const rectangle &bounds)
+{
+	Epic12GpuTiming sample;
+	bool sampled=epic12_xenos_sample_batch();
+	Epic12GpuTiming *timing=epic12_xenos_validated && sampled?&sample:NULL;
+	if(timing) QueryPerformanceCounter(&timing->stamp[0]);
+	unsigned generation;
+	D3DDevice *d=(D3DDevice*)SDL_XBOX_AcquireCoreGpu(&generation);
+	if(timing) QueryPerformanceCounter(&timing->stamp[1]);
+	if(!d) {
+		if(epic12_xenos_status!=5) epic12_xenos_log("display unavailable; using CPU");
+		epic12_xenos_set_status(5); return false;
+	}
+	bool recreated=false;
+	bool ready=epic12_xenos_ensure_ready(d,generation,&recreated);
+	if(recreated) timing=NULL; // exclude shader creation and self-test from timings
+    unsigned presentSequence=0;
+    epic12_xenos_present_mode=SDL_XBOX_GetCoreGpuFrameInfo(&presentSequence);
+    bool firstAfterPresent=!epic12_xenos_present_known || presentSequence!=epic12_xenos_present_sequence;
+    unsigned timingBucket=(epic12_xenos_present_mode==1?2:0)+(firstAfterPresent?0:1);
+    epic12_xenos_present_sequence=presentSequence; epic12_xenos_present_known=true;
+	if(!ready) {
+		if(epic12_xenos_error) epic12_xenos_set_status(epic12_xenos_error);
+		SDL_XBOX_ReleaseCoreGpu();
+		return false;
+	}
+	bool ok=false;
+	SDL_XBOX_SetCoreGpuAsync(0);
+	ok=epic12_xenos_run(m_bitmaps,cmd,count,bounds,timing);
+	if(ok) {
+		++epic12_xenos_batches; epic12_xenos_commands+=count;
+		for(int i=0;i<count;++i) epic12_xenos_pixels+=cmd[i].w*cmd[i].h;
+        Epic12GpuTimingBucket &bucket=epic12_xenos_timing_buckets[timingBucket];
+        ++bucket.batches;
+		if(timing) {
+			++epic12_xenos_samples; ++bucket.samples;
+			for(int i=0;i<7;++i) epic12_xenos_ticks[i]+=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
+			UINT64 total=timing->stamp[7].QuadPart-timing->stamp[0].QuadPart;
+			if(total>epic12_xenos_peak_ticks) {
+				epic12_xenos_peak_ticks=total;
+				for(int i=0;i<7;++i) epic12_xenos_peak_detail[i]=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
 			}
+            for(int i=0;i<7;++i) bucket.ticks[i]+=timing->stamp[i+1].QuadPart-timing->stamp[i].QuadPart;
+            if(total>bucket.peak) bucket.peak=total;
 		}
 	}
 	if (ok) {
