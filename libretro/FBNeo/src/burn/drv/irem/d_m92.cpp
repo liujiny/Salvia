@@ -1884,33 +1884,45 @@ static void RenderTilePrio(UINT16 *dest, UINT8 *gfx, INT32 code, INT32 color, IN
 {
 	if (sx <= (0-width) || sx >= nScreenWidth || sy <= (0-height) || sy >= nScreenHeight) return;
 
+	INT32 y0 = 0, y1 = height;
+	INT32 x0 = 0, x1 = width;
+	if (sy < 0) y0 = -sy;
+	if (sy + y1 > nScreenHeight) y1 = nScreenHeight - sy;
+	if (sx < 0) x0 = -sx;
+	if (sx + x1 > nScreenWidth) x1 = nScreenWidth - sx;
+
 	INT32 flip = 0;
 	if (flipy) flip |= (height - 1) * width;
 	if (flipx) flip |= width - 1;
 
 	gfx += code * width * height;
-
 	prio |= 1 << 31; // always on!
 
-	for (INT32 y = 0; y < height; y++, sy++) {
-		if (sy < 0 || sy >= nScreenHeight) continue;
-
-		INT32 row = sy * nScreenWidth;
-
-		for (INT32 x = 0; x < width; x++, sx++) {
-			if (sx < 0 || sx >= nScreenWidth) continue;
-
-			INT32 pxl = gfx[((y * width) + x) ^ flip];
-
-			if (pxl == 0) continue;
-
-			if ((prio & (1 << (pri[row + sx] & 0x1f))) == 0) {
-				dest[row + sx] = pxl | color;
+	INT32 row = (sy + y0) * nScreenWidth + sx;
+	for (INT32 y = y0; y < y1; y++, row += nScreenWidth) {
+		const UINT8 *src = gfx + (((y * width)) ^ (flip & ~((width - 1))));
+		UINT16 *d = dest + row;
+		UINT8 *p = pri + row;
+		if (!flipx) {
+			for (INT32 x = x0; x < x1; x++) {
+				INT32 pxl = src[x];
+				if (pxl == 0) continue;
+				if ((prio & (1 << (p[x] & 0x1f))) == 0) {
+					d[x] = pxl | color;
+				}
+				p[x] |= 0x1f;
 			}
-			pri[row + sx] |= 0x1f;
+		} else {
+			INT32 xmask = width - 1;
+			for (INT32 x = x0; x < x1; x++) {
+				INT32 pxl = src[x ^ xmask];
+				if (pxl == 0) continue;
+				if ((prio & (1 << (p[x] & 0x1f))) == 0) {
+					d[x] = pxl | color;
+				}
+				p[x] |= 0x1f;
+			}
 		}
-
-		sx -= width;
 	}
 }
 
@@ -2045,6 +2057,76 @@ static void draw_layer_byline(INT32 start, INT32 finish, INT32 layer, INT32 forc
 	}
 }
 
+static void draw_layer_byline_both(INT32 start, INT32 finish, INT32 layer)
+{
+	struct _m92_layer *ptr = m92_layers[layer];
+
+	if (ptr->enable == 0) return;
+
+	INT32 wide = ptr->wide;
+	INT32 wide_mask = wide - 1;
+	INT32 scrolly = (ptr->scrolly + 136 - nScreenOffsets[1]) & 0x1ff;
+	INT32 scrollx = ((((ptr->enable_rowscroll) ? 0 : ptr->scrollx) - nScreenOffsets[0]) - (2 * layer - ((wide & 0x80)<<1))) + 80;
+
+	if (m92_kludge == 3) scrollx -= 13; // ppan - shift background right a bit more
+
+	static const UINT16 transmask[3][3][2] = { // layer, group, forcelayer
+		{ { 0xffff, 0x0001 }, { 0x00ff, 0xff01 }, { 0x0001, 0xffff } },
+		{ { 0xffff, 0x0001 }, { 0x00ff, 0xff01 }, { 0x0001, 0xffff } },
+		{ { 0xffff, 0x0000 }, { 0x00ff, 0xff00 }, { 0x0001, 0xfffe } }
+	};
+	const UINT16 *vram = ptr->vram;
+	const INT32 gmask = graphics_mask[0];
+
+	for (INT32 sy = start; sy < finish; sy++)
+	{
+		UINT16 *dest = pTransDraw + (sy * nScreenWidth);
+		UINT8  *pri  = RamPrioBitmap + (sy * nScreenWidth);
+
+		INT32 scrolly_1 = (scrolly + sy) & 0x1ff;
+		INT32 scrollx_1 = scrollx;
+		if (ptr->enable_rowscroll) scrollx_1 += BURN_ENDIAN_SWAP_INT16(ptr->scroll[scrolly_1]);
+		INT32 romoff_1 = (scrolly_1 & 0x07) << 3;
+		INT32 row_offs = (scrolly_1 >> 3) * wide;
+		INT32 xfine = scrollx_1 & 7;
+		INT32 col0 = scrollx_1 >> 3;
+		INT32 ntiles = (nScreenWidth + xfine + 7) >> 3;
+		INT32 xx = -xfine;
+
+		for (INT32 t = 0; t < ntiles; t++, xx += 8)
+		{
+			INT32 offs  = (row_offs + ((col0 + t) & wide_mask)) * 2;
+			UINT16 attr = BURN_ENDIAN_SWAP_INT16(vram[offs + 1]);
+			UINT16 raw_code = BURN_ENDIAN_SWAP_INT16(vram[offs]);
+			INT32 code  = raw_code | ((attr & 0x8000) << 1);
+			INT32 color = (attr & 0x007f) << 4;
+			INT32 group = (attr & 0x0180) ? ((attr & 0x0100) ? 2 : 1) : 0;
+
+			UINT32 mask_bg = transmask[layer][group][1]; // forcelayer=1 -> pri |= 0
+			UINT32 mask_fg = transmask[layer][group][0]; // forcelayer=0 -> pri |= 1
+			if ((mask_bg & mask_fg) == 0xffff) continue;
+
+			INT32 romoff = (attr & 0x0400) ? (romoff_1 ^ 0x38) : romoff_1;
+			INT32 x_xor = (attr & 0x0200) ? 7 : 0;
+			const UINT8 *rom = DrvGfxROM0 + ((code & gmask) << 6) + romoff;
+
+			INT32 x0 = (xx < 0) ? -xx : 0;
+			INT32 x1 = (xx + 8 > nScreenWidth) ? (nScreenWidth - xx) : 8;
+			for (INT32 x = x0; x < x1; x++) {
+				INT32 pxl = rom[x ^ x_xor] & 0x0f;
+				UINT32 bit = 1u << pxl;
+				// Exact override order of forcelayer=1 then forcelayer=0:
+				if ((mask_fg & bit) == 0) {
+					dest[xx + x] = pxl | color;
+					pri[xx + x] |= 1;
+				} else if ((mask_bg & bit) == 0) {
+					dest[xx + x] = pxl | color;
+				}
+			}
+		}
+	}
+}
+
 static void DrawLayers(INT32 start, INT32 finish)
 {
 	memset(RamPrioBitmap + (start * nScreenWidth), 0, nScreenWidth * (finish - start)); // clear priority
@@ -2052,14 +2134,12 @@ static void DrawLayers(INT32 start, INT32 finish)
 	if (~nBurnLayer & 1) memset(pTransDraw + (start * nScreenWidth), 0, nScreenWidth * (finish - start) * sizeof(INT16));
 
 	if (~pf_control[3][4] & 0x10) {
-		if (nBurnLayer & 1) draw_layer_byline(start, finish, 2, 1);
-		if (nBurnLayer & 1) draw_layer_byline(start, finish, 2, 0);
+		if (nBurnLayer & 1) draw_layer_byline_both(start, finish, 2);
 	} else {
 		memset(pTransDraw + (start * nScreenWidth), 0, nScreenWidth * (finish - start) * sizeof(INT16));
 	}
 
-	if (nBurnLayer & 2) draw_layer_byline(start, finish, 1, 1);
-	if (nBurnLayer & 2) draw_layer_byline(start, finish, 1, 0);
+	if (nBurnLayer & 2) draw_layer_byline_both(start, finish, 1);
 	if (nBurnLayer & 4) draw_layer_byline(start, finish, 0, 1);
 	if (nBurnLayer & 8) draw_layer_byline(start, finish, 0, 0);
 }

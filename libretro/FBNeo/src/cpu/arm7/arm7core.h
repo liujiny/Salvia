@@ -384,10 +384,23 @@ enum
 #define THUMB_SIGN_BIT               ((UINT32)(1 << 31))
 #define THUMB_SIGN_BITS_DIFFER(a, b) (((a)^(b)) >> 31)
 
+#if defined(__GNUC__)
+#define ARM7_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define ARM7_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define ARM7_LIKELY(x)   (x)
+#define ARM7_UNLIKELY(x) (x)
+#endif
+
 /* At one point I thought these needed to be cpu implementation specific, but they don't.. */
 #define GET_REGISTER(reg)       GetRegister(reg)
 #define SET_REGISTER(reg, val)  SetRegister(reg, val)
-#define ARM7_CHECKIRQ           arm7_check_irq_state()
+#define ARM7_CHECKIRQ do { \
+    if (ARM7_UNLIKELY(((ARM7.pendingIrq & (UINT8)(~(GET_CPSR >> 7) & 1u)) | \
+                       (ARM7.pendingFiq & (UINT8)(~(GET_CPSR >> 6) & 1u)) | \
+                       ARM7.pendingAbtD | ARM7.pendingAbtP | ARM7.pendingUnd | ARM7.pendingSwi) != 0)) \
+        arm7_check_irq_state(); \
+} while (0)
 
 extern void (*arm7_coproc_do_callback)(unsigned int, unsigned int);
 extern unsigned int (*arm7_coproc_rt_r_callback)(unsigned int);

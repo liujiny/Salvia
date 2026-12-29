@@ -44,6 +44,62 @@ void Arm9SetReadLongHandler(UINT32 (*read)(UINT32));
 
 void Arm9SetIdleLoopAddress(UINT32 address);
 
+#if defined(_XBOX) || defined(__PS3__)
+#define ARM9_TLB_ENTRIES 128
+#define ARM9_TLB_MASK    (ARM9_TLB_ENTRIES - 1)
+extern UINT32 g_arm9_tlb_tag[3][ARM9_TLB_ENTRIES];
+extern UINT8 *g_arm9_tlb_ptr[3][ARM9_TLB_ENTRIES];
+extern UINT32 g_arm9_idle_loop;
+
+static inline UINT16 arm9_ppc_ld16(const UINT8 *base, UINT32 off)
+{
+#if defined(_XBOX)
+	return BURN_ENDIAN_SWAP_INT16(*(const UINT16 *)(base + off));
+#elif defined(__PS3__) && defined(WORDS_BIGENDIAN)
+	UINT32 v;
+	__asm__("lhbrx %0,%1,%2" : "=r"(v) : "b"(base), "r"(off), "m"(*(const UINT16 *)(base + off)));
+	return (UINT16)v;
+#else
+	return BURN_ENDIAN_SWAP_INT16(*(const UINT16 *)(base + off));
+#endif
+}
+
+static inline UINT32 arm9_ppc_ld32(const UINT8 *base, UINT32 off)
+{
+#if defined(_XBOX)
+	return BURN_ENDIAN_SWAP_INT32(*(const UINT32 *)(base + off));
+#elif defined(__PS3__) && defined(WORDS_BIGENDIAN)
+	UINT32 v;
+	__asm__("lwbrx %0,%1,%2" : "=r"(v) : "b"(base), "r"(off), "m"(*(const UINT32 *)(base + off)));
+	return v;
+#else
+	return BURN_ENDIAN_SWAP_INT32(*(const UINT32 *)(base + off));
+#endif
+}
+
+static inline void arm9_ppc_st16(UINT8 *base, UINT32 off, UINT16 val)
+{
+#if defined(_XBOX)
+	*(UINT16 *)(base + off) = BURN_ENDIAN_SWAP_INT16(val);
+#elif defined(__PS3__) && defined(WORDS_BIGENDIAN)
+	__asm__("sthbrx %1,%2,%3" : "=m"(*(UINT16 *)(base + off)) : "r"((UINT32)val), "b"(base), "r"(off));
+#else
+	*(UINT16 *)(base + off) = BURN_ENDIAN_SWAP_INT16(val);
+#endif
+}
+
+static inline void arm9_ppc_st32(UINT8 *base, UINT32 off, UINT32 val)
+{
+#if defined(_XBOX)
+	*(UINT32 *)(base + off) = BURN_ENDIAN_SWAP_INT32(val);
+#elif defined(__PS3__) && defined(WORDS_BIGENDIAN)
+	__asm__("stwbrx %1,%2,%3" : "=m"(*(UINT32 *)(base + off)) : "r"(val), "b"(base), "r"(off));
+#else
+	*(UINT32 *)(base + off) = BURN_ENDIAN_SWAP_INT32(val);
+#endif
+}
+#endif
+
 void Arm9_write_rom_byte(UINT32 addr, UINT8 data);
 
 // Debug helpers

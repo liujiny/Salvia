@@ -809,6 +809,8 @@ static void videowrite_cb_w(INT32 offset, UINT16 data, UINT16 /*mask*/)
 
 static void palette_write_xbgr555(INT32 entry, UINT16 data)
 {
+	if (!DrvRecalc && DrvPalBuf16[entry] == data) return;
+
 	UINT8 b = (data >> 10) & 0x1f;
 	UINT8 g = (data >>  5) & 0x1f;
 	UINT8 r = (data >>  0) & 0x1f;
@@ -826,7 +828,8 @@ static tilemap_callback( bg )
 	GenericTilesGfx *gfx = &GenericGfxData[3];
 
 	UINT16 attr = *((UINT16*)(DrvBgBuf + offs * 2));
-	INT32 code = ((attr & 0xfff) | background_bank) % gfx->code_mask;
+	INT32 code = (attr & 0xfff) | background_bank;
+	if (code >= gfx->code_mask) code %= gfx->code_mask;
 	INT32 flags = DrvTransTable[3][code] ? TILE_SKIP : 0;
 
 	TILE_SET_INFO(3, code, attr >> 12, flags);
@@ -836,7 +839,8 @@ static tilemap_callback( mg )
 {
 	GenericTilesGfx *gfx = &GenericGfxData[4];
 	UINT16 attr = *((UINT16*)(DrvMgBuf + offs * 2));
-	INT32 code = ((attr & 0xfff) | 0x1000) % gfx->code_mask;
+	INT32 code = (attr & 0xfff) | 0x1000;
+	if (code >= gfx->code_mask) code %= gfx->code_mask;
 	INT32 flags = DrvTransTable[4][code] ? TILE_SKIP : 0;
 
 	TILE_SET_INFO(4, code, attr >> 12, flags);
@@ -846,7 +850,8 @@ static tilemap_callback( mgh )
 {
 	GenericTilesGfx *gfx = &GenericGfxData[4];
 	UINT16 attr = *((UINT16*)(DrvMgBuf + offs * 2));
-	INT32 code = ((attr & 0xfff) | midground_bank) % gfx->code_mask;
+	INT32 code = (attr & 0xfff) | midground_bank;
+	if (code >= gfx->code_mask) code %= gfx->code_mask;
 	INT32 flags = DrvTransTable[4][code] ? TILE_SKIP : 0;
 
 	TILE_SET_INFO(4, code, attr >> 12, flags);
@@ -856,7 +861,8 @@ static tilemap_callback( fg )
 {
 	GenericTilesGfx *gfx = &GenericGfxData[1];
 	UINT16 attr = *((UINT16*)(DrvFgBuf + offs * 2));
-	INT32 code = ((attr & 0xfff) | foreground_bank) % gfx->code_mask;
+	INT32 code = (attr & 0xfff) | foreground_bank;
+	if (code >= gfx->code_mask) code %= gfx->code_mask;
 	INT32 flags = DrvTransTable[1][code] ? TILE_SKIP : 0;
 
 	TILE_SET_INFO(1, code, attr >> 12, flags);
@@ -866,7 +872,8 @@ static tilemap_callback( tx )
 {
 	GenericTilesGfx *gfx = &GenericGfxData[0];
 	UINT16 attr = *((UINT16*)(DrvTxBuf + offs * 2));
-	INT32 code = (attr & 0xfff) % gfx->code_mask;
+	INT32 code = attr & 0xfff;
+	if (code >= gfx->code_mask) code %= gfx->code_mask;
 	INT32 flags = DrvTransTable[0][code] ? TILE_SKIP : 0;
 
 	TILE_SET_INFO(0, code, attr >> 12, flags);
@@ -1475,12 +1482,16 @@ static void draw_sprites(INT32 ram_offset, UINT16 *pri_masks, INT32 ext_bank, IN
 
 		for (INT32 ax = 0; ax < dx; ax++)
 		{
+			INT32 xpos = (flipx ? (x+(dx-ax-1)*16) : (x+ax*16)) + sprite_xoffs;
+			if (xpos <= -16 || xpos >= nScreenWidth) { sprite += dy; continue; }
 			for (INT32 ay = 0; ay < dy; ay++)
 			{
-				INT32 xpos = (flipx ? (x+(dx-ax-1)*16) : (x+ax*16)) + sprite_xoffs;
 				INT32 ypos = (flipy ? (y+(dy-ay-1)*16) : (y+ay*16)) + sprite_yoffs;
+				INT32 code = sprite++;
+				if (ypos <= -16 || ypos >= nScreenHeight) continue;
+				if (code >= gfx->code_mask) code %= gfx->code_mask;
 
-				RenderPrioSprite(pTransDraw, gfx->gfxbase, sprite++ % gfx->code_mask, color, 0xf, xpos, ypos, flipx, flipy, 16, 16, pri_mask);
+				RenderPrioSprite(pTransDraw, gfx->gfxbase, code, color, 0xf, xpos, ypos, flipx, flipy, 16, 16, pri_mask);
 			}
 		}
 	}

@@ -1148,6 +1148,7 @@ static void pgm2McuCommand(bool isCommand)
         // immediately — the game must have time to finish setting up AIC
         // SVR vectors before the first MCU interrupt fires.
         Pgm2McuDoneCountdown = 16;
+        Arm9RunEnd();
     } else {
         // ACK: MAME sets status F2 and starts another short timer (100μs),
         // then clears IRQ3 immediately on the ACK write.
@@ -1156,6 +1157,7 @@ static void pgm2McuCommand(bool isCommand)
             Pgm2McuLastCmd = 0;
             // Start a short countdown for phase-2 IRQ (results ready)
             Pgm2McuDoneCountdown = 2;
+            Arm9RunEnd();
         }
         Pgm2McuIrq3 = 0;
         pgm2AicSetIrq(3, 0);
@@ -2333,50 +2335,49 @@ INT32 pgm2Frame()
     static const INT32 PGM2_TOTAL_LINES  = 264;
     static const INT32 PGM2_VBLANK_START = 224;
 	static const INT32 PGM2_CPU_HZ       = 100000000;
-	INT32 nInterleave = PGM2_TOTAL_LINES;
 	INT32 nCyclesTotal[1] = { (INT32)((double)PGM2_CPU_HZ / (double)Pgm2RefreshRate) };
 	INT32 nCyclesDone[1] = { nCyclesExtra };
     Arm9Open(0);
     Arm9NewFrame();
 
-    for (INT32 i = 0; i < PGM2_TOTAL_LINES; i++) {
-		CPU_RUN(0, Arm9);
-        // We approximate with scanline countdowns.  When the countdown expires
-        // we assert IRQ3 — matching MAME's mcu_interrupt() callback.
-        if (Pgm2McuDoneCountdown > 0) {
-            Pgm2McuDoneCountdown--;
-            if (Pgm2McuDoneCountdown == 0) {
+    // Event-driven slicing: only 2 slices/frame when no MCU timer is pending (0..223 + 224..263),
+    // breaking early via Arm9RunEnd() if an MCU command starts Pgm2McuDoneCountdown mid-slice.
+    Pgm2AicPending &= ~(1u << 12);
+    pgm2AicCheckIrqs();
+    INT32 line = 0;
+    while (line < PGM2_TOTAL_LINES) {
+        INT32 target_line = (line < PGM2_VBLANK_START) ? PGM2_VBLANK_START : PGM2_TOTAL_LINES;
+        if (Pgm2McuDoneCountdown > 0 && line + Pgm2McuDoneCountdown < target_line) {
+            target_line = line + Pgm2McuDoneCountdown;
+        }
+        INT32 nTarget = (INT32)((INT64)nCyclesTotal[0] * target_line / PGM2_TOTAL_LINES);
+        INT32 nTodo = nTarget - nCyclesDone[0];
+        INT32 prevMcu = Pgm2McuDoneCountdown;
+        if (nTodo > 0) {
+            nCyclesDone[0] += Arm9Run(nTodo);
+        }
+        INT32 new_line = (INT32)((INT64)nCyclesDone[0] * PGM2_TOTAL_LINES / nCyclesTotal[0]);
+        if (new_line > target_line) new_line = target_line;
+        if (new_line <= line) {
+            new_line = (prevMcu == 0 && Pgm2McuDoneCountdown > 0) ? line : target_line;
+        }
+        INT32 elapsed_lines = new_line - line;
+        if (prevMcu > 0 && elapsed_lines > 0) {
+            Pgm2McuDoneCountdown -= elapsed_lines;
+            if (Pgm2McuDoneCountdown <= 0) {
+                Pgm2McuDoneCountdown = 0;
                 Pgm2McuIrq3 = 1;
                 pgm2AicSetIrq(3, 1);
                 PGM2_LOG(PGM2_LOG_MCU, "IRQ3 fire frame=%d status=%08X", Pgm2RtcFrameCounter, Pgm2McuRegs[3]);
                 PGM2_LOG(PGM2_LOG_SYS, "MCU timer-fire IRQ3 assert status=%08X result0=%08X result1=%08X", Pgm2McuRegs[3], Pgm2McuResult0, Pgm2McuResult1);
             }
         }
-
-        // MCU IRQ3 is NOT periodic — it fires only in response to MCU commands.
-        // MAME's m_mcu_timer is a one-shot timer started by mcu_command() and
-        // fires mcu_interrupt() which asserts IRQ3.  We approximate the delay
-        // with scanline countdowns; IRQ3 fires only when the countdown expires.
-
-        // VBLANK IRQ handling:
-        // MAME: IRQ12 is cleared ONLY by game writing to 0x30120018 (vbl_ack_w).
-        // However, our AIC pgm2AicSetIrq(12,0) only clears pending if SMR bit 6
-        // (level-sensitive) is set.  If the game configured IRQ12 as edge-triggered,
-        // the vbl_ack_w path won't clear the pending bit correctly.
-        // Workaround: also clear at line 0 so the interrupt doesn't stick forever.
-        if (i == 0) {
-            Pgm2AicPending &= ~(1u << 12);
-            pgm2AicCheckIrqs();
-        }
-        if (i == PGM2_VBLANK_START) {
-            // Snapshot OAM at vblank start (matches MAME's sprite buffer copy)
+        if (line < PGM2_VBLANK_START && new_line >= PGM2_VBLANK_START) {
             pgm2SnapshotOam();
-            // Snapshot scroll/lineram BEFORE the IRQ fires, so pgm2DoDraw
-            // renders with the same values MAME's screen_update would see
-            // (i.e., before the vblank handler updates them for next frame).
             pgm2SnapshotScroll();
             pgm2AicSetIrq(12, 1);
         }
+        line = new_line;
     }
 
     if (Pgm2HasDecrypted) 

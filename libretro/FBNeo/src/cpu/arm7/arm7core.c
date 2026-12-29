@@ -131,6 +131,17 @@ void (*arm7_coproc_dt_w_callback)(UINT32 insn, UINT32 *prn, void (*write32)(UINT
 
 
 static int burn_until_irq = 0;
+#if defined(ARM9_MODE) && ARM9_MODE
+static UINT32 arm9_spin_gen = 1u;
+#define ARM9_IS_PURE_MEM_READ(a) ( \
+    ((a) <= 0x00003FFFu) || \
+    (((a) >= 0x10001000u) && ((a) <= 0x10FFFFFFu)) || \
+    (((a) >= 0x20000000u) && ((a) <= 0x2007FFFFu)) || \
+    (((a) >= 0x02000000u) && ((a) <= 0x0200FFFFu)) || \
+    (((a) >= 0x30000000u) && ((a) <= 0x300FFFFFu)) )
+UINT32 g_arm9_spin_burns = 0;
+UINT64 g_arm9_coal_iters = 0;
+#endif
 
 
 /***************************************************************************
@@ -139,6 +150,17 @@ static int burn_until_irq = 0;
 ARM7_INLINE void arm7_cpu_write32(UINT32 addr, UINT32 data)
 {
 	addr &= ~3;
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+	arm9_spin_gen++;
+	UINT32 a = addr & 0x7FFFFFFFu;
+	UINT32 pg = a >> 12;
+	UINT32 idx = pg & ARM9_TLB_MASK;
+	UINT8 *p = g_arm9_tlb_ptr[1][idx];
+	if (ARM7_LIKELY(g_arm9_tlb_tag[1][idx] == pg && p != NULL)) {
+		arm9_ppc_st32(p, a & 0x0FFCu, data);
+		return;
+	}
+#endif
 	Arm7WriteLong(addr, data);
 }
 
@@ -146,18 +168,54 @@ ARM7_INLINE void arm7_cpu_write32(UINT32 addr, UINT32 data)
 ARM7_INLINE void arm7_cpu_write16(UINT32 addr, UINT16 data)
 {
 	addr &= ~1;
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+	arm9_spin_gen++;
+	UINT32 a = addr & 0x7FFFFFFFu;
+	UINT32 pg = a >> 12;
+	UINT32 idx = pg & ARM9_TLB_MASK;
+	UINT8 *p = g_arm9_tlb_ptr[1][idx];
+	if (ARM7_LIKELY(g_arm9_tlb_tag[1][idx] == pg && p != NULL)) {
+		arm9_ppc_st16(p, a & 0x0FFEu, data);
+		return;
+	}
+#endif
 	Arm7WriteWord(addr, data);
 }
 
 ARM7_INLINE void arm7_cpu_write8(UINT32 addr, UINT8 data)
 {
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+	arm9_spin_gen++;
+	UINT32 a = addr & 0x7FFFFFFFu;
+	UINT32 pg = a >> 12;
+	UINT32 idx = pg & ARM9_TLB_MASK;
+	UINT8 *p = g_arm9_tlb_ptr[1][idx];
+	if (ARM7_LIKELY(g_arm9_tlb_tag[1][idx] == pg && p != NULL)) {
+		p[a & 0x0FFFu] = data;
+		return;
+	}
+#endif
 	Arm7WriteByte(addr, data);
 }
 
 ARM7_INLINE UINT32 arm7_cpu_read32(UINT32 addr)
 {
     UINT32 result;
-
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+    UINT32 a = addr & 0x7FFFFFFCu;
+    UINT32 pg = a >> 12;
+    UINT32 idx = pg & ARM9_TLB_MASK;
+    UINT8 *p = g_arm9_tlb_ptr[0][idx];
+    if (ARM7_LIKELY(g_arm9_tlb_tag[0][idx] == pg && p != NULL)) {
+        result = arm9_ppc_ld32(p, a & 0x0FFCu);
+    } else {
+        if (!ARM9_IS_PURE_MEM_READ(a)) arm9_spin_gen++;
+        result = Arm7ReadLong(addr & ~3);
+    }
+    if (ARM7_UNLIKELY(addr & 3))
+        result = (result >> (8 * (addr & 3))) | (result << (32 - (8 * (addr & 3))));
+    return result;
+#else
     if (addr & 3)
     {
         result = Arm7ReadLong(addr & ~3);
@@ -169,15 +227,29 @@ ARM7_INLINE UINT32 arm7_cpu_read32(UINT32 addr)
     }
 
     return result;
+#endif
 }
 
 ARM7_INLINE UINT32 arm7_cpu_read16(UINT32 addr)
 {
     UINT32 result;
-
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+    UINT32 a = addr & 0x7FFFFFFEu;
+    UINT32 pg = a >> 12;
+    UINT32 idx = pg & ARM9_TLB_MASK;
+    UINT8 *p = g_arm9_tlb_ptr[0][idx];
+    if (ARM7_LIKELY(g_arm9_tlb_tag[0][idx] == pg && p != NULL)) {
+        result = arm9_ppc_ld16(p, a & 0x0FFEu);
+    } else {
+        if (!ARM9_IS_PURE_MEM_READ(a)) arm9_spin_gen++;
+        result = Arm7ReadWord(addr & ~1);
+    }
+    /* igs036 / arm946es makes no rotation to the result for byte-unaligned read16 */
+    return result;
+#else
     result = Arm7ReadWord(addr & ~1);
 
-#if ARM9_MODE
+#if defined(ARM9_MODE) && ARM9_MODE
 	// igs036 / arm946es makes no rotation to the result for byte-unaligned read16
 	return result;
 #endif
@@ -188,10 +260,20 @@ ARM7_INLINE UINT32 arm7_cpu_read16(UINT32 addr)
     }
 
     return result;
+#endif
 }
 
 ARM7_INLINE UINT8 arm7_cpu_read8(UINT32 addr)
 {
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+	UINT32 a = addr & 0x7FFFFFFFu;
+	UINT32 pg = a >> 12;
+	UINT32 idx = pg & ARM9_TLB_MASK;
+	UINT8 *p = g_arm9_tlb_ptr[0][idx];
+	if (ARM7_LIKELY(g_arm9_tlb_tag[0][idx] == pg && p != NULL))
+		return p[a & 0x0FFFu];
+	if (!ARM9_IS_PURE_MEM_READ(a)) arm9_spin_gen++;
+#endif
 	UINT8 result = Arm7ReadByte(addr);
 
     // Handle through normal 8 bit handler (for 32 bit cpu)
@@ -201,7 +283,21 @@ ARM7_INLINE UINT8 arm7_cpu_read8(UINT32 addr)
 ARM7_INLINE UINT32 cpu_readop32(UINT32 addr)
 {
     UINT32 result;
-
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+    UINT32 a = addr & 0x7FFFFFFCu;
+    if (ARM7_UNLIKELY(a == g_arm9_idle_loop))
+        Arm7RunEndEatCycles();
+    UINT32 pg = a >> 12;
+    UINT32 idx = pg & ARM9_TLB_MASK;
+    UINT8 *p = g_arm9_tlb_ptr[2][idx];
+    if (ARM7_LIKELY(g_arm9_tlb_tag[2][idx] == pg && p != NULL))
+        result = arm9_ppc_ld32(p, a & 0x0FFCu);
+    else
+        result = Arm7FetchLong(addr & ~3);
+    if (ARM7_UNLIKELY(addr & 3))
+        result = (result >> (8 * (addr & 3))) | (result << (32 - (8 * (addr & 3))));
+    return result;
+#else
     if (addr & 3)
     {
         result = Arm7FetchLong(addr & ~3);
@@ -213,12 +309,27 @@ ARM7_INLINE UINT32 cpu_readop32(UINT32 addr)
     }
 
     return result;
+#endif
 }
 
 ARM7_INLINE UINT32 cpu_readop16(UINT32 addr)
 {
     UINT16 result;
-
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+    UINT32 a = addr & 0x7FFFFFFEu;
+    if (ARM7_UNLIKELY(a == g_arm9_idle_loop))
+        Arm7RunEndEatCycles();
+    UINT32 pg = a >> 12;
+    UINT32 idx = pg & ARM9_TLB_MASK;
+    UINT8 *p = g_arm9_tlb_ptr[2][idx];
+    if (ARM7_LIKELY(g_arm9_tlb_tag[2][idx] == pg && p != NULL))
+        result = arm9_ppc_ld16(p, a & 0x0FFEu);
+    else
+        result = Arm7FetchWord(addr & ~1);
+    if (ARM7_UNLIKELY(addr & 1))
+        result = ((result >> 8) & 0xff) | ((result & 0xff) << 8);
+    return result;
+#else
     result = Arm7FetchWord(addr & ~1);
 
     if (addr & 1)
@@ -227,6 +338,7 @@ ARM7_INLINE UINT32 cpu_readop16(UINT32 addr)
     }
 
     return result;
+#endif
 }
 
 /***************
@@ -303,13 +415,476 @@ static const char modetext[ARM7_NUM_MODES][5] = {
     return modetext[cpsr & MODE_FLAG];
 }*/
 
-// used to be functions, but no longer a need, so we'll use define for better speed.
-#define GetRegister(rIndex)        ARM7REG(sRegisterTable[GET_MODE][rIndex])
-#define SetRegister(rIndex, value) ARM7REG(sRegisterTable[GET_MODE][rIndex]) = value
+// R0..R7 are never banked in any ARM mode: bypass sRegisterTable completely when rIndex < 8.
+static inline UINT32 arm7_get_reg_inline(UINT32 rIndex)
+{
+    return (rIndex < 8u) ? ARM7REG(rIndex) : ARM7REG(sRegisterTable[GET_MODE][rIndex]);
+}
+static inline void arm7_set_reg_inline(UINT32 rIndex, UINT32 value)
+{
+    if (rIndex < 8u) ARM7REG(rIndex) = value;
+    else ARM7REG(sRegisterTable[GET_MODE][rIndex]) = value;
+}
+#define GetRegister(rIndex)        arm7_get_reg_inline((UINT32)(rIndex))
+#define SetRegister(rIndex, value) arm7_set_reg_inline((UINT32)(rIndex), (UINT32)(value))
+
+#if (defined(_XBOX) || defined(__PS3__)) && defined(ARM9_MODE) && ARM9_MODE
+static UINT32 arm9_try_coalesce_arm_loop(UINT32 br_pc, UINT32 tgt_pc, UINT32 br_insn, const UINT8 *f_page)
+{
+	if (!f_page || ARM7_ICOUNT <= 48) return 0;
+	if ((tgt_pc >> 12) != (br_pc >> 12)) return 0;
+	const UINT32 base_off = tgt_pc & 0x0FFCu;
+	const UINT32 span = br_pc - tgt_pc;
+
+	/* Pattern A: orleg2/kov2nl 16-bit counter memset8/16/32 (bne -7, span=20, 17 cyc/iter) */
+	if (br_insn == 0x1afffff9u && span == 20u) {
+		if (arm9_ppc_ld32(f_page, base_off + 4u) == 0xe1b0e00cu &&
+		    arm9_ppc_ld32(f_page, base_off + 8u) == 0xe24c4001u &&
+		    arm9_ppc_ld32(f_page, base_off + 12u) == 0xe1a0c804u &&
+		    arm9_ppc_ld32(f_page, base_off + 16u) == 0xe1a0c82cu) {
+			UINT32 w0 = arm9_ppc_ld32(f_page, base_off);
+			UINT32 step = (w0 == 0xe4c31001u) ? 1u : (w0 == 0xe0c310b2u) ? 2u : (w0 == 0xe4831004u) ? 4u : 0u;
+			UINT32 cnt = GET_REGISTER(12);
+			if (step && cnt > 0u && cnt <= 0xFFFFu) {
+				UINT32 dst = ARM7REG(3);
+				if ((dst & (step - 1u)) == 0u) {
+					UINT32 a = dst & 0x7FFFFFFFu;
+					UINT32 pg = a >> 12;
+					UINT32 idx = pg & ARM9_TLB_MASK;
+					UINT8 *dp = g_arm9_tlb_ptr[1][idx];
+					if (g_arm9_tlb_tag[1][idx] == pg && dp != NULL) {
+						UINT32 k = cnt;
+						UINT32 pg_rem = (0x1000u - (a & 0xFFFu)) / step;
+						UINT32 cyc_rem = (UINT32)(ARM7_ICOUNT - 32) / 17u;
+						if (pg_rem < k) k = pg_rem;
+						if (cyc_rem < k) k = cyc_rem;
+						if (k > 0u) {
+							UINT32 val = ARM7REG(1);
+							UINT8 *out = dp + (a & 0xFFFu);
+							if (step == 1u) {
+								memset(out, (int)(val & 0xFFu), k);
+							} else if (step == 2u) {
+								UINT16 v16 = BURN_ENDIAN_SWAP_INT16((UINT16)val);
+								UINT16 *p16 = (UINT16 *)out;
+								for (UINT32 i = 0; i < k; i++) p16[i] = v16;
+							} else {
+								UINT32 v32 = BURN_ENDIAN_SWAP_INT32(val);
+								UINT32 *p32 = (UINT32 *)out;
+								for (UINT32 i = 0; i < k; i++) p32[i] = v32;
+							}
+							ARM7REG(3) = dst + k * step;
+							SET_REGISTER(14, cnt - (k - 1u));
+							ARM7REG(4) = cnt - k;
+							SET_REGISTER(12, cnt - k);
+							ARM7_ICOUNT -= (INT32)(k * 17u);
+							arm9_spin_gen++;
+							g_arm9_coal_iters += k;
+							return k;
+						}
+					}
+				}
+			}
+		}
+		return 0;
+	}
+
+	/* Pattern B1: orleg2/kov2nl 16-bit counter memcpy8/16 (bne -8, span=24, 20 cyc/iter) */
+	if (br_insn == 0x1afffff8u && span == 24u) {
+		if (arm9_ppc_ld32(f_page, base_off + 8u) == 0xe1b0400eu &&
+		    arm9_ppc_ld32(f_page, base_off + 12u) == 0xe24e5001u &&
+		    arm9_ppc_ld32(f_page, base_off + 16u) == 0xe1a0e805u &&
+		    arm9_ppc_ld32(f_page, base_off + 20u) == 0xe1a0e82eu) {
+			UINT32 w0 = arm9_ppc_ld32(f_page, base_off);
+			UINT32 w1 = arm9_ppc_ld32(f_page, base_off + 4u);
+			UINT32 step = (w0 == 0xe4dc4001u && w1 == 0xe4c34001u) ? 1u :
+			              (w0 == 0xe0dc40b2u && w1 == 0xe0c340b2u) ? 2u : 0u;
+			UINT32 cnt = GET_REGISTER(14);
+			if (step && cnt > 0u && cnt <= 0xFFFFu) {
+				UINT32 src = GET_REGISTER(12);
+				UINT32 dst = ARM7REG(3);
+				if (((src | dst) & (step - 1u)) == 0u) {
+					UINT32 sa = src & 0x7FFFFFFFu, da = dst & 0x7FFFFFFFu;
+					UINT32 spg = sa >> 12, dpg = da >> 12;
+					UINT32 sidx = spg & ARM9_TLB_MASK, didx = dpg & ARM9_TLB_MASK;
+					UINT8 *sp = g_arm9_tlb_ptr[0][sidx];
+					UINT8 *dp = g_arm9_tlb_ptr[1][didx];
+					if (g_arm9_tlb_tag[0][sidx] == spg && sp && g_arm9_tlb_tag[1][didx] == dpg && dp) {
+						UINT32 k = cnt;
+						UINT32 srem = (0x1000u - (sa & 0xFFFu)) / step;
+						UINT32 drem = (0x1000u - (da & 0xFFFu)) / step;
+						UINT32 crem = (UINT32)(ARM7_ICOUNT - 32) / 20u;
+						if (srem < k) k = srem;
+						if (drem < k) k = drem;
+						if (crem < k) k = crem;
+						UINT32 bytes = k * step;
+						UINT8 *in = sp + (sa & 0xFFFu), *out = dp + (da & 0xFFFu);
+						if (k > 0u && (out + bytes <= in || in + bytes <= out)) {
+							memcpy(out, in, bytes);
+							SET_REGISTER(12, src + bytes);
+							ARM7REG(3) = dst + bytes;
+							ARM7REG(4) = cnt - (k - 1u);
+							ARM7REG(5) = cnt - k;
+							SET_REGISTER(14, cnt - k);
+							ARM7_ICOUNT -= (INT32)(k * 20u);
+							arm9_spin_gen++;
+							g_arm9_coal_iters += k;
+							return k;
+						}
+					}
+				}
+			}
+		}
+		return 0;
+	}
+
+	/* Pattern B2: orleg2/kov2nl 16-bit counter memcpy32_2x16 (bne -10, span=32, 25 cyc/iter) */
+	if (br_insn == 0x1afffff6u && span == 32u) {
+		if (arm9_ppc_ld32(f_page, base_off + 0u) == 0xe0dc40b2u &&
+		    arm9_ppc_ld32(f_page, base_off + 4u) == 0xe0c340b2u &&
+		    arm9_ppc_ld32(f_page, base_off + 8u) == 0xe0dc40b2u &&
+		    arm9_ppc_ld32(f_page, base_off + 12u) == 0xe0c340b2u &&
+		    arm9_ppc_ld32(f_page, base_off + 16u) == 0xe1b0400eu &&
+		    arm9_ppc_ld32(f_page, base_off + 20u) == 0xe24e5001u &&
+		    arm9_ppc_ld32(f_page, base_off + 24u) == 0xe1a0e805u &&
+		    arm9_ppc_ld32(f_page, base_off + 28u) == 0xe1a0e82eu) {
+			UINT32 cnt = GET_REGISTER(14);
+			if (cnt > 0u && cnt <= 0xFFFFu) {
+				UINT32 src = GET_REGISTER(12);
+				UINT32 dst = ARM7REG(3);
+				if (((src | dst) & 1u) == 0u) {
+					UINT32 sa = src & 0x7FFFFFFFu, da = dst & 0x7FFFFFFFu;
+					UINT32 spg = sa >> 12, dpg = da >> 12;
+					UINT32 sidx = spg & ARM9_TLB_MASK, didx = dpg & ARM9_TLB_MASK;
+					UINT8 *sp = g_arm9_tlb_ptr[0][sidx];
+					UINT8 *dp = g_arm9_tlb_ptr[1][didx];
+					if (g_arm9_tlb_tag[0][sidx] == spg && sp && g_arm9_tlb_tag[1][didx] == dpg && dp) {
+						UINT32 k = cnt;
+						UINT32 srem = (0x1000u - (sa & 0xFFFu)) >> 2;
+						UINT32 drem = (0x1000u - (da & 0xFFFu)) >> 2;
+						UINT32 crem = (UINT32)(ARM7_ICOUNT - 32) / 25u;
+						if (srem < k) k = srem;
+						if (drem < k) k = drem;
+						if (crem < k) k = crem;
+						UINT32 bytes = k << 2;
+						UINT8 *in = sp + (sa & 0xFFFu), *out = dp + (da & 0xFFFu);
+						if (k > 0u && (out + bytes <= in || in + bytes <= out)) {
+							memcpy(out, in, bytes);
+							SET_REGISTER(12, src + bytes);
+							ARM7REG(3) = dst + bytes;
+							ARM7REG(4) = cnt - (k - 1u);
+							ARM7REG(5) = cnt - k;
+							SET_REGISTER(14, cnt - k);
+							ARM7_ICOUNT -= (INT32)(k * 25u);
+							arm9_spin_gen++;
+							g_arm9_coal_iters += k;
+							return k;
+						}
+					}
+				}
+			}
+		}
+		return 0;
+	}
+
+	/* Pattern C: ddpdojt 32-bit counter memset8/16/32 (bne -5, span=12, 11 cyc/iter) */
+	if (br_insn == 0x1afffffbu && span == 12u) {
+		if (arm9_ppc_ld32(f_page, base_off + 4u) == 0xe1b03002u &&
+		    arm9_ppc_ld32(f_page, base_off + 8u) == 0xe2422001u) {
+			UINT32 w0 = arm9_ppc_ld32(f_page, base_off);
+			UINT32 step = (w0 == 0xe4c01001u) ? 1u : (w0 == 0xe0c010b2u) ? 2u : (w0 == 0xe4801004u) ? 4u : 0u;
+			UINT32 cnt = ARM7REG(2);
+			if (step && cnt > 0u && cnt <= 0x7FFFFFFFu) {
+				UINT32 dst = ARM7REG(0);
+				if ((dst & (step - 1u)) == 0u) {
+					UINT32 a = dst & 0x7FFFFFFFu;
+					UINT32 pg = a >> 12;
+					UINT32 idx = pg & ARM9_TLB_MASK;
+					UINT8 *dp = g_arm9_tlb_ptr[1][idx];
+					if (g_arm9_tlb_tag[1][idx] == pg && dp != NULL) {
+						UINT32 k = cnt;
+						UINT32 pg_rem = (0x1000u - (a & 0xFFFu)) / step;
+						UINT32 cyc_rem = (UINT32)(ARM7_ICOUNT - 32) / 11u;
+						if (pg_rem < k) k = pg_rem;
+						if (cyc_rem < k) k = cyc_rem;
+						if (k > 0u) {
+							UINT32 val = ARM7REG(1);
+							UINT8 *out = dp + (a & 0xFFFu);
+							if (step == 1u) {
+								memset(out, (int)(val & 0xFFu), k);
+							} else if (step == 2u) {
+								UINT16 v16 = BURN_ENDIAN_SWAP_INT16((UINT16)val);
+								UINT16 *p16 = (UINT16 *)out;
+								for (UINT32 i = 0; i < k; i++) p16[i] = v16;
+							} else {
+								UINT32 v32 = BURN_ENDIAN_SWAP_INT32(val);
+								UINT32 *p32 = (UINT32 *)out;
+								for (UINT32 i = 0; i < k; i++) p32[i] = v32;
+							}
+							ARM7REG(0) = dst + k * step;
+							ARM7REG(3) = cnt - (k - 1u);
+							ARM7REG(2) = cnt - k;
+							ARM7_ICOUNT -= (INT32)(k * 11u);
+							arm9_spin_gen++;
+							g_arm9_coal_iters += k;
+							return k;
+						}
+					}
+				}
+			}
+		}
+		return 0;
+	}
+
+	/* Pattern D: ddpdojt 32-bit counter memcpy8/16/32 (bne -6, span=16, 14 cyc/iter) */
+	if (br_insn == 0x1afffffau && span == 16u) {
+		UINT32 w0 = arm9_ppc_ld32(f_page, base_off);
+		UINT32 w1 = arm9_ppc_ld32(f_page, base_off + 4u);
+		UINT32 w2 = arm9_ppc_ld32(f_page, base_off + 8u);
+		UINT32 w3 = arm9_ppc_ld32(f_page, base_off + 12u);
+		if (w2 == 0xe1b03002u && w3 == 0xe2422001u) {
+			UINT32 step = (w0 == 0xe4d13001u && w1 == 0xe4c03001u) ? 1u :
+			              (w0 == 0xe0d130b2u && w1 == 0xe0c030b2u) ? 2u :
+			              (w0 == 0xe4913004u && w1 == 0xe4803004u) ? 4u : 0u;
+			UINT32 cnt = ARM7REG(2);
+			if (step && cnt > 0u && cnt <= 0x7FFFFFFFu) {
+				UINT32 src = ARM7REG(1), dst = ARM7REG(0);
+				if (((src | dst) & (step - 1u)) == 0u) {
+					UINT32 sa = src & 0x7FFFFFFFu, da = dst & 0x7FFFFFFFu;
+					UINT32 spg = sa >> 12, dpg = da >> 12;
+					UINT32 sidx = spg & ARM9_TLB_MASK, didx = dpg & ARM9_TLB_MASK;
+					UINT8 *sp = g_arm9_tlb_ptr[0][sidx];
+					UINT8 *dp = g_arm9_tlb_ptr[1][didx];
+					if (g_arm9_tlb_tag[0][sidx] == spg && sp && g_arm9_tlb_tag[1][didx] == dpg && dp) {
+						UINT32 k = cnt;
+						UINT32 srem = (0x1000u - (sa & 0xFFFu)) / step;
+						UINT32 drem = (0x1000u - (da & 0xFFFu)) / step;
+						UINT32 crem = (UINT32)(ARM7_ICOUNT - 32) / 14u;
+						if (srem < k) k = srem;
+						if (drem < k) k = drem;
+						if (crem < k) k = crem;
+						UINT32 bytes = k * step;
+						UINT8 *in = sp + (sa & 0xFFFu), *out = dp + (da & 0xFFFu);
+						if (k > 0u && (out + bytes <= in || in + bytes <= out)) {
+							memcpy(out, in, bytes);
+							ARM7REG(1) = src + bytes;
+							ARM7REG(0) = dst + bytes;
+							ARM7REG(3) = cnt - (k - 1u);
+							ARM7REG(2) = cnt - k;
+							ARM7_ICOUNT -= (INT32)(k * 14u);
+							arm9_spin_gen++;
+							g_arm9_coal_iters += k;
+							return k;
+						}
+					}
+				}
+			}
+		} else if (w0 == 0xe490c004u && w1 == 0xe481c004u && w2 == 0xe1b0c003u && w3 == 0xe2433001u) {
+			UINT32 cnt = ARM7REG(3);
+			if (cnt > 0u && cnt <= 0x7FFFFFFFu) {
+				UINT32 src = ARM7REG(0), dst = ARM7REG(1);
+				if (((src | dst) & 3u) == 0u) {
+					UINT32 sa = src & 0x7FFFFFFFu, da = dst & 0x7FFFFFFFu;
+					UINT32 spg = sa >> 12, dpg = da >> 12;
+					UINT32 sidx = spg & ARM9_TLB_MASK, didx = dpg & ARM9_TLB_MASK;
+					UINT8 *sp = g_arm9_tlb_ptr[0][sidx];
+					UINT8 *dp = g_arm9_tlb_ptr[1][didx];
+					if (g_arm9_tlb_tag[0][sidx] == spg && sp && g_arm9_tlb_tag[1][didx] == dpg && dp) {
+						UINT32 k = cnt;
+						UINT32 srem = (0x1000u - (sa & 0xFFFu)) >> 2;
+						UINT32 drem = (0x1000u - (da & 0xFFFu)) >> 2;
+						UINT32 crem = (UINT32)(ARM7_ICOUNT - 32) / 14u;
+						if (srem < k) k = srem;
+						if (drem < k) k = drem;
+						if (crem < k) k = crem;
+						UINT32 bytes = k << 2;
+						UINT8 *in = sp + (sa & 0xFFFu), *out = dp + (da & 0xFFFu);
+						if (k > 0u && (out + bytes <= in || in + bytes <= out)) {
+							memcpy(out, in, bytes);
+							ARM7REG(0) = src + bytes;
+							ARM7REG(1) = dst + bytes;
+							SET_REGISTER(12, cnt - (k - 1u));
+							ARM7REG(3) = cnt - k;
+							ARM7_ICOUNT -= (INT32)(k * 14u);
+							arm9_spin_gen++;
+							g_arm9_coal_iters += k;
+							return k;
+						}
+					}
+				}
+			}
+		}
+		return 0;
+	}
+
+	/* Pattern E: Delay countdown loop (movs r1,r0; sub r0,r0,#1; bne -4, 9 cyc/iter) */
+	if (br_insn == 0x1afffffcu && span == 8u) {
+		if (arm9_ppc_ld32(f_page, base_off) == 0xe1b01000u &&
+		    arm9_ppc_ld32(f_page, base_off + 4u) == 0xe2400001u) {
+			UINT32 cnt = ARM7REG(0);
+			if (cnt > 0u && cnt <= 0x7FFFFFFFu) {
+				UINT32 k = cnt;
+				UINT32 crem = (UINT32)(ARM7_ICOUNT - 32) / 9u;
+				if (crem < k) k = crem;
+				if (k > 0u) {
+					ARM7REG(1) = cnt - (k - 1u);
+					ARM7REG(0) = cnt - k;
+					ARM7_ICOUNT -= (INT32)(k * 9u);
+					g_arm9_coal_iters += k;
+					return k;
+				}
+			}
+		}
+		return 0;
+	}
+
+	/* Pattern F: Boot word clear (bcc -5, span=12, 11 cyc/iter) */
+	if (br_insn == 0x3afffffbu && span == 12u) {
+		UINT32 w0 = arm9_ppc_ld32(f_page, base_off);
+		UINT32 w1 = arm9_ppc_ld32(f_page, base_off + 4u);
+		UINT32 w2 = arm9_ppc_ld32(f_page, base_off + 8u);
+		int variant = (w0 == 0xe4831004u && w1 == 0xe28cc001u && w2 == 0xe15c0002u) ? 1 :
+		              (w0 == 0xe4854004u && w1 == 0xe2866001u && w2 == 0xe3560802u) ? 2 : 0;
+		if (variant) {
+			UINT32 idx_v = (variant == 1) ? GET_REGISTER(12) : ARM7REG(6);
+			UINT32 lim_v = (variant == 1) ? ARM7REG(2) : 0x20000u;
+			UINT32 dst   = (variant == 1) ? ARM7REG(3) : ARM7REG(5);
+			UINT32 val   = (variant == 1) ? ARM7REG(1) : ARM7REG(4);
+			if (idx_v < lim_v && (lim_v - idx_v) > 1u && (dst & 3u) == 0u) {
+				UINT32 a = dst & 0x7FFFFFFFu;
+				UINT32 pg = a >> 12;
+				UINT32 idx = pg & ARM9_TLB_MASK;
+				UINT8 *dp = g_arm9_tlb_ptr[1][idx];
+				if (g_arm9_tlb_tag[1][idx] == pg && dp) {
+					UINT32 k = lim_v - idx_v - 1u;
+					UINT32 pg_rem = (0x1000u - (a & 0xFFFu)) >> 2;
+					UINT32 crem = (UINT32)(ARM7_ICOUNT - 32) / 11u;
+					if (pg_rem < k) k = pg_rem;
+					if (crem < k) k = crem;
+					if (k > 0u) {
+						UINT32 v32 = BURN_ENDIAN_SWAP_INT32(val);
+						UINT32 *p32 = (UINT32 *)(dp + (a & 0xFFFu));
+						for (UINT32 i = 0; i < k; i++) p32[i] = v32;
+						if (variant == 1) {
+							ARM7REG(3) = dst + (k << 2);
+							SET_REGISTER(12, idx_v + k);
+						} else {
+							ARM7REG(5) = dst + (k << 2);
+							ARM7REG(6) = idx_v + k;
+						}
+						ARM7_ICOUNT -= (INT32)(k * 11u);
+						arm9_spin_gen++;
+						g_arm9_coal_iters += k;
+						return k;
+					}
+				}
+			}
+		}
+		return 0;
+	}
+
+	return 0;
+}
+
+static UINT32 arm9_try_coalesce_thumb_slot_scan(UINT32 br_pc, UINT32 tgt_pc, UINT32 br_insn, const UINT8 *f_page, INT32 *t_ic_ptr)
+{
+	if (!f_page || *t_ic_ptr <= 96) return 0;
+	if ((tgt_pc >> 12) != (br_pc >> 12)) return 0;
+	const UINT32 to = tgt_pc & 0x0FFEu;
+	const UINT32 bo = br_pc & 0x0FFEu;
+	const UINT32 span = br_pc - tgt_pc;
+
+	/* Pattern T1: orleg2 & kov2nl 112-slot (0x70) dirty-slot scan (43 cyc/slot) */
+	if (br_insn == 0xdbe8u && span == 0x2Cu) {
+		if (arm9_ppc_ld16(f_page, to)       == 0x7805u &&
+		    arm9_ppc_ld16(f_page, to + 2u)  == 0x2d02u &&
+		    arm9_ppc_ld16(f_page, to + 4u)  == 0xd10du &&
+		    arm9_ppc_ld16(f_page, bo - 10u) == 0x300cu &&
+		    arm9_ppc_ld16(f_page, bo - 8u)  == 0x1c5du &&
+		    arm9_ppc_ld16(f_page, bo - 6u)  == 0x042bu &&
+		    arm9_ppc_ld16(f_page, bo - 4u)  == 0x0c1bu &&
+		    arm9_ppc_ld16(f_page, bo - 2u)  == 0x2b70u) {
+			UINT32 idx_v = ARM7REG(3);
+			if (idx_v < 0x6Fu) {
+				UINT32 ptr = ARM7REG(0);
+				UINT32 max_k = 0x6Fu - idx_v;
+				UINT32 cyc_k = (UINT32)(*t_ic_ptr - 48) / 43u;
+				if (cyc_k < max_k) max_k = cyc_k;
+				UINT32 k = 0u;
+				UINT32 cur_p = ptr;
+				for (; k < max_k; k++) {
+					UINT32 a = cur_p & 0x7FFFFFFFu;
+					UINT32 pg = a >> 12;
+					UINT32 tidx = pg & ARM9_TLB_MASK;
+					UINT8 *rp = g_arm9_tlb_ptr[0][tidx];
+					if (g_arm9_tlb_tag[0][tidx] != pg || !rp) break;
+					if (rp[a & 0x0FFFu] == 2u) break;
+					cur_p += 12u;
+				}
+				if (k > 0u) {
+					ARM7REG(0) = cur_p;
+					ARM7REG(3) = idx_v + k;
+					ARM7REG(5) = idx_v + k;
+					*t_ic_ptr -= (INT32)(k * 43u);
+					g_arm9_coal_iters += k;
+					return k;
+				}
+			}
+		}
+		return 0;
+	}
+
+	/* Pattern T2: ddpdojt 112-slot (0x70) dirty-slot scan (49 cyc/slot) */
+	if (br_insn == 0xe5e1u && span == 0x43Au) {
+		if (arm9_ppc_ld16(f_page, to)         == 0x7814u &&
+		    arm9_ppc_ld16(f_page, to + 2u)    == 0x2c02u &&
+		    arm9_ppc_ld16(f_page, to + 4u)    == 0xd179u &&
+		    arm9_ppc_ld16(f_page, to + 0xFAu) == 0xe198u &&
+		    arm9_ppc_ld16(f_page, bo - 12u)   == 0x320cu &&
+		    arm9_ppc_ld16(f_page, bo - 10u)   == 0x1c5cu &&
+		    arm9_ppc_ld16(f_page, bo - 8u)    == 0x0423u &&
+		    arm9_ppc_ld16(f_page, bo - 6u)    == 0x0c1bu &&
+		    arm9_ppc_ld16(f_page, bo - 4u)    == 0x2b70u &&
+		    arm9_ppc_ld16(f_page, bo - 2u)    == 0xda00u) {
+			UINT32 idx_v = ARM7REG(3);
+			if (idx_v < 0x6Fu) {
+				UINT32 ptr = ARM7REG(2);
+				UINT32 max_k = 0x6Fu - idx_v;
+				UINT32 cyc_k = (UINT32)(*t_ic_ptr - 64) / 49u;
+				if (cyc_k < max_k) max_k = cyc_k;
+				UINT32 k = 0u;
+				UINT32 cur_p = ptr;
+				for (; k < max_k; k++) {
+					UINT32 a = cur_p & 0x7FFFFFFFu;
+					UINT32 pg = a >> 12;
+					UINT32 tidx = pg & ARM9_TLB_MASK;
+					UINT8 *rp = g_arm9_tlb_ptr[0][tidx];
+					if (g_arm9_tlb_tag[0][tidx] != pg || !rp) break;
+					if (rp[a & 0x0FFFu] == 2u) break;
+					cur_p += 12u;
+				}
+				if (k > 0u) {
+					ARM7REG(2) = cur_p;
+					ARM7REG(3) = idx_v + k;
+					ARM7REG(4) = idx_v + k;
+					*t_ic_ptr -= (INT32)(k * 49u);
+					g_arm9_coal_iters += k;
+					return k;
+				}
+			}
+		}
+		return 0;
+	}
+
+	return 0;
+}
+#endif
 
 // I could prob. convert to macro, but Switchmode shouldn't occur that often in emulated code..
 ARM7_INLINE void SwitchMode(int cpsr_mode_val)
 {
+#if defined(ARM9_MODE) && ARM9_MODE
+    arm9_spin_gen++;
+#endif
     UINT32 cspr = GET_CPSR & ~MODE_FLAG;
     SET_CPSR(cspr | cpsr_mode_val);
 }
@@ -707,6 +1282,7 @@ static void arm7_check_irq_state(void)
 static void arm7_burn_until_irq(int state)
 {
 	burn_until_irq = state;
+	if (state) ARM7_ICOUNT = 0;
 }
 
 // CPU - SET IRQ LINE
