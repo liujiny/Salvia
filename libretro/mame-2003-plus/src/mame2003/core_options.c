@@ -829,7 +829,11 @@ static struct retro_core_option_v2_definition option_def_stv_video_threads = {
       { "4",        NULL },
       { NULL, NULL },
    },
+#if defined(_XBOX) || defined(_XBOX360)
+   "3"
+#else
    "disabled"
+#endif
 };
 
 static struct retro_core_option_v2_definition option_def_adsp_dynarec = {
@@ -1143,6 +1147,11 @@ void update_variables(bool first_time)
   struct retro_variable var;
   int index;
   bool reset_control_descriptions = false;
+
+#if defined(_XBOX) || defined(_XBOX360)
+  if (first_time)
+    options.stv_video_threads = 3;
+#endif
 
   for(index = 0; index < OPT_end; index++)
   {

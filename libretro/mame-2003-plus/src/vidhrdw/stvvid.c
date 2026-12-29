@@ -127,7 +127,10 @@ static void log_masked(int mask, const char *fmt, ...) { (void)mask; (void)fmt; 
 	work in a DLL loaded at run time. The state is thread local even with
 	the option off, so an emulated TLS would slow every game down.
 */
-#if defined(HAVE_THREADS) && !defined(VITA) && !defined(PSP) && !defined(_3DS) && !defined(GEKKO) && \
+#if defined(_XBOX) || defined(_XBOX360)
+/* Xbox 360 XEX is statically linked (no WinXP LoadLibrary TLS issue) and has 3 physical cores. */
+#define STV_VIDEO_THREADS 1
+#elif defined(HAVE_THREADS) && !defined(VITA) && !defined(PSP) && !defined(_3DS) && !defined(GEKKO) && \
 	!(defined(__MINGW32__) && !defined(__clang__)) && !(defined(_MSC_VER) && _MSC_VER < 1900)
 #define STV_VIDEO_THREADS 1
 #if defined(__has_feature)
@@ -5972,7 +5975,7 @@ static struct vdp2_window_span { int gen, key, n; int a[5], b[5]; } vdp2_window_
 
 static const struct vdp2_window_span *vdp2_window_spans_get(int y)
 {
-	static struct vdp2_window_span outside;	/* lines past the cache: not cached */
+	static VDP2_TLS struct vdp2_window_span outside;	/* lines past the cache: not cached */
 	const int en0 = current_tilemap.window_control.enabled[0];
 	const int en1 = current_tilemap.window_control.enabled[1];
 	const int out0 = !current_tilemap.window_control.area[0];
@@ -10277,25 +10280,7 @@ static void vdp2_render_layers(struct mame_bitmap *bitmap, const struct rectangl
 }
 
 #ifdef STV_VIDEO_THREADS
-#include <rthreads/rthreads.h>
-
 #define VDP2_MAX_THREADS	4
-
-/* the band workers: band 0 is the main thread's, worker i draws band i */
-static struct
-{
-	sthread_t *thread[VDP2_MAX_THREADS];
-	int index[VDP2_MAX_THREADS];
-	slock_t *lock;
-	scond_t *start, *done;
-	int workers;		/* threads started */
-	int gen;			/* job number */
-	int bands;			/* bands of the job */
-	int pending;		/* worker bands not drawn yet */
-	int quit;
-	struct mame_bitmap *bitmap;
-	struct rectangle band[VDP2_MAX_THREADS];
-} vdp2_mt;
 
 /*
 	Thread i draws the strips i, i + n, i + 2n... of VDP2_STRIP lines:
@@ -10320,6 +10305,182 @@ static void vdp2_render_band(struct mame_bitmap *bitmap, const struct rectangle 
 	}
 	vdp2_band_index = -1;
 }
+
+#if defined(_XBOX) || defined(_XBOX360)
+#include <xtl.h>
+
+/* Native Xbox 360 worker pool: avoids rthreads overhead and pins workers to
+   HW4 (Core 2), HW2 (Core 1, idle during VDP2 render), HW5 (Core 2 SMT),
+   keeping clear of the main thread (Core 0) and audio worker (HW3). */
+static struct
+{
+	HANDLE thread[VDP2_MAX_THREADS];
+	HANDLE start_ev[VDP2_MAX_THREADS];
+	HANDLE done_ev;
+	int index[VDP2_MAX_THREADS];
+	int workers;
+	volatile LONG pending;
+	volatile LONG quit;
+	int bands;
+	struct mame_bitmap *bitmap;
+	struct rectangle band[VDP2_MAX_THREADS];
+} vdp2_mt;
+
+static DWORD WINAPI vdp2_band_worker(LPVOID arg)
+{
+	const int i = *(const int *)arg;
+	for (;;)
+	{
+		WaitForSingleObject(vdp2_mt.start_ev[i], INFINITE);
+		MemoryBarrier();
+		if (vdp2_mt.quit)
+			break;
+		if (i < vdp2_mt.bands)
+		{
+			struct rectangle screen = vdp2_mt.band[0];
+			struct mame_bitmap *bitmap = vdp2_mt.bitmap;
+			int bands = vdp2_mt.bands;
+			vdp2_render_band(bitmap, &screen, i, bands);
+			MemoryBarrier();
+			if (InterlockedDecrement(&vdp2_mt.pending) == 0)
+				SetEvent(vdp2_mt.done_ev);
+		}
+	}
+	return 0;
+}
+
+static void vdp2_threads_stop(void)
+{
+	int i;
+	if (!vdp2_mt.done_ev && !vdp2_mt.workers)
+		return;
+	vdp2_mt.quit = 1;
+	MemoryBarrier();
+	for (i = 1; i <= vdp2_mt.workers; i++)
+	{
+		if (vdp2_mt.start_ev[i])
+			SetEvent(vdp2_mt.start_ev[i]);
+	}
+	for (i = 1; i <= vdp2_mt.workers; i++)
+	{
+		if (vdp2_mt.thread[i])
+		{
+			WaitForSingleObject(vdp2_mt.thread[i], INFINITE);
+			CloseHandle(vdp2_mt.thread[i]);
+		}
+		if (vdp2_mt.start_ev[i])
+			CloseHandle(vdp2_mt.start_ev[i]);
+	}
+	if (vdp2_mt.done_ev)
+		CloseHandle(vdp2_mt.done_ev);
+	memset(&vdp2_mt, 0, sizeof(vdp2_mt));
+	for (i = 0; i < VDP2_MAX_THREADS; i++)
+	{
+		free(vdp2_band_decoded[i]);
+		vdp2_band_decoded[i] = NULL;
+		vdp2_band_decoded_count[i] = 0;
+	}
+}
+
+static int vdp2_render_threaded(struct mame_bitmap *bitmap, const struct rectangle *cliprect)
+{
+	static const DWORD hw_threads[VDP2_MAX_THREADS] = { 0, 4, 2, 5 };
+	int bands = options.stv_video_threads, i;
+
+	if (bands > VDP2_MAX_THREADS)
+		bands = VDP2_MAX_THREADS;
+	if (!vdp2_mt.done_ev)
+	{
+		vdp2_mt.done_ev = CreateEvent(NULL, FALSE, FALSE, NULL);
+		if (!vdp2_mt.done_ev)
+			return 0;
+	}
+	while (vdp2_mt.workers < bands - 1)
+	{
+		HANDLE ev, th;
+		i = vdp2_mt.workers + 1;
+		ev = CreateEvent(NULL, FALSE, FALSE, NULL);
+		if (!ev)
+			break;
+		vdp2_mt.index[i] = i;
+		vdp2_mt.start_ev[i] = ev;
+		th = CreateThread(NULL, 128 * 1024, vdp2_band_worker, &vdp2_mt.index[i], CREATE_SUSPENDED, NULL);
+		if (!th)
+		{
+			CloseHandle(ev);
+			vdp2_mt.start_ev[i] = NULL;
+			break;
+		}
+		XSetThreadProcessor(th, hw_threads[i]);
+		SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
+		vdp2_mt.thread[i] = th;
+		vdp2_mt.workers++;
+		ResumeThread(th);
+	}
+	if (bands > vdp2_mt.workers + 1)
+		bands = vdp2_mt.workers + 1;
+	if (bands < 2)
+		return 0;
+	for (i = 0; i < bands; i++)
+		if (!vdp2_band_decoded[i])
+		{
+			vdp2_band_decoded[i] = (UINT32 *)malloc(VDP2_DECODED_MAX * sizeof(UINT32));
+			if (!vdp2_band_decoded[i])
+				return 0;
+		}
+
+	/* the rotation plane caches first, alone */
+	vdp2_render_mode = VDP2_RENDER_PREPASS;
+	vdp2_render_layers(bitmap, cliprect, 0);
+
+	/* then the bands */
+	vdp2_render_mode = VDP2_RENDER_BAND;
+	vdp2_mt.band[0] = *cliprect;
+	vdp2_mt.bitmap = bitmap;
+	vdp2_mt.bands = bands;
+	vdp2_mt.pending = bands - 1;
+	MemoryBarrier();
+	for (i = 1; i < bands; i++)
+		SetEvent(vdp2_mt.start_ev[i]);
+
+	vdp2_render_band(bitmap, cliprect, 0, bands);
+
+	WaitForSingleObject(vdp2_mt.done_ev, INFINITE);
+	MemoryBarrier();
+
+	/* the elements the strips decoded are up to date now */
+	for (i = 0; i < bands; i++)
+	{
+		int k;
+		for (k = 0; k < vdp2_band_decoded_count[i]; k++)
+		{
+			UINT32 e = vdp2_band_decoded[i][k];
+			stv_gfx[e >> 24].dirty[e & 0xffffff] = 0;
+		}
+		vdp2_band_decoded_count[i] = 0;
+	}
+	vdp2_render_mode = VDP2_RENDER_NORMAL;
+	return 1;
+}
+
+#else
+#include <rthreads/rthreads.h>
+
+/* the band workers: band 0 is the main thread's, worker i draws band i */
+static struct
+{
+	sthread_t *thread[VDP2_MAX_THREADS];
+	int index[VDP2_MAX_THREADS];
+	slock_t *lock;
+	scond_t *start, *done;
+	int workers;		/* threads started */
+	int gen;			/* job number */
+	int bands;			/* bands of the job */
+	int pending;		/* worker bands not drawn yet */
+	int quit;
+	struct mame_bitmap *bitmap;
+	struct rectangle band[VDP2_MAX_THREADS];
+} vdp2_mt;
 
 static void vdp2_band_worker(void *arg)
 {
@@ -10444,6 +10605,7 @@ static int vdp2_render_threaded(struct mame_bitmap *bitmap, const struct rectang
 	vdp2_render_mode = VDP2_RENDER_NORMAL;
 	return 1;
 }
+#endif
 #endif
 
 /* the VDP2 screen, drawn at the end of the active display as MAME does */
