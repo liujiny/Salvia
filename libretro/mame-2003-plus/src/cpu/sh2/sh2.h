@@ -78,6 +78,7 @@ int sh2_jit_available(void);
 void sh2_jit_add_fastram(offs_t start, offs_t end, int readonly, void *base);
 void sh2_jit_set(int enable);
 void sh2_jit_ram_written(UINT32 address, UINT32 bytes);
+void sh2_get_fastram_pages(int cpunum, UINT8 ***rpage, UINT8 ***wpage);
 extern int sh2_jit_code_present;
 
 extern void sh2_init(void);

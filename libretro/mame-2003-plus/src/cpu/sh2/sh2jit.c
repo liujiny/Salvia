@@ -2209,14 +2209,183 @@ static INLINE int sh2_jit_run(void)
 	return 1;
 }
 
+static void sh2_interp_reset_pages(int cpunum)
+{
+	if (cpunum >= 0 && cpunum < MAX_CPU && !jit_enabled)
+	{
+		free(jit_rpage[cpunum]);
+		free(jit_wpage[cpunum]);
+		free(jit_wbase[cpunum]);
+		jit_rpage[cpunum] = jit_wpage[cpunum] = jit_wbase[cpunum] = NULL;
+	}
+}
+
+static INLINE void sh2_interp_ensure_pages(void)
+{
+	if (!sh2.jit_rpage && jit_ram_count)
+	{
+		int cpu = sh2.cpu_number;
+		if (cpu >= 0 && cpu < MAX_CPU)
+		{
+			if (!jit_rpage[cpu])
+				jit_build_pages(cpu);
+			sh2.jit_rpage = jit_rpage[cpu];
+			sh2.jit_wpage = jit_wpage[cpu];
+		}
+	}
+}
+
+void sh2_get_fastram_pages(int cpunum, UINT8 ***rpage, UINT8 ***wpage)
+{
+	if (cpunum >= 0 && cpunum < MAX_CPU && jit_ram_count)
+	{
+		if (!jit_rpage[cpunum])
+			jit_build_pages(cpunum);
+		if (rpage) *rpage = jit_rpage[cpunum];
+		if (wpage) *wpage = jit_wpage[cpunum];
+		return;
+	}
+	if (rpage) *rpage = NULL;
+	if (wpage) *wpage = NULL;
+}
+
 #else	/* !SH2JIT_SUPPORTED */
+
+#define SH2_INTERP_MAX_FASTRAM	8
+#define SH2_INTERP_PAGE_SHIFT	12
+#define SH2_INTERP_PAGES		((AM + 1) >> SH2_INTERP_PAGE_SHIFT)
+
+struct sh2_interp_fastram
+{
+	offs_t	start, end;
+	UINT8	*base;
+	int		readonly;
+};
+
+static struct sh2_interp_fastram sh2_fast_ram[SH2_INTERP_MAX_FASTRAM];
+static int sh2_fast_ram_count;
+static UINT8 **sh2_fast_rpage[MAX_CPU];
+static UINT8 **sh2_fast_wpage[MAX_CPU];
+static UINT8 sh2_fast_built[MAX_CPU];
 
 int sh2_jit_code_present;
 static const int jit_enabled = 0;
 static INLINE int sh2_jit_run(void) { return 0; }
 static void jit_flush(void) { }
-void sh2_jit_ram_written(UINT32 address, UINT32 bytes) { }
-void sh2_jit_add_fastram(offs_t start, offs_t end, int readonly, void *base) { }
-void sh2_jit_set(int enable) { }
+void sh2_jit_ram_written(UINT32 address, UINT32 bytes) { (void)address; (void)bytes; }
+
+static INLINE struct sh2_interp_fastram *sh2_interp_find_ram(UINT32 address, UINT32 size)
+{
+	int i;
+	for (i = 0; i < sh2_fast_ram_count; i++)
+		if (address >= sh2_fast_ram[i].start && address + size - 1 <= sh2_fast_ram[i].end)
+			return &sh2_fast_ram[i];
+	return NULL;
+}
+
+static int sh2_interp_build_pages(int cpunum)
+{
+	UINT32 p;
+
+	sh2_fast_built[cpunum] = 1;
+	sh2_fast_rpage[cpunum] = (UINT8 **)calloc(SH2_INTERP_PAGES, sizeof(UINT8 *));
+	sh2_fast_wpage[cpunum] = (UINT8 **)calloc(SH2_INTERP_PAGES, sizeof(UINT8 *));
+	if (!sh2_fast_rpage[cpunum] || !sh2_fast_wpage[cpunum])
+	{
+		free(sh2_fast_rpage[cpunum]);
+		free(sh2_fast_wpage[cpunum]);
+		sh2_fast_rpage[cpunum] = sh2_fast_wpage[cpunum] = NULL;
+		return 0;
+	}
+	for (p = 0; p < SH2_INTERP_PAGES; p++)
+	{
+		UINT32 start = p << SH2_INTERP_PAGE_SHIFT, a;
+		struct sh2_interp_fastram *ram = sh2_interp_find_ram(start, 1 << SH2_INTERP_PAGE_SHIFT);
+		int rd = 1, wr;
+		UINT8 *host;
+
+		if (!ram)
+			continue;
+		host = ram->base + (start - ram->start);
+		wr = !ram->readonly;
+		for (a = 0; a < (1 << SH2_INTERP_PAGE_SHIFT) && (rd || wr); a += 4)
+		{
+			if ((UINT8 *)memory_get_read_ptr(cpunum, start + a) != host + a
+			 || (UINT8 *)memory_get_read_ptr(cpunum, start + a + 3) != host + a + 3)
+				rd = 0;
+			if (wr && ((UINT8 *)memory_get_write_ptr(cpunum, start + a) != host + a
+			        || (UINT8 *)memory_get_write_ptr(cpunum, start + a + 3) != host + a + 3))
+				wr = 0;
+		}
+		if (rd)
+			sh2_fast_rpage[cpunum][p] = host;
+		if (wr)
+			sh2_fast_wpage[cpunum][p] = host;
+	}
+	return 1;
+}
+
+static void sh2_interp_reset_pages(int cpunum)
+{
+	if (cpunum >= 0 && cpunum < MAX_CPU)
+	{
+		free(sh2_fast_rpage[cpunum]);
+		free(sh2_fast_wpage[cpunum]);
+		sh2_fast_rpage[cpunum] = NULL;
+		sh2_fast_wpage[cpunum] = NULL;
+		sh2_fast_built[cpunum] = 0;
+	}
+}
+
+static INLINE void sh2_interp_ensure_pages(void)
+{
+	if (!sh2.jit_rpage && sh2_fast_ram_count)
+	{
+		int cpu = sh2.cpu_number;
+		if (cpu >= 0 && cpu < MAX_CPU)
+		{
+			if (!sh2_fast_built[cpu])
+				sh2_interp_build_pages(cpu);
+			sh2.jit_rpage = sh2_fast_rpage[cpu];
+			sh2.jit_wpage = sh2_fast_wpage[cpu];
+		}
+	}
+}
+
+void sh2_get_fastram_pages(int cpunum, UINT8 ***rpage, UINT8 ***wpage)
+{
+	if (cpunum >= 0 && cpunum < MAX_CPU && sh2_fast_ram_count)
+	{
+		if (!sh2_fast_built[cpunum])
+			sh2_interp_build_pages(cpunum);
+		if (rpage) *rpage = sh2_fast_rpage[cpunum];
+		if (wpage) *wpage = sh2_fast_wpage[cpunum];
+		return;
+	}
+	if (rpage) *rpage = NULL;
+	if (wpage) *wpage = NULL;
+}
+
+void sh2_jit_add_fastram(offs_t start, offs_t end, int readonly, void *base)
+{
+	if (sh2_fast_ram_count >= SH2_INTERP_MAX_FASTRAM || (start & 3) || ((end + 1) & 3) || !base)
+		return;
+	sh2_fast_ram[sh2_fast_ram_count].start = start & AM;
+	sh2_fast_ram[sh2_fast_ram_count].end = end & AM;
+	sh2_fast_ram[sh2_fast_ram_count].base = (UINT8 *)base;
+	sh2_fast_ram[sh2_fast_ram_count].readonly = readonly;
+	sh2_fast_ram_count++;
+}
+
+void sh2_jit_set(int enable)
+{
+	if (!enable)
+	{
+		int i;
+		for (i = 0; i < MAX_CPU; i++)
+			sh2_interp_reset_pages(i);
+		sh2_fast_ram_count = 0;
+	}
+}
 
 #endif	/* SH2JIT_SUPPORTED */

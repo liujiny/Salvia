@@ -2827,6 +2827,75 @@ static UINT32 scu_dma_block(UINT32 *src, UINT32 *dst, UINT32 size, int src_add, 
 {
 	UINT32 count = 0, words = 0;
 	int cbus = scu_dma_bus(*dst) == 3;
+	UINT32 sstep = (UINT32)(src_add >> 1);
+	UINT32 dstep = (UINT32)(cbus ? 2 : dst_add);
+
+	/* Fast page-direct memcpy path when src and dst advance linearly by 2 bytes
+	   and both hit verified FastRAM pages (skips VDP1/VDP2 VRAM handlers safely). */
+	if (sstep == 2 && dstep == 2 && size >= 8)
+	{
+		UINT8 **rp = NULL, **wp = NULL;
+		sh2_get_fastram_pages(0, &rp, &wp);
+		if (rp && wp)
+		{
+			UINT32 total_bytes = (size + 1) & ~1u;
+			UINT32 s = *src;
+			UINT32 d = *dst;
+			while (count < total_bytes)
+			{
+				UINT32 sa = s & 0x07fffffe;
+				UINT32 da = d & 0x07fffffe;
+				UINT8 *sp = rp[sa >> 12];
+				UINT8 *dp = wp[da >> 12];
+#ifdef MSB_FIRST
+				int aligned_ok = 1;
+#else
+				int aligned_ok = ((sa & 3) == 0 && (da & 3) == 0 && (total_bytes - count) >= 4);
+#endif
+				if (sp && dp && aligned_ok)
+				{
+					UINT32 soff = sa & 0xffe;
+					UINT32 doff = da & 0xffe;
+					UINT32 rem = total_bytes - count;
+					UINT32 srem = 0x1000 - soff;
+					UINT32 drem = 0x1000 - doff;
+					UINT32 chunk = rem;
+					if (srem < chunk) chunk = srem;
+					if (drem < chunk) chunk = drem;
+#ifndef MSB_FIRST
+					chunk &= ~3u;
+#endif
+					if (chunk > 0)
+					{
+						if (dp + doff + chunk <= sp + soff || sp + soff + chunk <= dp + doff)
+							memcpy(dp + doff, sp + soff, chunk);
+						else
+							memmove(dp + doff, sp + soff, chunk);
+						if (sh2_jit_code_present)
+							sh2_jit_ram_written(da, chunk);
+						s += chunk;
+						d += chunk;
+						count += chunk;
+						words += chunk >> 1;
+						continue;
+					}
+				}
+				{
+					data16_t data = cpu_readmem32bedw_word(sa);
+					cpu_writemem32bedw_word(da, data);
+					if (sh2_jit_code_present)
+						sh2_jit_ram_written(da, 2);
+					s += 2;
+					d += 2;
+					count += 2;
+					words++;
+				}
+			}
+			*src = s;
+			*dst = d;
+			return words;
+		}
+	}
 
 	do
 	{
@@ -2834,8 +2903,8 @@ static UINT32 scu_dma_block(UINT32 *src, UINT32 *dst, UINT32 size, int src_add, 
 		cpu_writemem32bedw_word(*dst & 0x07fffffe, data);
 		if (sh2_jit_code_present)
 			sh2_jit_ram_written(*dst & 0x07fffffe, 2);
-		*src += src_add >> 1;
-		*dst += cbus ? 2 : dst_add;
+		*src += sstep;
+		*dst += dstep;
 		count += 2;
 		words++;
 	} while (count < size);
@@ -3873,32 +3942,27 @@ DRIVER_INIT ( stv )
 
 	stv_workram_h = auto_malloc (0x100000);
 	stv_workram_l = auto_malloc (0x100000);
-	stv_workram_l = auto_malloc (0x100000);
 	stv_backupram = auto_malloc (0x10000);
 
 	cpu_setbank(3,&stv_workram_h[0x000000]);
 	cpu_setbank(4,&stv_workram_l[0x000000]);
 	cpu_setbank(5,&stv_backupram[0x000000]);
 
-	/* the SH-2 recompiler runs code from, and accesses directly, the BIOS */
-	/* and the work RAMs (the handlers a game installs there stay in use) */
+	/* Register FastRAM regions for both the SH-2 recompiler and the interpreter
+	   4 KB direct-access page tables (any per-game memory handlers stay in use). */
 	sh2_jit_set(0);
-	if (options.sh2_dynarec)
+	sh2_jit_add_fastram(0x00000000, 0x0007ffff, 1, memory_region(REGION_CPU1));
+	sh2_jit_add_fastram(0x00200000, 0x002fffff, 0, stv_workram_l);
+	sh2_jit_add_fastram(0x06000000, 0x060fffff, 0, stv_workram_h);
+	if (memory_region_length(REGION_USER1) >= 4)
 	{
-		sh2_jit_add_fastram(0x00000000, 0x0007ffff, 1, memory_region(REGION_CPU1));
-		sh2_jit_add_fastram(0x00200000, 0x002fffff, 0, stv_workram_l);
-		sh2_jit_add_fastram(0x06000000, 0x060fffff, 0, stv_workram_h);
-		/* the cartridge ROM, as far as it goes (the protection and */
-		/* decompression handlers some games install there stay in use) */
-		if (memory_region_length(REGION_USER1) >= 4)
-		{
-			UINT32 len = memory_region_length(REGION_USER1);
-			if (len > 0x3000000)
-				len = 0x3000000;
-			sh2_jit_add_fastram(0x02000000, 0x02000000 + (len & ~3) - 1, 1, memory_region(REGION_USER1));
-		}
-		sh2_jit_set(1);
+		UINT32 len = memory_region_length(REGION_USER1);
+		if (len > 0x3000000)
+			len = 0x3000000;
+		sh2_jit_add_fastram(0x02000000, 0x02000000 + (len & ~3) - 1, 1, memory_region(REGION_USER1));
 	}
+	if (options.sh2_dynarec)
+		sh2_jit_set(1);
 
 	/* the cartridge space is 0x02000000-0x04ffffff; past the ROMs it reads
 	   as erased flash (MAME's carts are 0x3000000 bytes, 0xff filled) */
@@ -3909,11 +3973,8 @@ DRIVER_INIT ( stv )
 		install_mem_read32_handler(1, end, 0x04ffffff, stv_cart_unmapped_r);
 	}
 
-	/* debug .. watch the command buffer rsgun, cottonbm etc. appear to use to communicate between cpus */
-	install_mem_write32_handler(0, 0x60ffc44, 0x60ffc47, w60ffc44_write );
-	install_mem_write32_handler(0, 0x60ffc48, 0x60ffc4b, w60ffc48_write );
-	install_mem_write32_handler(1, 0x60ffc44, 0x60ffc47, w60ffc44_write );
-	install_mem_write32_handler(1, 0x60ffc48, 0x60ffc4b, w60ffc48_write );
+	/* Removed unused debug-only w60ffc44_write/w60ffc48_write handlers so the
+	   hot 0x060ff000 stack/sync page stays eligible for FastRAM direct writes. */
 
   	smpc_ram[0x23] = DectoBCD((today->tm_year + 1900)/100);
     smpc_ram[0x25] = DectoBCD((today->tm_year + 1900)%100);

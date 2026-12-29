@@ -148,8 +148,16 @@ typedef struct
 	data16_t (*opcode_read)(offs_t pc);
 	data32_t (*dma_read_hook)(UINT32 src, UINT32 dst, data32_t data, int size);
 
-	UINT8	**jit_rpage;	/* sh2jit.c: this CPU's page tables for direct reads and writes */
+	UINT8	**jit_rpage;	/* sh2jit.c / interpreter: this CPU's 4 KB page tables for direct reads and writes */
 	UINT8	**jit_wpage;
+	UINT8	*fetch_page;	/* 1-entry 4 KB opcode fetch page cache */
+	UINT32	fetch_tag;
+	UINT32	spin_pc;		/* read-only polling loop detector (reset each timeslice) */
+	UINT32	spin_delay_tgt;
+	int		spin_icount;
+	int		spin_io;
+	UINT32	spin_r[16];
+	UINT32	spin_sr, spin_gbr, spin_mach, spin_macl, spin_pr;
 } SH2;
 
 int sh2_icount;
@@ -204,48 +212,120 @@ void sh2_jit_verify_store(UINT32 address, int size);
 
 static INLINE data8_t RB(offs_t A)
 {
+	if (A < 0x40000000)
+	{
+		UINT32 a = A & AM;
+		UINT8 **rp = sh2.jit_rpage;
+		if (rp)
+		{
+			UINT8 *p = rp[a >> 12];
+			if (p)
+				return p[BYTE4_XOR_BE(a & 0xfff)];
+		}
+		sh2.spin_io = 1;
+		return cpu_readmem32bedw(a);
+	}
+
 	if (A >= 0xe0000000)
+	{
+		if (A != 0xfffffe10 && A != 0xfffffe11)
+			sh2.spin_io = 1;
 		return sh2_internal_r((A & 0x1fc)>>2, ~(0xff << (((~A) & 3)*8))) >> (((~A) & 3)*8);
+	}
 
 	if (A >= 0xc0000000)
+	{
+		sh2.spin_io = 1;
 		return cpu_readmem32bedw(A);
+	}
 
-	if (A >= 0x40000000)
-		return 0xa5;
-
-	return cpu_readmem32bedw(A & AM);
+	return 0xa5;
 }
 
 static INLINE data16_t RW(offs_t A)
 {
+	if (A < 0x40000000)
+	{
+		UINT32 a = A & AM;
+		UINT8 **rp = sh2.jit_rpage;
+		if (rp && !(a & 1))
+		{
+			UINT8 *p = rp[a >> 12];
+			if (p)
+				return *(const UINT16 *)(p + WORD_XOR_BE(a & 0xffe));
+		}
+		sh2.spin_io = 1;
+		return cpu_readmem32bedw_word(a);
+	}
+
 	if (A >= 0xe0000000)
+	{
+		if (A != 0xfffffe10)
+			sh2.spin_io = 1;
 		return sh2_internal_r((A & 0x1fc)>>2, ~(0xffff << (((~A) & 2)*8))) >> (((~A) & 2)*8);
+	}
 
 	if (A >= 0xc0000000)
+	{
+		sh2.spin_io = 1;
 		return cpu_readmem32bedw_word(A);
+	}
 
-	if (A >= 0x40000000)
-		return 0xa5a5;
-
-	return cpu_readmem32bedw_word(A & AM);
+	return 0xa5a5;
 }
 
 static INLINE data32_t RL(offs_t A)
 {
+	if (A < 0x40000000)
+	{
+		UINT32 a = A & AM;
+		UINT8 **rp = sh2.jit_rpage;
+		if (rp && !(a & 3))
+		{
+			UINT8 *p = rp[a >> 12];
+			if (p)
+				return *(const UINT32 *)(p + (a & 0xffc));
+		}
+		sh2.spin_io = 1;
+		return cpu_readmem32bedw_dword(a);
+	}
+
 	if (A >= 0xe0000000)
+	{
+		sh2.spin_io = 1;
 		return sh2_internal_r((A & 0x1fc)>>2, 0);
+	}
 
 	if (A >= 0xc0000000)
+	{
+		sh2.spin_io = 1;
 		return cpu_readmem32bedw_dword(A);
+	}
 
-	if (A >= 0x40000000)
-		return 0xa5a5a5a5;
-
-  return cpu_readmem32bedw_dword(A & AM);
+	return 0xa5a5a5a5;
 }
 
 static INLINE void WB(offs_t A, data8_t V)
 {
+	sh2.spin_io = 1;
+
+	if (A < 0x40000000)
+	{
+		UINT32 a = A & AM;
+		UINT8 **wp = sh2.jit_wpage;
+		if (wp)
+		{
+			UINT8 *p = wp[a >> 12];
+			if (p)
+			{
+				p[BYTE4_XOR_BE(a & 0xfff)] = V;
+				return;
+			}
+		}
+		cpu_writemem32bedw(a, V);
+		SH2JIT_STORE(a, 1);
+		return;
+	}
 
 	if (A >= 0xe0000000)
 	{
@@ -259,16 +339,30 @@ static INLINE void WB(offs_t A, data8_t V)
 		SH2JIT_STORE(A, 1);
 		return;
 	}
-
-	if (A >= 0x40000000)
-		return;
-
-	cpu_writemem32bedw(A & AM,V);
-	SH2JIT_STORE(A, 1);
 }
 
 static INLINE void WW(offs_t A, data16_t V)
 {
+	sh2.spin_io = 1;
+
+	if (A < 0x40000000)
+	{
+		UINT32 a = A & AM;
+		UINT8 **wp = sh2.jit_wpage;
+		if (wp && !(a & 1))
+		{
+			UINT8 *p = wp[a >> 12];
+			if (p)
+			{
+				*(UINT16 *)(p + WORD_XOR_BE(a & 0xffe)) = V;
+				return;
+			}
+		}
+		cpu_writemem32bedw_word(a, V);
+		SH2JIT_STORE(a, 2);
+		return;
+	}
+
 	if (A >= 0xe0000000)
 	{
 		sh2_internal_w((A & 0x1fc)>>2, V << (((~A) & 2)*8), ~(0xffff << (((~A) & 2)*8)));
@@ -281,16 +375,30 @@ static INLINE void WW(offs_t A, data16_t V)
 		SH2JIT_STORE(A, 2);
 		return;
 	}
-
-	if (A >= 0x40000000)
-		return;
-
-	cpu_writemem32bedw_word(A & AM,V);
-	SH2JIT_STORE(A, 2);
 }
 
 static INLINE void WL(offs_t A, data32_t V)
 {
+	sh2.spin_io = 1;
+
+	if (A < 0x40000000)
+	{
+		UINT32 a = A & AM;
+		UINT8 **wp = sh2.jit_wpage;
+		if (wp && !(a & 3))
+		{
+			UINT8 *p = wp[a >> 12];
+			if (p)
+			{
+				*(UINT32 *)(p + (a & 0xffc)) = V;
+				return;
+			}
+		}
+		cpu_writemem32bedw_dword(a, V);
+		SH2JIT_STORE(a, 4);
+		return;
+	}
+
 	if (A >= 0xe0000000)
 	{
 		sh2_internal_w((A & 0x1fc)>>2, V, 0);
@@ -303,13 +411,119 @@ static INLINE void WL(offs_t A, data32_t V)
 		SH2JIT_STORE(A, 4);
 		return;
 	}
+}
 
-	if (A >= 0x40000000)
+static INLINE UINT16 sh2_fetch_op(UINT32 pc)
+{
+	UINT32 a = pc & AM;
+	UINT32 tag = a >> 12;
+
+	if (tag == sh2.fetch_tag)
+		return *(const UINT16 *)(sh2.fetch_page + WORD_XOR_BE(a & 0xffe));
+
+	if (sh2.jit_rpage)
+	{
+		UINT8 *p = sh2.jit_rpage[tag];
+		if (p)
+		{
+			sh2.fetch_page = p;
+			sh2.fetch_tag = tag;
+			return *(const UINT16 *)(p + WORD_XOR_BE(a & 0xffe));
+		}
+	}
+
+	return sh2.opcode_read ? sh2.opcode_read(pc) : RW(a);
+}
+
+#if BUSY_LOOP_HACKS
+/* SGL VBlank idle counting loop (same 16-op pattern as sh2jit.c):
+   batches iterations within the current timeslice when BT -17 loops back. */
+static const UINT16 sh2_sgl_idle_ops[16] =
+{
+	0x6271, 0x622d, 0x2219, 0x2228, 0x8904, 0x6352, 0x7301, 0x2532,
+	0xa003, 0x0009, 0x6242, 0x7201, 0x2422, 0x6062, 0x8801, 0x89ef
+};
+
+static INLINE UINT32 *sh2_fast_wptr32(UINT32 address)
+{
+	UINT8 *page;
+	if ((address & 3) || (address & 0xc0000000) || !sh2.jit_wpage)
+		return NULL;
+	page = sh2.jit_wpage[(address & AM) >> 12];
+	return page ? (UINT32 *)(page + (address & 0xffc)) : NULL;
+}
+
+static void sh2_try_sgl_idle_skip(UINT32 tgt)
+{
+	UINT32 *flag, *count;
+	int i, cost, k;
+
+	if (sh2_icount <= 32 || sh2.delay || sh2.test_irq || !sh2.jit_wpage || ((sh2.r[7] & AM) != 0x05f80004))
+		return;
+	if (sh2_fetch_op(tgt) != 0x6271)
+		return;
+	for (i = 1; i < 16; i++)
+		if (sh2_fetch_op(tgt + (UINT32)(i * 2)) != sh2_sgl_idle_ops[i])
+			return;
+
+	flag = sh2_fast_wptr32(sh2.r[6]);
+	if (!flag || *flag != 1)
 		return;
 
-	cpu_writemem32bedw_dword(A & AM,V);
-	SH2JIT_STORE(A, 4);
+	if (((UINT16)RW(sh2.r[7]) & sh2.r[1]) == 0)
+	{
+		count = sh2_fast_wptr32(sh2.r[4]);
+		cost = 15;
+	}
+	else
+	{
+		count = sh2_fast_wptr32(sh2.r[5]);
+		cost = 16;
+	}
+	if (!count || count == flag)
+		return;
+
+	k = (sh2_icount - 2) / cost - 1;
+	if (k <= 0)
+		return;
+	*count += (UINT32)k;
+	sh2_icount -= k * cost;
 }
+
+/* Read-only short backward polling loop skip (RAM or TIER/FTCSR only):
+   if two consecutive hits at tgt leave all registers unchanged and performed
+   no writes or non-FTCSR device reads, batch the remaining timeslice. */
+static INLINE void sh2_try_spin_skip(UINT32 tgt)
+{
+	if (sh2.spin_pc == tgt && !sh2.spin_io && !sh2.test_irq && !sh2.delay)
+	{
+		int cost = sh2.spin_icount - sh2_icount;
+		if (cost > 0
+		 && sh2.spin_sr == sh2.sr
+		 && sh2.spin_gbr == sh2.gbr
+		 && sh2.spin_mach == sh2.mach
+		 && sh2.spin_macl == sh2.macl
+		 && sh2.spin_pr == sh2.pr
+		 && memcmp(sh2.spin_r, sh2.r, sizeof(sh2.spin_r)) == 0)
+		{
+			int k = (sh2_icount - 2) / cost - 1;
+			if (k > 0)
+				sh2_icount -= k * cost;
+			sh2.spin_icount = sh2_icount;
+			return;
+		}
+	}
+	sh2.spin_pc = tgt;
+	sh2.spin_icount = sh2_icount;
+	sh2.spin_io = 0;
+	memcpy(sh2.spin_r, sh2.r, sizeof(sh2.spin_r));
+	sh2.spin_sr = sh2.sr;
+	sh2.spin_gbr = sh2.gbr;
+	sh2.spin_mach = sh2.mach;
+	sh2.spin_macl = sh2.macl;
+	sh2.spin_pr = sh2.pr;
+}
+#endif
 
 static INLINE void sh2_exception(const char *message, int irqline)
 {
@@ -520,8 +734,13 @@ static INLINE void BF(UINT32 d)
 	{
 		INT32 disp = ((INT32)d << 24) >> 24;
 		sh2.pc = sh2.ea = sh2.pc + disp * 2 + 2;
-		change_pc32bedw(sh2.pc & AM);
+		if (!sh2.jit_rpage && !sh2.opcode_read)
+			change_pc32bedw(sh2.pc & AM);
 		sh2_icount -= 2;
+#if BUSY_LOOP_HACKS
+		if (disp < 0 && disp >= -16)
+			sh2_try_spin_skip(sh2.pc);
+#endif
 	}
 }
 
@@ -537,6 +756,10 @@ static INLINE void BFS(UINT32 d)
 		sh2.delay = sh2.pc;
 		sh2.pc = sh2.ea = sh2.pc + disp * 2 + 2;
 		sh2_icount--;
+#if BUSY_LOOP_HACKS
+		if (disp < 0 && disp >= -16)
+			sh2.spin_delay_tgt = sh2.pc;
+#endif
 	}
 }
 
@@ -551,7 +774,7 @@ static INLINE void BRA(UINT32 d)
 #if BUSY_LOOP_HACKS
 	if (disp == -2)
 	{
-		UINT32 next_opcode = RW(sh2.ppc & AM);
+		UINT32 next_opcode = sh2_fetch_op(sh2.ppc);
 		/* BRA	$
 		 * NOP
 		 */
@@ -611,8 +834,18 @@ static INLINE void BT(UINT32 d)
 	{
 		INT32 disp = ((INT32)d << 24) >> 24;
 		sh2.pc = sh2.ea = sh2.pc + disp * 2 + 2;
-		change_pc32bedw(sh2.pc & AM);
+		if (!sh2.jit_rpage && !sh2.opcode_read)
+			change_pc32bedw(sh2.pc & AM);
 		sh2_icount -= 2;
+#if BUSY_LOOP_HACKS
+		if (disp < 0)
+		{
+			if (disp == -17)
+				sh2_try_sgl_idle_skip(sh2.pc);
+			else if (disp >= -16)
+				sh2_try_spin_skip(sh2.pc);
+		}
+#endif
 	}
 }
 
@@ -628,6 +861,10 @@ static INLINE void BTS(UINT32 d)
 		sh2.delay = sh2.pc;
 		sh2.pc = sh2.ea = sh2.pc + disp * 2 + 2;
 		sh2_icount--;
+#if BUSY_LOOP_HACKS
+		if (disp < 0 && disp >= -16)
+			sh2.spin_delay_tgt = sh2.pc;
+#endif
 	}
 }
 
@@ -979,18 +1216,19 @@ static INLINE void DT(UINT32 n)
 	else
 		sh2.sr &= ~T;
 #if BUSY_LOOP_HACKS
+	if (sh2.r[n] > 1 && sh2_icount > 4)
 	{
-		UINT32 next_opcode = RW(sh2.ppc & AM);
+		UINT32 next_opcode = sh2_fetch_op(sh2.ppc);
 		/* DT	Rn
 		 * BF	$-2
 		 */
 		if (next_opcode == 0x8bfd)
 		{
-			while (sh2.r[n] > 1 && sh2_icount > 4)
-			{
-				sh2.r[n]--;
-				sh2_icount -= 4;	/* cycles for DT (1) and BF taken (3) */
-			}
+			UINT32 max_r = sh2.r[n] - 1;
+			UINT32 max_c = (UINT32)(sh2_icount - 1) >> 2;
+			UINT32 k = (max_r < max_c) ? max_r : max_c;
+			sh2.r[n] -= k;
+			sh2_icount -= (int)(k << 2);	/* cycles for DT (1) and BF taken (3) */
 		}
 	}
 #endif
@@ -2350,20 +2588,37 @@ static INLINE void sh2_step(void)
 
 	if (sh2.delay)
 	{
-		opcode = sh2.opcode_read ? sh2.opcode_read(sh2.delay) : RW(sh2.delay & AM);
-		change_pc32bedw(sh2.pc & AM);
+		UINT32 delay_tgt = sh2.spin_delay_tgt;
+		sh2.spin_delay_tgt = 0xffffffffu;
+		opcode = sh2_fetch_op(sh2.delay);
+		if (!sh2.jit_rpage && !sh2.opcode_read)
+			change_pc32bedw(sh2.pc & AM);
 		sh2.pc -= 2;
+
+		CALL_MAME_DEBUG;
+
+		sh2.delay = 0;
+		sh2.pc += 2;
+		sh2.ppc = sh2.pc;
+
+		sh2_dispatch(opcode);
+
+#if BUSY_LOOP_HACKS
+		if (delay_tgt == sh2.pc && !sh2.delay && !sh2.test_irq)
+			sh2_try_spin_skip(sh2.pc);
+#endif
 	}
 	else
-		opcode = sh2.opcode_read ? sh2.opcode_read(sh2.pc) : RW(sh2.pc & AM);
+	{
+		opcode = sh2_fetch_op(sh2.pc);
 
-	CALL_MAME_DEBUG;
+		CALL_MAME_DEBUG;
 
-	sh2.delay = 0;
-	sh2.pc += 2;
-	sh2.ppc = sh2.pc;
+		sh2.pc += 2;
+		sh2.ppc = sh2.pc;
 
-	sh2_dispatch(opcode);
+		sh2_dispatch(opcode);
+	}
 
 	if(sh2.test_irq && !sh2.delay)
 	{
@@ -2407,6 +2662,11 @@ void sh2_reset(void *param)
 		sh2.is_slave = 0;
 
 	sh2.cpu_number = cpu_getactivecpu();
+	sh2.fetch_tag = 0xffffffffu;
+	sh2.spin_pc = 0xffffffffu;
+	sh2.spin_delay_tgt = 0xffffffffu;
+	sh2.spin_io = 1;
+	sh2_interp_reset_pages(sh2.cpu_number);
 
 	/* code and memory handlers may differ after a reset */
 	if (jit_enabled)
@@ -2440,6 +2700,11 @@ int sh2_execute(int cycles)
 	if (sh2.cpu_off)
 		return 0;
 
+	sh2_interp_ensure_pages();
+	sh2.spin_pc = 0xffffffffu;
+	sh2.spin_delay_tgt = 0xffffffffu;
+	sh2.spin_io = 1;
+
 	do
 	{
 		/* a block, when there is one for the PC (no slot or interrupt test pending) */
@@ -2447,6 +2712,9 @@ int sh2_execute(int cycles)
 			continue;
 		sh2_step();
 	} while( sh2_icount > 0 );
+
+	if (sh2.jit_rpage || sh2.opcode_read)
+		change_pc32bedw(sh2.pc & AM);
 
 	return cycles - sh2_icount;
 }
@@ -2678,6 +2946,40 @@ static void sh2_dmac_check(int dma)
 			case 2:
 				src &= ~3;
 				dst &= ~3;
+				if (!sh2.dma_read_hook && incs == 1 && incd == 1 && sh2.jit_rpage && sh2.jit_wpage)
+				{
+					while (count > 0)
+					{
+						UINT8 *sp = sh2.jit_rpage[(src & AM) >> 12];
+						UINT8 *dp = sh2.jit_wpage[(dst & AM) >> 12];
+						if (sp && dp)
+						{
+							UINT32 soff = src & 0xffc;
+							UINT32 doff = dst & 0xffc;
+							UINT32 srem = (0x1000 - soff) >> 2;
+							UINT32 drem = (0x1000 - doff) >> 2;
+							UINT32 n = count;
+							UINT32 bytes;
+							if (srem < n) n = srem;
+							if (drem < n) n = drem;
+							bytes = n << 2;
+							if (dp + doff + bytes <= sp + soff || sp + soff + bytes <= dp + doff)
+								memcpy(dp + doff, sp + soff, bytes);
+							else
+								memmove(dp + doff, sp + soff, bytes);
+							src = (src + bytes) & AM;
+							dst = (dst + bytes) & AM;
+							count -= n;
+							continue;
+						}
+						cpu_writemem32bedw_dword(dst, cpu_readmem32bedw_dword(src));
+						SH2JIT_STORE(dst, 4);
+						src = (src + 4) & AM;
+						dst = (dst + 4) & AM;
+						count--;
+					}
+					break;
+				}
 				for(;count > 0; count --)
 				{
 					if(incs == 2)
@@ -2696,6 +2998,47 @@ static void sh2_dmac_check(int dma)
 				src &= ~3;
 				dst &= ~3;
 				count &= ~3;
+				if (!sh2.dma_read_hook && incd == 1 && sh2.jit_rpage && sh2.jit_wpage)
+				{
+					while (count > 0)
+					{
+						UINT8 *sp = sh2.jit_rpage[(src & AM) >> 12];
+						UINT8 *dp = sh2.jit_wpage[(dst & AM) >> 12];
+						if (sp && dp)
+						{
+							UINT32 soff = src & 0xffc;
+							UINT32 doff = dst & 0xffc;
+							UINT32 srem = (0x1000 - soff) >> 2;
+							UINT32 drem = (0x1000 - doff) >> 2;
+							UINT32 n = count;
+							UINT32 bytes;
+							if (srem < n) n = srem;
+							if (drem < n) n = drem;
+							n &= ~3u;
+							if (n > 0)
+							{
+								bytes = n << 2;
+								if (dp + doff + bytes <= sp + soff || sp + soff + bytes <= dp + doff)
+									memcpy(dp + doff, sp + soff, bytes);
+								else
+									memmove(dp + doff, sp + soff, bytes);
+								src = (src + bytes) & AM;
+								dst = (dst + bytes) & AM;
+								count -= n;
+								continue;
+							}
+						}
+						cpu_writemem32bedw_dword(dst, cpu_readmem32bedw_dword(src));
+						cpu_writemem32bedw_dword(dst+4, cpu_readmem32bedw_dword(src+4));
+						cpu_writemem32bedw_dword(dst+8, cpu_readmem32bedw_dword(src+8));
+						cpu_writemem32bedw_dword(dst+12, cpu_readmem32bedw_dword(src+12));
+						SH2JIT_STORE(dst, 16);
+						src = (src + 16) & AM;
+						dst = (dst + 16) & AM;
+						count -= 4;
+					}
+					break;
+				}
 				for(;count > 0; count -= 4)
 				{
 					if(incd == 2)
