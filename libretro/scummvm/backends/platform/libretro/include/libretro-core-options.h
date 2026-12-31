@@ -618,6 +618,54 @@ struct retro_core_option_v2_definition option_defs_us[] = {
 		"720"
 	},
 #endif
+#ifdef USE_SALVIA_D3D9
+	{
+		"scummvm_3d_renderer",
+		"Video > 3D renderer (Restart)",
+		"3D renderer (Restart)",
+		"Who draws the 3D games (Grim Fandango, Escape from Monkey Island, The Longest Journey). Direct3D uses the graphics card; the software renderer is much slower.",
+		NULL,
+		"video",
+		{
+			{"direct3d", "Direct3D"},
+			{"software", "Software"},
+			{NULL, NULL},
+		},
+		"direct3d"
+	},
+	{
+		"scummvm_3d_resolution",
+		"Video > 3D resolution (Restart)",
+		"3D resolution (Restart)",
+		"Resolution of the 3D games with the Direct3D renderer. The original one is 640x480; the higher ones only improve the characters, the backgrounds are pictures.",
+		NULL,
+		"video",
+		{
+			{"640x480", NULL},
+			{"960x720", NULL},
+			{"1280x960", NULL},
+			{NULL, NULL},
+		},
+		"960x720"
+	},
+#endif
+	{
+		"scummvm_file_cache",
+		"System > File cache",
+		"File cache",
+		"Memory used to keep the game files read from the disk. It also reads ahead in the background and keeps the sound playing while the game loads. Bigger is smoother with slow drives; 'disabled' reads straight from the disk.",
+		NULL,
+		"system",
+		{
+			{"disabled", NULL},
+			{"8", "8 MB"},
+			{"16", "16 MB"},
+			{"32", "32 MB"},
+			{"64", "64 MB"},
+			{NULL, NULL},
+		},
+		"32"
+	},
 	{
 		"scummvm_browsing_mode",
 		"System > Browsing mode",

@@ -8,16 +8,16 @@
 #include <vector>
 
 #define NUM_LOGS_TO_FLUSH 20
-#define MAX_MSG_BUFFER_LEN 512
+#define MAX_MSG_BUFFER_LEN 2048
 
-enum {
+typedef enum {
     L_DEBUG = 0,
     L_INFO,
     L_WARN,
     L_ERROR,
 	L_RETRO,
     L_MAX
-};
+} Level;
 
 class Logger {
 private:

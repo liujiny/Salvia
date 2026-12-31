@@ -64,6 +64,10 @@
 #include "backends/platform/libretro/include/libretro-os.h"
 #include "backends/platform/libretro/include/libretro-fs.h"
 #include "backends/platform/libretro/include/libretro-mapper.h"
+#include "backends/platform/libretro/include/libretro-filecache.h"
+#include "backends/platform/libretro/include/libretro-d3d9.h"
+#include "backends/platform/libretro/include/libretro-savestate.h"
+#include "backends/platform/libretro/include/libretro-timer.h"
 
 static struct retro_game_info game_buf;
 static struct retro_game_info *game_buf_ptr;
@@ -77,6 +81,7 @@ retro_input_state_t retro_input_cb = NULL;
 static retro_video_refresh_t video_cb = NULL;
 static retro_audio_sample_batch_t audio_batch_cb = NULL;
 static retro_environment_t environ_cb = NULL;
+static float renderer_3d_scale = DEFAULT_3D_SCALE;
 static retro_input_poll_t poll_cb = NULL;
 static int retro_input_device = RETRO_DEVICE_JOYPAD;
 
@@ -546,6 +551,26 @@ static void update_variables(void) {
 	} else
 		sample_rate = DEFAULT_SAMPLE_RATE;
 
+	/* Read by the engines when they create their renderer */
+	var.key = "scummvm_3d_resolution";
+	var.value = NULL;
+	renderer_3d_scale = DEFAULT_3D_SCALE;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && atoi(var.value) >= 640)
+		renderer_3d_scale = atoi(var.value) / 640.0f;
+	var.key = "scummvm_3d_renderer";
+	var.value = NULL;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && strcmp(var.value, "software") == 0)
+		renderer_3d_scale = 0.0f;
+
+	var.key = "scummvm_file_cache";
+	var.value = NULL;
+	/* In MB; atoi("disabled") is 0 */
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+		libretro_filecache_set_size((size_t)atoi(var.value) * 1024 * 1024);
+	else
+		libretro_filecache_set_size((size_t)DEFAULT_FILE_CACHE_MB * 1024 * 1024);
+	libretro_filecache_set_wait_hook(retro_io_yield);
+
 	var.key = "scummvm_browsing_mode";
 	var.value = NULL;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -931,6 +956,61 @@ void parse_command_params(char *cmdline) {
 	}
 }
 
+/* ---- Direct3D of the Salvia frontend ---------------------------------------
+ *
+ * It gives us its IDirect3DDevice9 (30002) and shows the texture we hand it
+ * (30003) whenever video_refresh gets RETRO_HW_FRAME_BUFFER_VALID. */
+#define RETRO_ENVIRONMENT_SALVIA_GET_D3D_DEVICE  30002
+#define RETRO_ENVIRONMENT_SALVIA_SET_D3D_TEXTURE 30003
+
+struct salvia_d3d_texture {
+	void *texture;
+	unsigned width;
+	unsigned height;
+};
+
+static salvia_d3d_texture d3d_shown = { NULL, 0, 0 };
+
+float retro_setting_get_3d_scale(void) {
+	return renderer_3d_scale;
+}
+
+void *retro_get_d3d_device(void) {
+	void *device = NULL;
+	if (!environ_cb(RETRO_ENVIRONMENT_SALVIA_GET_D3D_DEVICE, &device))
+		return NULL;
+	return device;
+}
+
+void retro_d3d_log(bool error, const char *text) {
+	if (retro_log_cb)
+		retro_log_cb(error ? RETRO_LOG_ERROR : RETRO_LOG_INFO, "[scummvm] %s\n", text);
+}
+
+bool retro_show_d3d_texture(void *texture, unsigned width, unsigned height) {
+	if (texture == d3d_shown.texture && width == d3d_shown.width && height == d3d_shown.height)
+		return texture != NULL;
+	salvia_d3d_texture t;
+	t.texture = texture;
+	t.width = width;
+	t.height = height;
+	if (!environ_cb(RETRO_ENVIRONMENT_SALVIA_SET_D3D_TEXTURE, &t) && texture)
+		return false;
+	d3d_shown = t;
+	return texture != NULL;
+}
+
+/* Emulation thread: rd3d_main_poll() is run by run_emu_thread() */
+void retro_run_main_poll(void) {
+	retro_switch_to_main_thread();
+}
+
+static void run_emu_thread(void) {
+	do {
+		retro_switch_to_emu_thread();
+	} while (rd3d_main_poll() && !retro_emu_thread_exited());
+}
+
 static void exit_to_frontend(void) {
 	environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
 }
@@ -938,13 +1018,14 @@ static void exit_to_frontend(void) {
 static void close_emu_thread(void) {
 	while (retro_emu_thread_started() && !retro_emu_thread_exited()) {
 		LIBRETRO_G_SYSTEM->requestQuit();
-		retro_switch_to_emu_thread();
+		run_emu_thread();
 	}
 	/* scummvm_main() was abandoned by a fatal error (possibly while quitting,
 	 * above): tell the user, then do its final teardown. */
 	if (retro_emu_thread_aborted())
 		report_fatal_error();
 	cleanup_after_fatal_error();
+	rd3d_destroy(); /* (the renderer does it, unless it was abandoned) */
 	retro_deinit_emu_thread();
 }
 
@@ -1298,6 +1379,9 @@ void retro_deinit(void) {
 		LIBRETRO_G_SYSTEM->destroy();
 	g_system = nullptr;
 
+	/* Its thread has to be gone before the module can be unloaded */
+	libretro_filecache_deinit();
+
 	if (audio_sample_buffer)
 		free(audio_sample_buffer);
 
@@ -1316,6 +1400,7 @@ void retro_deinit(void) {
 	sample_rate    = 0;
 	av_status      = AUDIO_STATUS_MUTE;
 	video_hw_mode  = 0;
+	retro_mutex_depth = 0;
 	retro_atomic_store_release_int(&midi_head, 0);
 	retro_atomic_store_release_int(&midi_tail, 0);
 
@@ -1515,8 +1600,15 @@ static void retro_run_frame_av(void *arg) {
 		// (video_hw_mode stays 0 if the frontend does not provide core options)
 		if ((video_hw_mode & VIDEO_GRAPHIC_MODE_REQUEST_SW) || !(video_hw_mode & VIDEO_GRAPHIC_MODE_REQUEST_HW)) {
 			const Graphics::ManagedSurface *screen = nullptr;
+			void *texture = NULL;
+			unsigned width = 0, height = 0;
 			LIBRETRO_G_SYSTEM->getScreen(screen);
-			if (screen)
+			/* The GUI is drawn by software, over everything */
+			if (rd3d_active() && !LIBRETRO_G_SYSTEM->isOverlayVisible())
+				texture = rd3d_front_texture(&width, &height);
+			if (retro_show_d3d_texture(texture, width, height))
+				video_cb(RETRO_HW_FRAME_BUFFER_VALID, width, height, 0);
+			else if (screen)
 				video_cb(screen->getPixels(), screen->w, screen->h, screen->pitch);
 		} else
 			video_cb(RETRO_HW_FRAME_BUFFER_VALID, LIBRETRO_G_SYSTEM->getScreenWidth(),  LIBRETRO_G_SYSTEM->getScreenHeight(), 0);
@@ -1555,12 +1647,30 @@ static void retro_perf_log(uint64 run_start, uint64 run_end) {
 	}
 }
 
+/* Stalls: any frame in which the core took much longer than it should, with
+ * what the disk had to do with it. */
+#define SLOW_FRAME_MS 60
+static void retro_stall_log(uint64 run_start, uint64 run_end, const LibretroCacheStats &before) {
+	const uint32 ms = (uint32)((run_end - run_start) / 1000);
+	if (ms < SLOW_FRAME_MS || !retro_log_cb)
+		return;
+	LibretroCacheStats after;
+	libretro_filecache_get_stats(&after);
+	retro_log_cb(RETRO_LOG_INFO, "[scummvm] slow frame: %u ms, %u of them waiting for the disk (%u waits, %u KB read, %u files opened)\n",
+		ms, (uint32)((after.wait_usec - before.wait_usec) / 1000), after.waits - before.waits,
+		(after.blocks_read - before.blocks_read) * (LIBRETRO_FILECACHE_BLOCK / 1024), after.opens - before.opens);
+}
+
 static void retro_run_inner(void);
 
 void retro_run(void) {
+	LibretroCacheStats stats;
+	libretro_filecache_get_stats(&stats);
 	const uint64 t0 = cpu_features_get_time_usec();
 	retro_run_inner();
-	retro_perf_log(t0, cpu_features_get_time_usec());
+	const uint64 t1 = cpu_features_get_time_usec();
+	retro_perf_log(t0, t1);
+	retro_stall_log(t0, t1, stats);
 }
 
 static void retro_run_inner(void) {
@@ -1612,7 +1722,7 @@ static void retro_run_inner(void) {
 
 	if (g_system) {
 		/* Switch to ScummVM thread */
-		retro_switch_to_emu_thread();
+		run_emu_thread();
 
 		if (retro_emu_thread_exited()) {
 			if (retro_emu_thread_aborted())
@@ -1655,13 +1765,13 @@ size_t retro_get_memory_size(unsigned type) {
 	return 0;
 }
 size_t retro_serialize_size(void) {
-	return 0;
+	return retro_state_available() ? LIBRETRO_STATE_SIZE : 0;
 }
 bool retro_serialize(void *data, size_t size) {
-	return false;
+	return retro_state_save(data, size);
 }
 bool retro_unserialize(const void *data, size_t size) {
-	return false;
+	return retro_state_load(data, size);
 }
 void retro_cheat_reset(void) {}
 void retro_cheat_set(unsigned unused, bool unused1, const char *unused2) {}

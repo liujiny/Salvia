@@ -40,6 +40,14 @@
 #define RD_JOYPAD_R        11
 #define RD_JOYPAD_L2       12
 #define RD_JOYPAD_R2       13
+#define RD_JOYPAD_L3       14
+#define RD_JOYPAD_R3       15
+
+/* ★ RETRO_DEVICE_ID_JOYPAD_MASK (256): id especial que devuelve en un solo
+ * int16 los 16 botones digitales, un bit por RETRO_DEVICE_ID_JOYPAD_*.  Se
+ * comprueba contra libretro.h en la guarda de libretro_core.cpp, igual que
+ * el resto.  Ver "LA LECTURA DE LOS BOTONES". */
+#define RD_JOYPAD_MASK     256
 
 #define RD_DEVICE_NONE      0
 #define RD_DEVICE_JOYPAD    1
@@ -77,10 +85,38 @@ static BUTTONS s_foto[4];
 static int     s_enchufado[4];
 
 /* ====================================================================== */
-
-static int leer(unsigned puerto, unsigned id)
+/* LA LECTURA DE LOS BOTONES                                              */
+/* ====================================================================== */
+/* ★ UN MAPA POR MANDO Y FRAME, EN VEZ DE UNA CONSULTA POR BOTON.
+ *
+ * RETRO_DEVICE_ID_JOYPAD_MASK pide al frontend los 16 botones digitales en
+ * un solo int16, un bit por RETRO_DEVICE_ID_JOYPAD_*.  Antes se llamaba una
+ * vez por boton (14 por puerto y frame), y cada llamada repite en Salvia el
+ * trabajo comun: habilitador de hotkeys, latch de START, disparo rapido...
+ * genesis-plus-gx usa el mismo mecanismo.
+ *
+ * El API pide preguntar antes si el frontend lo soporta
+ * (RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, lo contesta el wrapper): si no, se
+ * cae al modo viejo, boton a boton, y el core sigue igual en cualquier
+ * frontend. */
+static unsigned leer_botones(unsigned puerto)
 {
-	return xbox64_retro_input_state(puerto, RD_DEVICE_JOYPAD, 0, id) ? 1 : 0;
+	unsigned mask;
+	unsigned id;
+
+	if (xbox64_input_bitmasks()){
+		/* Salvia lo devuelve como int16: el bit 15 (R3) llega en el signo
+		 * al pasar a int.  Se afeita a los 16 bits utiles. */
+		return (unsigned)xbox64_retro_input_state(puerto, RD_DEVICE_JOYPAD, 0,
+		                                          RD_JOYPAD_MASK) & 0xFFFFu;
+	}
+
+	mask = 0;
+	for (id = 0; id < 16; id++){
+		if (xbox64_retro_input_state(puerto, RD_DEVICE_JOYPAD, 0, id))
+			mask |= 1u << id;
+	}
+	return mask;
 }
 
 static int eje(unsigned puerto, unsigned indice, unsigned id)
@@ -196,6 +232,7 @@ static void stick_izquierdo(unsigned puerto, int *x, int *y)
 static void foto_de(unsigned puerto)
 {
 	BUTTONS b;
+	unsigned botones;
 	int cx, cy;
 
 	/* ★★★ HAY **DOS** `BUTTONS` DISTINTOS EN ESTE ARBOL, Y SON ESPEJOS.
@@ -230,11 +267,14 @@ static void foto_de(unsigned puerto)
 		return;
 	}
 
+	/* Un solo mapa con los 16 botones digitales: ver leer_botones. */
+	botones = leer_botones(puerto);
+
 	/* --- la cruceta, tal cual ------------------------------------- */
-	b.U_DPAD = leer(puerto, RD_JOYPAD_UP);
-	b.D_DPAD = leer(puerto, RD_JOYPAD_DOWN);
-	b.L_DPAD = leer(puerto, RD_JOYPAD_LEFT);
-	b.R_DPAD = leer(puerto, RD_JOYPAD_RIGHT);
+	b.U_DPAD = (botones & (1u << RD_JOYPAD_UP))    ? 1 : 0;
+	b.D_DPAD = (botones & (1u << RD_JOYPAD_DOWN))  ? 1 : 0;
+	b.L_DPAD = (botones & (1u << RD_JOYPAD_LEFT))  ? 1 : 0;
+	b.R_DPAD = (botones & (1u << RD_JOYPAD_RIGHT)) ? 1 : 0;
 
 	/* --- los botones ----------------------------------------------- */
 	/* ★ N64 A en el boton A del mando y N64 B en el B (peticion del usuario,
@@ -243,12 +283,12 @@ static void foto_de(unsigned puerto)
 	 * de los cores de N64 (RetroPad B / RetroPad Y) salian en B e Y del mando
 	 * de Xbox.  Los descriptores (libretro_core.cpp) ya decian A y B en estos
 	 * dos.  Salvia puede remapear encima. */
-	b.A_BUTTON     = leer(puerto, RD_JOYPAD_A);
-	b.B_BUTTON     = leer(puerto, RD_JOYPAD_B);
-	b.START_BUTTON = leer(puerto, RD_JOYPAD_START);
-	b.Z_TRIG       = leer(puerto, RD_JOYPAD_L2);
-	b.L_TRIG       = leer(puerto, RD_JOYPAD_L);
-	b.R_TRIG       = leer(puerto, RD_JOYPAD_R);
+	b.A_BUTTON     = (botones & (1u << RD_JOYPAD_A))     ? 1 : 0;
+	b.B_BUTTON     = (botones & (1u << RD_JOYPAD_B))     ? 1 : 0;
+	b.START_BUTTON = (botones & (1u << RD_JOYPAD_START)) ? 1 : 0;
+	b.Z_TRIG       = (botones & (1u << RD_JOYPAD_L2))    ? 1 : 0;
+	b.L_TRIG       = (botones & (1u << RD_JOYPAD_L))     ? 1 : 0;
+	b.R_TRIG       = (botones & (1u << RD_JOYPAD_R))     ? 1 : 0;
 
 	/* --- el stick --------------------------------------------------- */
 	/* ★ LA Y VA INVERTIDA.  En libretro el eje Y crece HACIA ABAJO; en el
@@ -263,17 +303,11 @@ static void foto_de(unsigned puerto)
 	}
 
 	/* --- los botones C ---------------------------------------------- */
-	/* ★ VAN EN EL STICK DERECHO, y solo ahi.
+	/* ★ LA VIA NATURAL ES EL STICK DERECHO.
 	 *
 	 * Los cuatro C son direccionales y el stick derecho es lo unico que
-	 * tiene esa forma en un mando de Xbox 360.  Repartirlos ademas por
-	 * los botones de cara obligaria a elegir cuatro, y solo quedan tres
-	 * libres (A, X, SELECT): saldria un reparto asimetrico que hay que
-	 * memorizar.  Si hacen falta en botones, es remapeo del frontend, que
-	 * es donde el usuario ya los tiene.
-	 *
-	 * El umbral es la mitad del recorrido.  Como aqui ya esta escalado a
-	 * +-80, la mitad son 40. */
+	 * tiene esa forma en un mando de Xbox 360.  El umbral es la mitad del
+	 * recorrido.  Como aqui ya esta escalado a +-80, la mitad son 40. */
 	cx = eje(puerto, RD_INDEX_RIGHT, RD_ID_ANALOG_X);
 	cy = eje(puerto, RD_INDEX_RIGHT, RD_ID_ANALOG_Y);
 
@@ -281,6 +315,24 @@ static void foto_de(unsigned puerto)
 	b.L_CBUTTON = (cx < -N64_EJE_MAX / 2) ? 1 : 0;
 	b.D_CBUTTON = (cy >  N64_EJE_MAX / 2) ? 1 : 0;   /* libretro: +Y = abajo */
 	b.U_CBUTTON = (cy < -N64_EJE_MAX / 2) ? 1 : 0;
+
+	/* ★ Y ADEMAS X/Y/L3/R3, POR OR (peticion del usuario, 2026-12-13).
+	 *
+	 * Antes los C solo existian en el stick derecho, asi que desde el
+	 * frontend no habia forma de llevarlos a una tecla o a un boton: el
+	 * core no preguntaba nunca por X ni por Y.  Ahora estas cuatro
+	 * entradas del RetroPad son un SEGUNDO juego de C, con la misma
+	 * condicion que A/B/L/R: basta con que una de las dos vias este
+	 * pulsada.  Con eso el remapeo del frontend (que ya ofrece X, Y, L3 y
+	 * R3 en la lista de botones del core) llega al juego.
+	 *
+	 * El reparto es el que pidio el usuario: Y = arriba, X = abajo,
+	 * L3 = izquierda, R3 = derecha.  NO se derivan del stick derecho: son
+	 * entradas independientes, y por eso las dos vias se suman. */
+	if (botones & (1u << RD_JOYPAD_Y))  b.U_CBUTTON = 1;
+	if (botones & (1u << RD_JOYPAD_X))  b.D_CBUTTON = 1;
+	if (botones & (1u << RD_JOYPAD_L3)) b.L_CBUTTON = 1;
+	if (botones & (1u << RD_JOYPAD_R3)) b.R_CBUTTON = 1;
 
 	s_foto[puerto] = b;
 }

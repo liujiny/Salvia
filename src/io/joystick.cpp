@@ -6,6 +6,7 @@
 #include <const/constant.h>
 #include <io/cfgloader.h>
 #include <io/fileio.h>
+#include <io/joyprofiles.h>
 #include <cmath>
 #include <set>
 #include <libretro.h>
@@ -54,7 +55,41 @@ Joystick::Joystick(){
 	hotkeys = new Hotkeys(&this->inputs);
 	memset(startHoldFrames, 0, sizeof(startHoldFrames));
 	resetHotkeyEnabler();
+	/* Sin mando, ejes sin traducir y ninguno disponible (ver init_all_joysticks) */
+	for (int p = 0; p < MAX_PLAYERS; p++){
+		for (int a = 0; a < MAX_ANALOG_AXIS; a++){
+			axisCanon[p][a] = a;
+			axisReach[p][a] = false;
+		}
+		dpadIsAxis[p] = false;
+	}
 	infoButtonsDirty = true;
+
+	descs = NULL;
+	descs_count = 0;
+}
+
+/**
+* Traduce el eje de un SDL_JOYAXISMOTION a la numeracion de la plataforma (ver
+* JoyProfiles::axisMap). Lo tienen que llamar TODOS los que leen esos eventos
+* (pollKeys y el menu de asignacion), o un mismo eje tendria dos numeros.
+*/
+void Joystick::remapAxisEvent(SDL_Event &event){
+	if (event.type != SDL_JOYAXISMOTION) return;
+	const unsigned int p = (unsigned int)event.jaxis.which;
+	const unsigned int a = (unsigned int)event.jaxis.axis;
+	if (p >= MAX_PLAYERS || a >= MAX_ANALOG_AXIS) return;
+	event.jaxis.axis = (Uint8)axisCanon[p][a];
+}
+
+/**
+* true si la direccion virtual 'virt' (eje*2 + signo, en la numeracion de la
+* plataforma) le llega de algun eje del mando 'joyId'.
+*/
+bool Joystick::isAxisDirAvailable(int joyId, int virt){
+	if (joyId < 0 || joyId >= MAX_PLAYERS || virt < 0) return false;
+	const int axis = virt >> 1;
+	return axis < MAX_ANALOG_AXIS && axisReach[joyId][axis];
 }
 
 /**
@@ -97,9 +132,55 @@ bool Joystick::init_all_joysticks() {
 				SDL_JoystickNumHats(g_joysticks[joyId]));
 			inputs.joyTypeIdx[joyId] = 0;
 			//Setting mappers for the frontend
+			/* Numeracion de los ejes de este mando: si su perfil dice que un eje es
+			 * otra cosa que en el mando de Xbox (el stick derecho en Z, por ejemplo),
+			 * se traduce al numero que espera el resto del codigo. Antes de los
+			 * configMapper*, que miran que direcciones tiene el mando. */
+			{
+				const int nAxes = SDL_JoystickNumAxes(g_joysticks[joyId]);
+				int canon[MAX_ANALOG_AXIS];
+				const bool traducido = JoyProfiles::axisMap(inputs.physicalNames[joyId], nAxes, canon, MAX_ANALOG_AXIS);
+				for (int a = 0; a < MAX_ANALOG_AXIS; a++){
+					axisCanon[joyId][a] = a;
+					axisReach[joyId][a] = false;
+				}
+				std::string traza;
+				for (int a = 0; a < nAxes && a < MAX_ANALOG_AXIS; a++){
+					axisCanon[joyId][a] = canon[a];
+					axisReach[joyId][canon[a]] = true;
+					traza += " " + Constant::intToString(a) + "->" + Constant::intToString(canon[a]);
+				}
+				if (traducido)
+					LOG_INFO("Joystick %d: ejes traducidos segun su perfil:%s", joyId, traza.c_str());
+			}
+			/* Mando que entrega la cruceta como ejes: lo dice su perfil, o, sin
+			 * perfil, que no tenga hat y si dos ejes (los mandos de NES/SNES por USB
+			 * baratos). Los defaults del core la convierten en cruceta y los menus
+			 * la leen aunque "Analog pad" este apagado. */
+			{
+				const t_joy_profile *prof = JoyProfiles::find(inputs.physicalNames[joyId]);
+				if (prof != NULL) {
+					dpadIsAxis[joyId] = !prof->dpadHat && (prof->dpadAxis[0] >= 0 || prof->dpadAxis[1] >= 0
+						|| prof->dpadAxis[2] >= 0 || prof->dpadAxis[3] >= 0);
+				} else {
+					dpadIsAxis[joyId] = SDL_JoystickNumHats(g_joysticks[joyId]) == 0
+						&& SDL_JoystickNumAxes(g_joysticks[joyId]) >= 2;
+				}
+				if (dpadIsAxis[joyId])
+					LOG_INFO("Joystick %d: la cruceta llega como ejes", joyId);
+			}
 			configMapperFrontend(inputs.mapperFrontend, joyId);
 			//Setting mappers for the core's emulator
 			configMapperRetro(inputs.mapperCore, joyId);
+			/* Hotkeys por defecto con los botones de ESTE mando: con perfil en la
+			 * base de datos (io/joyprofiles.h), SELECT y compania son los suyos y no
+			 * los del mando de Xbox. Luego [HOTKEYS] de retropad.ini manda, si existe. */
+			{
+				int sdlOfLogical[JOYPROF_LOGICAL];
+				for (int l = 0; l < JOYPROF_LOGICAL; l++)
+					sdlOfLogical[l] = JoyProfiles::sdlBtnOfLogical(inputs.physicalNames[joyId], l);
+				hotkeys->setDefaults(&inputs, joyId, sdlOfLogical);
+			}
 		}
 	}
 	std::string ruta = Constant::getAppDir() + Constant::getFileSep() + RETROPAD_INI;
@@ -129,7 +210,6 @@ void Joystick::configMapperFrontend(t_joy_mapper& mapper, int joyId){
 	int arrNButtons = sizeof(configurableFrontButtons) / sizeof(configurableFrontButtons[0]);
 	int arrNAxis = sizeof(configurableSdlFrontAxis) / sizeof(configurableSdlFrontAxis[0]);
 
-	int naxis = SDL_JoystickNumAxes(g_joysticks[joyId]) * 2;
 	int nhats = SDL_JoystickNumHats(g_joysticks[joyId]);
 	int nbuttons = SDL_JoystickNumButtons(g_joysticks[joyId]);
 
@@ -141,9 +221,13 @@ void Joystick::configMapperFrontend(t_joy_mapper& mapper, int joyId){
 	 * START en la opcion que esta atada a JOY_BUTTON_L3 (el filtro del listado):
 	 * L3 es el 8 del enum, el default lo ataba al SDL 8, y el SDL 8 de la 360 es
 	 * fisicamente START. */
+	/* Si el mando tiene perfil en la base de datos (io/joyprofiles.h), el indice
+	 * sale del perfil y -1 es que el mando no tiene ese boton. Sin perfil,
+	 * sdlBtnOf, como siempre. */
+	const std::string &joyName = inputs.physicalNames[joyId];
 	for (int logical=0; logical < arrNButtons; logical++){
-		const int sdlBtn = sdlBtnOf(logical);
-		if (sdlBtn >= nbuttons) continue;      /* el mando no llega a ese boton */
+		const int sdlBtn = JoyProfiles::sdlBtnOfLogical(joyName, logical);
+		if (sdlBtn < 0 || sdlBtn >= nbuttons) continue;      /* el mando no llega a ese boton */
 		mapper.setBtnFromSdl(joyId, sdlBtn, configurableFrontButtons[logical]);
 	}
 
@@ -153,8 +237,15 @@ void Joystick::configMapperFrontend(t_joy_mapper& mapper, int joyId){
 		}
 	}
 
-	for (int axis=0; axis < naxis && axis < arrNAxis; axis++){
-		mapper.setAxisFromSdl(joyId, axis, configurableSdlFrontAxis[axis]);
+	/* El eje 2 de Windows solo son los gatillos en el mando de Xbox. Si el perfil
+	 * dice que L2/R2 son botones, ese eje es otra cosa (en muchos mandos, la X del
+	 * stick derecho) y no puede disparar las acciones de los gatillos. */
+	const bool trigBtns = JoyProfiles::triggersAreButtons(joyName);
+	for (int axis=0; axis < arrNAxis; axis++){
+		if (!isAxisDirAvailable(joyId, axis)) continue;   /* el mando no da esa direccion */
+		const int dst = configurableSdlFrontAxis[axis];
+		if (trigBtns && (dst == JOY_AXIS_L2 || dst == JOY_AXIS_R2)) continue;
+		mapper.setAxisFromSdl(joyId, axis, dst);
 	}
 }
 
@@ -166,7 +257,6 @@ void Joystick::configMapperRetro(t_joy_mapper& mapper, int joyId){
 	int arrNButtons = sizeof(configurablePortButtons) / sizeof(configurablePortButtons[0]);
 	int arrNAxis = sizeof(configurableSdlAxis) / sizeof(configurableSdlAxis[0]);
 
-	int naxis = SDL_JoystickNumAxes(g_joysticks[joyId]) * 2; //Cada eje tiene dos direcciones
 	int nhats = SDL_JoystickNumHats(g_joysticks[joyId]);
 	int nbuttons = SDL_JoystickNumButtons(g_joysticks[joyId]);
 
@@ -175,31 +265,68 @@ void Joystick::configMapperRetro(t_joy_mapper& mapper, int joyId){
 	 * SDL para cada uno lo da sdlIndexOfLogicalBtn, que no es la identidad en la
 	 * 360. Antes se usaba la posicion del array como indice SDL y en la 360
 	 * salian START, SELECT, L3 y R3 cruzados. */
+	/* Con perfil en la base de datos (io/joyprofiles.h), el indice de cada boton
+	 * sale del perfil (-1: el mando no lo tiene). Sin perfil, sdlBtnOf. */
+	const std::string &joyName = inputs.physicalNames[joyId];
+	const t_joy_profile *prof = JoyProfiles::find(joyName);
 	for (int logical=0; logical < arrNButtons; logical++){
-		const int sdlBtn = sdlBtnOf(logical);
-		if (sdlBtn >= nbuttons) continue;      /* el mando no llega a ese boton */
+		const int sdlBtn = JoyProfiles::sdlBtnOfLogical(joyName, logical);
+		if (sdlBtn < 0 || sdlBtn >= nbuttons) continue;      /* el mando no llega a ese boton */
 		mapper.setBtnFromSdl(joyId, sdlBtn, configurablePortButtons[logical]);
 	}
 
-	if (nhats >= 1){
+	/* Mando que entrega la cruceta como ejes (dpadIsAxis, ver init_all_joysticks):
+	 * no tiene hat, pero la cruceta del core se ata igual a las posiciones de hat,
+	 * que encienden sus direcciones de eje (ver el final de la funcion). */
+	const bool dpadPorEjes = dpadIsAxis[joyId];
+
+	if (nhats >= 1 || dpadPorEjes){
 		for (int hatDir = 0; hatDir < hatsDirections; hatDir++){
 			mapper.setHatFromSdl(joyId, (int)pow((double)2, hatDir), configurableSdlHats[hatDir]);
 		}
 	}
 
-	for (int axis=0; axis < naxis && axis < arrNAxis; axis++){
-		mapper.setAxisFromSdl(joyId, axis, configurableSdlAxis[axis]);
+	/* Como en configMapperFrontend: si L2/R2 son botones, el eje 2 de Windows no
+	 * son los gatillos combinados del mando de Xbox. */
+	const bool trigBtns = JoyProfiles::triggersAreButtons(joyName);
+	for (int axis=0; axis < arrNAxis; axis++){
+		if (!isAxisDirAvailable(joyId, axis)) continue;   /* el mando no da esa direccion */
+		const int dst = configurableSdlAxis[axis];
+		if (trigBtns && (dst == RETRO_DEVICE_ID_JOYPAD_L2 || dst == RETRO_DEVICE_ID_JOYPAD_R2)) continue;
+		mapper.setAxisFromSdl(joyId, axis, dst);
 	}
 
 	/* Direcciones analogicas: por defecto IDENTIDAD, o sea cada direccion del stick
 	 * se comporta como ella misma y el core recibe el analogico de siempre. El que
 	 * quiera el stick como cruceta asigna sus cuatro direcciones a posiciones de
 	 * hat; ya no hay interruptor global (el antiguo axisAsPad).
-	 * Solo se asignan las direcciones que el mando puede dar: naxis es el numero de
-	 * direcciones fisicas disponibles (ejes * 2). Las que no lleguen quedan a -1. */
+	 * Solo se asignan las direcciones que el mando puede dar, en la numeracion de
+	 * la plataforma (isAxisDirAvailable). Las que no lleguen quedan a -1. */
 	for (int slot = 0; slot < ANALOG_TARGETS; slot++){
 		const int virt = analogSlotAxis[slot];
-		mapper.setAnalogDst(joyId, slot, virt < naxis ? virt : -1);
+		mapper.setAnalogDst(joyId, slot, isAxisDirAvailable(joyId, virt) ? virt : -1);
+	}
+
+	/* La cruceta por ejes: cada direccion del eje se convierte en su posicion de
+	 * hat, igual que si el usuario asignara el stick a la cruceta en el menu.
+	 * Solo los ejes 0 y 1 (virtuales 0..3), los unicos que DirectInput, de donde
+	 * sale el perfil, y WinMM, que es lo que lee SDL, numeran igual. */
+	if (dpadPorEjes){
+		static const int hatOfDir[4] = { SDL_HAT_UP, SDL_HAT_DOWN, SDL_HAT_LEFT, SDL_HAT_RIGHT };
+		for (int d = 0; d < 4; d++){
+			/* Sin perfil, la de un mando sin hat va en los ejes 0 y 1:
+			 * arriba -1, abajo +1, izquierda -0, derecha +0 */
+			static const int dpadSinPerfil[4] = { 2, 3, 0, 1 };
+			const int virt = prof != NULL ? prof->dpadAxis[d] : dpadSinPerfil[d];
+			if (virt < 0 || virt > 3) continue;
+			/* virt va en la numeracion del mando; la del resto del codigo es la
+			 * de la plataforma (ver remapAxisEvent) */
+			const int canonVirt = axisCanon[joyId][virt >> 1] * 2 + (virt & 1);
+			if (!isAxisDirAvailable(joyId, canonVirt)) continue;
+			const int slot = t_joy_mapper::analogSlotOfVirtual(canonVirt);
+			if (slot < 0) continue;
+			mapper.setAnalogDst(joyId, slot, ANALOG_DST_HAT_BASE + hatOfDir[d]);
+		}
 	}
 }
 
@@ -461,6 +588,11 @@ std::string Joystick::saveButtonsConfig(std::string ruta, bool hotkeysAndFronten
 	if (hotkeysAndFrontend){
 		fileConfigJoystick.push_back(""); // Linea en blanco
 		fileConfigJoystick.push_back("[HOTKEYS]");
+		/* Estas dos secciones son del mando del puerto 0 y no llevaban su nombre: al
+		 * cargarlas con otro mando enchufado se aplicaban sus numeros de boton tal
+		 * cual (ver el name= de [HOTKEYS] en loadButtonsRetro). */
+		if (!inputs.physicalNames[0].empty())
+			fileConfigJoystick.push_back("name=" + inputs.physicalNames[0]);
 		std::string btns = "btns=";
 		for (int i = 0; i < MAX_SDL_BUTTONS; i++)
 			btns += Constant::intToString(inputs.mapperHotkeys.sdlToBtn[0][i]) + (i < MAX_SDL_BUTTONS - 1 ? "," : "");
@@ -478,6 +610,8 @@ std::string Joystick::saveButtonsConfig(std::string ruta, bool hotkeysAndFronten
 
 		fileConfigJoystick.push_back(""); // Linea en blanco
 		fileConfigJoystick.push_back("[FRONTEND]");
+		if (!inputs.physicalNames[0].empty())
+			fileConfigJoystick.push_back("name=" + inputs.physicalNames[0]);
 		btns = "btns=";
 		for (int i = 0; i < MAX_SDL_BUTTONS; i++)
 			btns += Constant::intToString(inputs.mapperFrontend.sdlToBtn[0][i]) + (i < MAX_SDL_BUTTONS - 1 ? "," : "");
@@ -538,6 +672,8 @@ bool Joystick::loadButtonsRetro(std::string ruta) {
      * resuelven al final, cuando ya se conocen todos los perfiles del fichero. */
     std::map<int, std::string> asignaciones;
     std::string currentSection = "";
+    /* [HOTKEYS]/[FRONTEND] guardadas con otro mando (ver su name=) */
+    bool seccionDeOtroMando = false;
     std::string currentProfileName = "";
 
 	FileList::cargarVector(ruta, lineas);
@@ -552,6 +688,7 @@ bool Joystick::loadButtonsRetro(std::string ruta) {
         // Cambio de seccion
         if (line[0] == '[' && line[line.size() - 1] == ']') {
             currentSection = line;
+            seccionDeOtroMando = false;
             continue;
         }
 	
@@ -609,6 +746,22 @@ bool Joystick::loadButtonsRetro(std::string ruta) {
                 asignaciones[p] = line.substr(eqPos + 1);
             }
         } else if (currentSection == "[HOTKEYS]" || currentSection == "[FRONTEND]") {
+            /* name= dice con que mando se guardo la seccion (va antes que el resto).
+             * En Windows, con otro mando en el puerto 0, sus numeros de boton no
+             * significan lo mismo y se quedan los defaults de este (los de su perfil,
+             * o los del mando de Xbox). Sin name= (ficheros anteriores) se aplica
+             * como siempre. En la 360 todos los mandos son el mismo. */
+            if (line.find("name=") == 0) {
+                #ifndef _XBOX
+                const std::string nombre = line.substr(5);
+                seccionDeOtroMando = !inputs.physicalNames[0].empty() && nombre != inputs.physicalNames[0];
+                if (seccionDeOtroMando)
+                    LOG_DEBUG("loadButtonsRetro: %s es de '%s' y en el puerto 0 hay '%s': se quedan los defaults",
+                        currentSection.c_str(), nombre.c_str(), inputs.physicalNames[0].c_str());
+                #endif
+                continue;
+            }
+            if (seccionDeOtroMando) continue;
             auto& targetMapper = (currentSection == "[HOTKEYS]") ? inputs.mapperHotkeys : inputs.mapperFrontend;
             if (line.find("btns=") == 0) {
                 std::vector<int> v = Constant::splitInt(line.substr(5), ',');
@@ -682,7 +835,28 @@ bool Joystick::loadButtonsRetro(std::string ruta) {
 		if (elegido.empty()) {
 			std::map<int, std::string>::iterator itAsig = asignaciones.find(p);
 			if (itAsig != asignaciones.end() && profiles.count(itAsig->second)) {
-				elegido = itAsig->second;
+				/* El perfil asignado puede ser de OTRO mando: el fichero se guardo con
+				 * otro enchufado. En Windows los numeros de boton y de eje no significan
+				 * lo mismo en dos mandos distintos, asi que el mapeo de otro no sirve:
+				 * mejor los defaults de este (su perfil de io/joyprofiles.h, o los del
+				 * mando de Xbox, que es lo que da cualquier mando XInput). Antes solo se
+				 * hacia si el mando tenia perfil, y un mando de Xbox Series por
+				 * Bluetooth, que no lo tiene, cargaba el mapeo del Logitech.
+				 * "Nombre(1)" si es de este mando (dos iguales con mapeos distintos, ver
+				 * saveButtonsConfig) y se aplica. En la 360 todos los mandos son el
+				 * mismo (XInput con la numeracion fija de la consola) y siempre vale. */
+				const std::string &asignado = itAsig->second;
+				#ifdef _XBOX
+				const bool deOtroMando = false;
+				#else
+				const bool deOtroMando = !fisico.empty() && asignado.compare(0, fisico.size(), fisico) != 0;
+				#endif
+				if (deOtroMando) {
+					LOG_DEBUG("loadButtonsRetro: puerto %d ('%s'): el perfil '%s' es de otro mando, se quedan los defaults del suyo",
+						p, fisico.c_str(), asignado.c_str());
+				} else {
+					elegido = asignado;
+				}
 			}
 		}
 
@@ -950,7 +1124,7 @@ bool Joystick::pollKeys(int gameStatus){
                     // Solo entramos si el botón pulsado es el mapeado como START. Esto lo hacemos
 					//porque en xbox 360 no hay evento keydown para el boton de start
                     if (isDown && btn == (unsigned int)inputs.mapperCore.getSdlBtn(p, RETRO_DEVICE_ID_JOYPAD_START)) {
-                        startHoldFrames[p] = 3;
+                        startHoldFrames[p] = NUM_HOLD_FRAMES;
                     }
                     #endif
 
@@ -989,6 +1163,8 @@ bool Joystick::pollKeys(int gameStatus){
             }
 
             case SDL_JOYAXISMOTION: {
+				/* Primero el eje a la numeracion de la plataforma (perfil del mando) */
+				remapAxisEvent(event);
 				// Usamos unsigned para evitar chequeos de < 0 y optimizar comparaciones
 				const unsigned int p = (unsigned int)event.jaxis.which;
 				if (p >= MAX_PLAYERS) break;
@@ -1018,7 +1194,21 @@ bool Joystick::pollKeys(int gameStatus){
 				 * FRONTEND_BTN_VAL) y sin esto no llegaban a axis_state con "Analog pad"
 				 * apagado, que es el caso normal. En la 360 combinedAxis es siempre false
 				 * (alli los gatillos son botones), asi que no cambia nada. */
-				const bool isPadInput = combinedAxis || (gameStatus != EMU_STARTED && inputs.frontAxisAsPad);
+				/* Un eje atado a L2/R2 del core tambien se digitaliza en el juego: son
+				 * los gatillos analogicos asignados a un eje en el menu del mando
+				 * (updateAxis), y getCoreAxis los lee de axis_state. Solo L2/R2: los
+				 * 'axis=' que traen los .joy antiguos para las direcciones del stick
+				 * (el viejo stick como cruceta) siguen sin hacer nada. */
+				const int axDstNeg = inputs.mapperCore.sdlToAxis[p][axis << 1];
+				const int axDstPos = inputs.mapperCore.sdlToAxis[p][(axis << 1) | 1];
+				const bool gatilloCore = axDstNeg == RETRO_DEVICE_ID_JOYPAD_L2 || axDstNeg == RETRO_DEVICE_ID_JOYPAD_R2
+				                      || axDstPos == RETRO_DEVICE_ID_JOYPAD_L2 || axDstPos == RETRO_DEVICE_ID_JOYPAD_R2;
+				/* Mando con la cruceta en los ejes 0 y 1 (dpadIsAxis): en los menus esos
+				 * dos ejes son la cruceta aunque "Analog pad" este apagado, o no habria
+				 * forma de moverse por ellos. */
+				const bool crucetaEnMenu = dpadIsAxis[p] && axis < 2;
+				const bool isPadInput = combinedAxis || gatilloCore
+					|| (gameStatus != EMU_STARTED && (inputs.frontAxisAsPad || crucetaEnMenu));
 
                 {
 					int32_t raw = event.jaxis.value;
@@ -1204,6 +1394,13 @@ bool Joystick::pollKeys(int gameStatus){
 */
 HOTKEYS_LIST Joystick::findHotkey(){
 	HOTKEYS_LIST hk = hotkeys->procesarHotkeys(&inputs);
+	/* Las hotkeys MANTENIDAS (rewind) no pasan por procesarHotkeys, porque su
+	 * boton no debe consumirse, pero cuentan igual como "hotkey usada": asi el
+	 * habilitador no se filtra al core tras HK_MANTENIDO_MS mientras el combo
+	 * sigue pulsado. */
+	if (hk == HK_MAX && hkPulsadoDesde[0] != 0
+	    && hotkeys->isHotkeyHeld(&inputs, HK_REWIND))
+		hkUsada[0] = true;
 	//Hotkey disparada con el habilitador pulsado: el core no debe verlo
 	if (hk != HK_MAX && hkPulsadoDesde[0] != 0)
 		hkUsada[0] = true;
@@ -1224,28 +1421,39 @@ void Joystick::setInfoButtons(){
 	//Dando valor a la ayuda de los botones que se muestra en el menu
 	const int num_port_buttons = sizeof(FRONTEND_BTN_VAL) / sizeof(FRONTEND_BTN_VAL[0]);
 	//Son las posiciones de los botones que nos interesan en FRONTEND_BTN_VAL y FRONTEND_BTN_TXT
-	const int buttonsToShowInfo[] = {4, 5, 7, 8, 9, 6};
-	const bool mergeNextArr[] = {false, false, true, false, false, false};
+	const t_frontend_info_btn buttonsToShowInfo[] = {{4, false}, {5, false}, {7, true}, 
+										{8, false}, {9, false}, {6, false}, {10, false}};
 	const int num_port_buttons_info = sizeof(buttonsToShowInfo) / sizeof(buttonsToShowInfo[0]);
 
 	infoButtons.clear();	
 	for (int i=0; i < num_port_buttons_info; i++){
 		t_info_btn btn;
-		btn.description = FRONTEND_BTN_TXT[buttonsToShowInfo[i]];
-		const int sdlIdBtn = inputs.mapperFrontend.getSdlBtn(0, FRONTEND_BTN_VAL[buttonsToShowInfo[i]]);
+		btn.description = FRONTEND_BTN_TXT[buttonsToShowInfo[i].front_btn];
+		const int sdlIdBtn = inputs.mapperFrontend.getSdlBtn(0, FRONTEND_BTN_VAL[buttonsToShowInfo[i].front_btn]);
 
-		/* sdlIdBtn es el numero de boton que da el mando: acotarlo antes de
-		 * indexar la tabla de etiquetas, que solo tiene SDL_BTN_TO_XBOX_SIZE. */
-		if (sdlIdBtn < 0 || sdlIdBtn >= SDL_BTN_TO_XBOX_SIZE)
+		if (sdlIdBtn < 0)
 			continue;
 
-		btn.text = std::string(SDL_BTN_TO_XBOX[sdlIdBtn]);
-		btn.mergeNext = mergeNextArr[i];
-		
-		if (btn.text == "R3" || btn.text == "L3")
+		/* Nombre del boton en el mando del puerto 0 (io/joyprofiles.h). Va dentro
+		 * de un circulo, asi que como mucho 6 caracteres. */
+		const std::string &joyName = inputs.physicalNames[0];
+		btn.text = JoyProfiles::buttonText(joyName, sdlIdBtn, 6);
+		btn.mergeNext = buttonsToShowInfo[i].mergeNext;
+
+		/* Doble circulo si el boton FISICO es un stick pulsado. Antes se miraba si
+		 * el texto era "L3" o "R3", y con las etiquetas del perfil ya no tiene por
+		 * que serlo. */
+		if (sdlIdBtn == JoyProfiles::sdlBtnOfLogical(joyName, JOY_BUTTON_L3)
+			|| sdlIdBtn == JoyProfiles::sdlBtnOfLogical(joyName, JOY_BUTTON_R3))
 			btn.shape = BS_DOUBLE_CIRCLE;
-		else 
+		else
 			btn.shape = BS_CIRCLE;
+
+		if (buttonsToShowInfo[i].front_btn > 0 && buttonsToShowInfo[i].front_btn < num_port_buttons){
+			btn.joyBtn = FRONTEND_BTN_VAL[buttonsToShowInfo[i].front_btn];
+		} else {
+			btn.joyBtn = -1;
+		}
 
 		infoButtons.push_back(btn);
 		LOG_DEBUG("Added  key info: %s -> %s", btn.description.c_str(), btn.text.c_str());
@@ -1291,4 +1499,26 @@ void Joystick::loadRetroJoyIni(){
 		std::string rutaIni = Constant::getAppDir() + Constant::getFileSep() + RETROPAD_INI;
 		loadButtonsRetro(rutaIni);
 	}
+}
+
+void Joystick::limpiar_descriptores(void) {
+    if (descs) {
+        for (size_t i = 0; i < descs_count; i++) {
+            free(descs[i].nombre); // Liberamos cada strdup
+        }
+        free(descs);
+        descs = NULL;
+        descs_count = 0;
+    }
+}
+
+std::string Joystick::find_descriptor(int port, int device, int index, int id) {
+	if (descs) {
+        for (size_t i = 0; i < descs_count; i++) {
+            if (descs[i].port == port && descs[i].device == device && descs[i].index == index && descs[i].id == id){
+				return descs[i].nombre;
+			}
+        }
+	}
+	return "";
 }

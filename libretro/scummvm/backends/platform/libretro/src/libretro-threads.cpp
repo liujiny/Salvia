@@ -18,6 +18,7 @@
 #include <libretro.h>
 #include "base/main.h"
 #include "backends/platform/libretro/include/libretro-core.h"
+#include "backends/platform/libretro/include/libretro-d3d9.h"
 #include "backends/platform/libretro/include/libretro-gl-context-handoff.h"
 #include "backends/platform/libretro/include/libretro-threads.h"
 
@@ -41,6 +42,11 @@ int retro_get_scummvm_res() {
 #ifdef USE_LIBCO
 
 #include <libco.h>
+
+#ifdef _MSC_VER
+/* deps/libretro-common/libco/fiber.c (libco con fibras en MSVC y Xbox 360) */
+extern "C" void co_fiber_release_main(void);
+#endif
 
 #ifndef EMU_THREAD_STACK_SIZE
 #define EMU_THREAD_STACK_SIZE (1024 * 1024)
@@ -82,6 +88,8 @@ static cothread_t emu_thread;
 
 static void retro_exit_to_main_thread(void) {
 	check_stack_headroom();
+	/* the frontend draws with the same device */
+	rd3d_suspend();
 	co_switch(main_thread);
 }
 
@@ -166,6 +174,11 @@ bool retro_init_emu_thread(void) {
 void retro_deinit_emu_thread(void) {
 	if (retro_emu_thread_initialized())
 		retro_free_emu_thread();
+#ifdef _MSC_VER
+	/* Devuelve el hilo del frontend a hilo normal: si el core esta en una DLL
+	 * que se descarga, su fibra no puede sobrevivir a la DLL. */
+	co_fiber_release_main();
+#endif
 }
 
 #else /* !USE_LIBCO */
@@ -260,6 +273,7 @@ void retro_switch_to_emu_thread(void) {
 }
 
 void retro_switch_to_main_thread(void) {
+	rd3d_suspend();
 	retro_gl_context_release();
 	slock_lock(state_lock);
 	turn = TURN_MAIN;

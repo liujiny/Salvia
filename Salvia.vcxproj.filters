@@ -131,6 +131,9 @@
     <ClCompile Include="src\io\joystick.cpp">
       <Filter>Source Files\io</Filter>
     </ClCompile>
+    <ClCompile Include="src\io\joyprofiles.cpp">
+      <Filter>Source Files\io</Filter>
+    </ClCompile>
     <ClCompile Include="src\io\dirutil.cpp">
       <Filter>Source Files\io</Filter>
     </ClCompile>
@@ -254,6 +257,9 @@
     <ClCompile Include="src\libretro\libretro_stub.c">
       <Filter>Source Files\so</Filter>
     </ClCompile>
+    <ClCompile Include="src\libretro\libretro_dynamic.cpp">
+      <Filter>Source Files\so</Filter>
+    </ClCompile>
     <ClCompile Include="src\salvia.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -264,6 +270,9 @@
       <Filter>Source Files\audio</Filter>
     </ClCompile>
     <ClCompile Include="src\audio\midisynth.cpp">
+      <Filter>Source Files\audio</Filter>
+    </ClCompile>
+    <ClCompile Include="src\audio\audioout.cpp">
       <Filter>Source Files\audio</Filter>
     </ClCompile>
     <ClCompile Include="src\audio\sc55synth.cpp">
@@ -287,6 +296,15 @@
     <ClCompile Include="src\audio\mt32synth.cpp">
       <Filter>Source Files\audio</Filter>
     </ClCompile>
+    <ClCompile Include="src\db\romdatabase.cpp">
+      <Filter>Source Files\db</Filter>
+    </ClCompile>
+    <ClCompile Include="src\db\dbupdater.cpp">
+      <Filter>Source Files\db</Filter>
+    </ClCompile>
+    <ClCompile Include="src\db\romhistory.cpp">
+      <Filter>Source Files\db</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\const\constant.h">
@@ -296,6 +314,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\io\joystick.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\io\joyprofiles.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\io\sync.h">
@@ -409,6 +430,15 @@
     <ClInclude Include="src\libretro\libretro.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\libretro\libretro_dynamic.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\libretro\coredll_abi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\libretro\d3d9proxy_list.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\http\achievements.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -475,6 +505,9 @@
     <ClInclude Include="src\audio\audiorate.h">
       <Filter>Source Files\audio</Filter>
     </ClInclude>
+    <ClInclude Include="src\audio\audioout.h">
+      <Filter>Source Files\audio</Filter>
+    </ClInclude>
     <ClInclude Include="src\audio\audiobuffer.h">
       <Filter>Source Files\audio</Filter>
     </ClInclude>
@@ -505,6 +538,12 @@
     <ClInclude Include="src\io\statesram.h">
       <Filter>Source Files\io</Filter>
     </ClInclude>
+    <ClInclude Include="src\cheats\cheatlocator.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="resource.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="DistroWin\assets\i18n\en.ini">
@@ -513,6 +552,9 @@
     <None Include="DistroWin\assets\i18n\es.ini">
       <Filter>i18n</Filter>
     </None>
-    <None Include="ClassDiagram1.cd" />
+    <None Include="salvia_logo.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="Salvia.rc" />
   </ItemGroup>
 </Project>

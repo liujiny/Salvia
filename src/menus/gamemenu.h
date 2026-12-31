@@ -26,6 +26,7 @@
 #include <io/filepackage.h>
 #include "menuassetloader.h"
 #include <io/statesram.h>
+#include <db/dbupdater.h>
 
 #ifdef _XBOX
 	#ifndef SALVIA_GPU_VIDEO
@@ -48,6 +49,7 @@ static const string BOX2D = "box2d";
 static const string SNAPTIT = "snaptit";
 static const string SNAPFS = "snapFs";
 static const string SYNOPSIS = "synopsis";
+static const string PLAYTIME = "playtime";
 static const string YEAR = "year";
 static const string MANUFACTURER = "manufacturer";
 static const string SYSTEM = "system";
@@ -132,19 +134,18 @@ class GameMenu : public Engine{
 		void createMenuImages(ListMenu &);
         void loadEmuCfg(ListMenu &);
         void refreshScreen(ListMenu &);
-		void processFrontendEvents(HOTKEYS_LIST);
+		void processFrontendEvents(HOTKEYS_LIST, ListMenu &);
 		void processFrontendEventsAfter();
-		void processHotkeys(HOTKEYS_LIST);
+		void processHotkeys(HOTKEYS_LIST, ListMenu &);
 		bool emuCanLaunchGame();
         vector<string> launchProgram(const std::string& fullPathRom);
-		FILE_STATUS listableZip(ListMenu &listMenu, FILE_NAVIGATION nav);
+		FILE_STATUS listableZip(ListMenu &listMenu, FILE_NAVIGATION nav, std::string filename);
 		FILE_STATUS listableDir(ListMenu &listMenu, FILE_NAVIGATION nav);
 		string getSelectedRomFile(const ListMenu &listMenu);
 		FILE_STATUS extractFileFromZip(const std::string& internalPath, const std::string& extractionPath, ZipBrowser& zb, ListMenu &listMenu);
-		std::string GetMD5(const std::string& input);
-        int saveGameMenuPos(ListMenu &);
         void showMessage(string);
 		bool updateFps();
+		int translateSystemAchievement();   // id de consola de RetroAchievements del emulador actual
 		CfgLoader * getCfgLoader();
         void setCfgLoader(CfgLoader *cfgLoader);
 	    bool isDebug();
@@ -174,7 +175,10 @@ class GameMenu : public Engine{
 		void showLangSystemMessage(std::string, uint32_t);
 		void showProgressMessage(std::string, float, uint32_t);
 		void startScrapping();
+		void updateDb();
 		void showScrapProcess(ListMenu &listMenu);
+		void showUpdateDbProcess(ListMenu &listMenu);
+
 		void loadGameAchievements(unzippedFileInfo& unzipped);
 		void showAchievementMessage(const std::string &line1Str, const std::string &line2Str, const std::string &line3Str, SDL_Surface *badge);
 		void clearOverlay();
@@ -197,9 +201,11 @@ class GameMenu : public Engine{
 		struct retro_system_av_info getAvInfo();
 		void checkDisplayOptions();
 		void loadBgImageAndTitleEmu();
-		void drawLoadingProgressBar(SDL_Surface*& screen, float progress);
+		void drawLoadingProgressBar(SDL_Surface*& screen, const t_progress &progressData);
 		void loadRetroJoyIni(std::string ruta);
 		void resetRetroJoyIni();
+		void showMessageBox(const std::string& titleMsg, const std::string& gameMsg);
+		void clearMenuImages();
 
     private:
 		std::vector<Message> messages;
@@ -221,6 +227,7 @@ class GameMenu : public Engine{
 		bool     crosshairDrawn[MAX_PLAYERS];
 		Uint32 bkgTextFps;
 		SDL_Surface* fpsSurface;
+		SDL_Rect fpsLineRects[3];   // zonas con texto de fpsSurface: MEM, CPU y FPS
 		SDL_Surface* cpuSurface;
 		SDL_Surface* memSurface;
 		uint32_t lastFpsUpdate;
@@ -240,11 +247,11 @@ class GameMenu : public Engine{
 		CRITICAL_SECTION m_csBox2d;
 		CRITICAL_SECTION m_csSnaptit;
 		CRITICAL_SECTION m_csSynopsis;
+		CRITICAL_SECTION m_csSnapFs;
 		bool             m_csInited;
 		MenuAssetLoader  m_menuAssetLoader;
 
 		bool cargarSystemAchievementTranslation(const std::string& nombreArchivo);
-		int translateSystemAchievement();
 		std::string configButtonsJOY();
 		void processMessages();
 		void processMessagesAchievements();
@@ -267,7 +274,9 @@ class GameMenu : public Engine{
 		void drawTitle(ListMenu &listMenu, TTF_Font *fontBig);
 		void drawStatusBar(ListMenu &listMenu);
 		void drawSelectedGameAssets(ListMenu &listMenu, GameFile *game);
-		
-		string getAssetsDir(ConfigEmu *emu);
+		string getAssetsDir(const ConfigEmu &emu);
 		std::string reduceWords(const std::string &sentence1, const std::string &sentence2);
+		void loadResources(ListMenu &menuData);
+		void invalidateAssets();
+		std::string lastPackagePath;	// images.bin del sistema que se esta mostrando, exista o no
 };

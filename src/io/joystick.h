@@ -13,6 +13,10 @@
 //independientemente de como sea fisicamente el dispositivo.
 #define MAX_HAT_POSITIONS 9
 
+//Indica el numer de frames que se mantiene el boton de start pulsado antes de liberarlo. 
+//Se necesita en la xbox porque el boton de start no tiene evento de button down
+#define NUM_HOLD_FRAMES 10
+
 /* Acciones del frontend, en el orden en que salen en el menu de asignacion. La
  * POSICION es lo que manda: es el sufijo de la clave i18n (menu.controls.frontkeyN)
  * y el indice de FRONTEND_BTN_TXT. Anadir SIEMPRE al final.
@@ -21,7 +25,7 @@
  * la 360 son botones SDL (10 y 11) y en Windows las dos mitades del eje 2. Por eso
  * se leen con getAnyTap, que mira las tres tablas del mapper. */
 static int FRONTEND_BTN_VAL[] = {JOY_BUTTON_UP, JOY_BUTTON_DOWN, JOY_BUTTON_LEFT, JOY_BUTTON_RIGHT, JOY_BUTTON_A, JOY_BUTTON_B, JOY_BUTTON_Y,
-	JOY_BUTTON_L, JOY_BUTTON_R, JOY_BUTTON_L3, JOY_AXIS_L2, JOY_AXIS_R2};
+	JOY_BUTTON_L, JOY_BUTTON_R, JOY_BUTTON_L3, JOY_BUTTON_R3, JOY_AXIS_L2, JOY_AXIS_R2};
 
 /* Botones del mando que salen en el menu, EN ORDEN LOGICO (el mismo del enum
  * joystickButtons). Su posicion i NO es el indice SDL: para eso esta
@@ -158,8 +162,22 @@ struct t_info_btn{
 	BTN_SHAPE shape;
 	std::string text;
 	std::string description;
+	int joyBtn;
 	bool mergeNext;
 };
+
+struct t_frontend_info_btn{
+	int front_btn;
+	bool mergeNext;
+};
+
+typedef struct {
+    unsigned port;
+    unsigned device;
+    unsigned index;
+    unsigned id;
+    char *nombre; // Copia propia del string
+} t_salvia_input_desc;
 
 class Joystick{
     public:
@@ -182,6 +200,13 @@ class Joystick{
 		void updateTypes();
 		HOTKEYS_LIST findHotkey();
 		void setInfoButtons();
+		/* Traduce el eje de un SDL_JOYAXISMOTION a la numeracion de la plataforma
+		 * segun el perfil del mando (JoyProfiles::axisMap). Lo llaman todos los que
+		 * leen esos eventos: pollKeys y el menu de asignacion (inputsmenu.h). */
+		void remapAxisEvent(SDL_Event &event);
+		/* true si la direccion virtual 'virt' (eje*2 + signo, numeracion de la
+		 * plataforma) le llega de algun eje del mando 'joyId'. */
+		bool isAxisDirAvailable(int joyId, int virt);
 
 		// Get the joytype index and make sure that the one we select is not RETRO_DEVICE_NONE if we
 		// have other options. Choose always RETRO_DEVICE_JOYPAD, if there was no device set
@@ -216,6 +241,11 @@ class Joystick{
 		void clearRetroJoyIni();
 		void loadRetroJoyIni();
 
+		void limpiar_descriptores(void);
+		std::string find_descriptor(int port, int device, int index, int id);
+		t_salvia_input_desc *descs;
+		std::size_t descs_count;
+
     private:
 
 		void configMapperRetro(t_joy_mapper& mapper, int joyId);
@@ -234,6 +264,14 @@ class Joystick{
 		int actualCursor;
 		CursorGestor *gestorCursor;
 		void setCursor(int cursor);
+
+		/* Eje SDL de cada mando -> eje de la plataforma, y que ejes de la
+		 * plataforma tienen un eje del mando detras. Los rellena
+		 * init_all_joysticks con el perfil del mando (io/joyprofiles.h). */
+		int  axisCanon[MAX_PLAYERS][MAX_ANALOG_AXIS];
+		bool axisReach[MAX_PLAYERS][MAX_ANALOG_AXIS];
+		/* El mando entrega la cruceta como ejes (0 y 1) y no como hat */
+		bool dpadIsAxis[MAX_PLAYERS];
 
 		/* Estado del habilitador de hotkeys oculto (ver hotkeyEnablerToCore) */
 		static const uint32_t HK_PULSO_MS     = 100; //duracion del toque sintetico

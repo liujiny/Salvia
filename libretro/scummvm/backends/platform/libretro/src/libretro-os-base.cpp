@@ -36,6 +36,8 @@
 #include "backends/platform/libretro/include/libretro-core.h"
 #include "backends/platform/libretro/include/libretro-timer.h"
 #include "backends/platform/libretro/include/libretro-os.h"
+#include "backends/platform/libretro/include/libretro-d3d9.h"
+#include "backends/platform/libretro/include/libretro-savestate.h"
 #include "backends/platform/libretro/include/libretro-graphics-surface.h"
 #ifdef USE_OPENGL
 #include "backends/platform/libretro/include/libretro-graphics-opengl.h"
@@ -98,7 +100,7 @@ void OSystem_libretro::initBackend() {
 	_eventManager = nullptr;
 
 	_eventManager = new DefaultEventManager(this);
-	_savefileManager = new DefaultSaveFileManager();
+	_savefileManager = retro_create_savefile_manager();
 
 	_mixer = new Audio::MixerImpl(retro_setting_get_sample_rate(), true, retro_setting_get_audio_samples_buffer_size());
 	retro_log_cb(RETRO_LOG_DEBUG, "Mixer set up at %dHz\n", retro_setting_get_sample_rate());
@@ -159,7 +161,8 @@ void OSystem_libretro::getScreen(const Graphics::ManagedSurface *&screen) {
 
 void OSystem_libretro::refreshScreen(void) {
 	LibretroGraphics *gfx = dynamic_cast<LibretroGraphics *>(_graphicsManager);
-	if (gfx)
+	/* Nothing to copy when the frontend is shown the texture */
+	if (gfx && (gfx->isOverlayVisible() || !rd3d_active()))
 		gfx->realUpdateScreen();
 }
 

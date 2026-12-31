@@ -20,9 +20,11 @@ svColor Constant::colors[clTotalColors] = {
 	{{128, 128, 128}, 255},		//clMenuBars
 	{{138, 207, 178}, 255},		//clTxtNavBar
 	{{160, 160, 160}, 255},		//clDarkGray
+	{{230, 230, 230}, 255},		//clLightGray
 	{{200, 200, 200}, 255},		//clSwitchEnabled
 	{{77, 77, 77}, 255},		//clSwitchEnabled
 	{{57, 72, 93}, 255},		//clPaleBlue
+	{{32, 82, 108}, 255},		//clDarkBlue
 	{{59,59,59}	 , 255},		//clAskTitle
 	{{69,69,69}	 , 255},		//clAskBg 	
 	{{91,91,91}	 , 255},		//clAskLine 
@@ -97,6 +99,9 @@ const char *ICONS_PATH[] = {"menu_log.png",		// page_white_text
 	"menu_updater.png",							// ico_updater
 	"menu_check.png",							// ico_menu_check
 	"menu_error.png",							// ico_menu_error
+	"add-favorite.png",							// ico_favorite
+	"history.png",								// ico_history
+	"filter.png",								// ico_filter
 	"input_DPAD-U.png",							// ico_input_dpad_u
 	"input_DPAD-D.png",							// ico_input_dpad_d
 	"input_DPAD-L.png",							// ico_input_dpad_l
@@ -153,7 +158,8 @@ const char *ICONS_CARTS_PATH[] = {"Nintendo - Game Boy Advance-content.png",  //
 	"Commodore - Amiga-content.png",										  // cart_amiga
 	"Amiga - CD32-content.png",												  // cart_cd32	
 	"Nintendo - Nintendo 64-content.png",									  // cart_n64
-	"ScummVM-content.png"													  // cart_scummvm
+	"ScummVM-content.png",													  // cart_scummvm
+	"Sega - Saturn-content.png"												  // cart_saturn	
 };
 
 // Nombres de sistema de libretro-database (ficheros rdb/ y carpetas cht/), indexado por
@@ -194,7 +200,8 @@ const char *RDB_SYSTEM_NAMES[] = {
 	"",				    							   // cart_amiga
 	"",												   // cart_cd32
 	"Nintendo - Nintendo 64",						   // cart_n64
-	""												   // cart_scummvm
+	"",												   // cart_scummvm
+	"Sega - Saturn"									   // cart_saturn
 };
 
 /* El indice es eje*2 + (valor>0), y que eje es cada stick NO coincide entre

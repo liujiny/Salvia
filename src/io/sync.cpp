@@ -24,11 +24,6 @@
  * semitono). */
 #define MAX_TIMING_SKEW         0.01
 
-/* Ocupacion del anillo de audio (%) por debajo de la cual un core que hace
- * frameskip por audio corre sin esperas hasta recuperarse.  Por encima del
- * aviso de "underrun probable" (25%) y por debajo del centro del DRC (50%). */
-#define CATCHUP_PCT             40
-
 /* Presentaciones seguidas que se pueden omitir por frames duplicados, para que
  * el overlay (FPS, mensajes, mira) no se congele si un core manda muchos. */
 #define MAX_DUPED_SIN_PRESENTAR 5
@@ -65,11 +60,13 @@ Sync::Sync(const int* modoCfg, AudioRateControl* rate)
 	adaptativo  = -1;
 	skew        = 1.0;
 
-	anclado    = false;
-	frame      = 0;
-	vblAncla   = 0;
-	cpuAncla   = 0.0;
-	finDeGrupo = true;
+	anclado             = false;
+	frame               = 0;
+	vblAncla            = 0;
+	cpuAncla            = 0.0;
+	finDeGrupo          = true;
+	sinEsperaVbl        = 0;
+	esperaExtraCooldown = 0;
 
 	/* Contadores para el overlay */
 	fps         = FPS_DESIRED;
@@ -79,15 +76,13 @@ Sync::Sync(const int* modoCfg, AudioRateControl* rate)
 	memset(cpuText, 0, sizeof(cpuText));
 	sprintf(fpsText, FPS_FORMAT, g_actualFps);
 	sprintf(cpuText, CPU_FORMAT, utilization);
-	g_lastFrameTick  = 0;
-	g_frameTimeIndex = 0;
-	for (int i = 0; i < FPS_AVG_COUNT; i++) g_frameTimes[i] = 1000 / FPS_DESIRED;
-	cpu_prev_us     = 0;
-	wall_prev_ms    = 0.0;
-	cpu_prev_valid  = false;
-	cpu_util_index  = 0;
-	cpu_util_filled = 0;
-	for (int i = 0; i < FPS_AVG_COUNT; i++) cpu_util_buffer[i] = 0.0f;
+	fpsFrames          = 0;
+	fpsWindowStartTick = 0;
+#if defined(_XBOX) || defined(WIN)
+	cpuPrev100ns       = 0;
+	wallPrevRaw        = 0;
+	cpuPrevValid       = false;
+#endif
 
 #ifdef SYNC_STATS
 	statIni = 0.0;
@@ -104,8 +99,6 @@ void Sync::setCoreFps(double fpsCore) {
 	if (fpsCore > 0.0) {
 		coreFps = fpsCore;
 		fps     = (float)fpsCore;
-		const uint32_t ms = (uint32_t)(1000.0 / fpsCore + 0.5);
-		for (int i = 0; i < FPS_AVG_COUNT; i++) g_frameTimes[i] = ms;
 	}
 	configurado = false;
 }
@@ -214,8 +207,10 @@ void Sync::configure(bool enJuego) {
 }
 
 void Sync::reancla() {
-	anclado = false;
-	frame   = 0;
+	anclado             = false;
+	frame               = 0;
+	sinEsperaVbl        = 0;
+	esperaExtraCooldown = 0;
 }
 
 /* ===========================================================================
@@ -224,12 +219,30 @@ void Sync::reancla() {
 
 /* Antes de retro_run: el estado del anillo de audio, para el frameskip. */
 void Sync::beginGameFrame(size_t audioUsado, size_t audioCapacidad) {
-	const unsigned ocup = audioCapacidad ? (unsigned)(audioUsado * 100 / audioCapacidad) : 0;
+	/* La referencia es la consigna del DRC, no la capacidad.  Si no hay
+	 * consigna todavia (arranque), se usa el 50% de la capacidad como antes. */
+	const size_t target = (audioRate && audioRate->getTargetSamples() > 0)
+	                      ? audioRate->getTargetSamples()
+	                      : audioCapacidad / 2;
+
+	/* El core interpreta `occupancy` como "cerca del 100 = buffer lleno", y
+	 * muchos hacen frameskip cuando baja de un umbral fijo (25-40%).  Con la
+	 * capacidad grande y la consigna baja, reportar usado/capacidad daria ~30%
+	 * en regimen y dispararia frameskip sin motivo.  Se normaliza la CONSIGNA
+	 * al 50%, que es el centro que esos cores esperaban del DRC antiguo. */
+	unsigned ocup = 0;
+	if (target > 0)
+		ocup = (unsigned)(audioUsado * 50 / target);
+	if (ocup > 100) ocup = 100;
 
 	if (audioCb)
-		audioCb(true, ocup, audioUsado < audioCapacidad / 4);
+		audioCb(true, ocup, audioUsado < target / 2);
 
-	catchUp = (audioCb != NULL) && audioCapacidad != 0 && ocup < CATCHUP_PCT;
+	/* Catch-up solo cuando el anillo esta por debajo del 80% de la consigna;
+	 * si no, con una consigna baja (p.ej. 30 ms) el umbral fijo del 40% de la
+	 * capacidad se cumpliria casi siempre y el core correria sin esperas. */
+	catchUp = (audioCb != NULL) && audioCapacidad != 0 &&
+	          target > 0 && audioUsado < target * 4 / 5;
 }
 
 void Sync::onVideoRefresh(bool duplicado) {
@@ -332,19 +345,41 @@ void Sync::esperaVblank() {
 		return;
 
 	const unsigned int objetivo = vblAncla + (unsigned int)floor((double)frame * r);
+	const int diff = (int)(objetivo - ahora);
 
 	/* Llega tarde: no se persigue la deuda (eso es el efecto camara rapida),
 	 * se re-ancla en el presente.  Comparacion con signo por si el contador
 	 * gira. */
-	if ((int)(objetivo - ahora) < 0) {
-		vblAncla = ahora;
-		frame    = 0;
+	if (diff < 0) {
+		vblAncla     = ahora;
+		frame        = 0;
+		sinEsperaVbl = 0;
 #ifdef SYNC_STATS
 		statTarde++;
 #endif
 		return;
 	}
 
+	if (esperaExtraCooldown > 0)
+		--esperaExtraCooldown;
+
+	/* Si Present() con D3DPRESENT_INTERVAL_ONE se quedo atrapado esperando en
+	 * spin-wait, devuelve justo tras el vblank objetivo (diff == 0) y nunca
+	 * entramos a dormir en pc_wait_vblank().  Tras varios frames seguidos asi
+	 * (con r >= 1.0), esperamos 1 vblank extra una sola vez para drenar el swap
+	 * en vuelo y devolver la espera al evento bloqueante. */
+	if (diff == 0) {
+		if (r >= 1.0 && esperaExtraCooldown == 0 && ++sinEsperaVbl >= 4) {
+			sinEsperaVbl        = 0;
+			esperaExtraCooldown = 60;
+			const unsigned int tras = pc_wait_vblank(ahora + 1, VBLANK_ESPERA_MAX_MS);
+			vblAncla = (tras != 0) ? tras : ahora + 1;
+			frame    = 0;
+		}
+		return;
+	}
+
+	sinEsperaVbl = 0;
 	pc_wait_vblank(objetivo, VBLANK_ESPERA_MAX_MS);
 
 	if (frame >= FRAMES_REANCLA) {
@@ -408,33 +443,29 @@ void Sync::esperaCpu() {
  * =========================================================================== */
 
 void Sync::update_fps_counter(bool updateFpsOverlay, uint32_t currentTick) {
-	if (g_lastFrameTick == 0) g_lastFrameTick = currentTick;
+	if (fpsWindowStartTick == 0) {
+		fpsWindowStartTick = currentTick;
+		fpsFrames = 0;
+		return;
+	}
 
-	// Tiempo real desde el frame anterior, al buffer circular
-	uint32_t frameTime = currentTick - g_lastFrameTick;
-	g_lastFrameTick = currentTick;
+	++fpsFrames;
 
-	g_frameTimes[g_frameTimeIndex] = frameTime;
-	g_frameTimeIndex++;
-	if (g_frameTimeIndex == FPS_AVG_COUNT) g_frameTimeIndex = 0;
-
-	if (updateFpsOverlay){
-		uint32_t totalTime = 0;
-		for (int i = 0; i < FPS_AVG_COUNT; i++) {
-			totalTime += g_frameTimes[i];
+	if (updateFpsOverlay) {
+		const uint32_t elapsed = currentTick - fpsWindowStartTick;
+		if (elapsed > 0) {
+			g_actualFps = (fpsFrames * 1000.0f) / (float)elapsed;
 		}
-		// FPS = (1000 * frames) / tiempo_total
-		if (totalTime > 0) {
-			g_actualFps = TIME_AVG_COUNT / (float)totalTime;
-		}
+		fpsFrames = 0;
+		fpsWindowStartTick = currentTick;
 	}
 }
 
 /* === sample_cpu_utilization ==================================================
  * Porcentaje del tiempo real que el hilo principal estuvo ejecutando en la CPU
- * (GetThreadTimes: user + kernel).  Las esperas bloqueantes (vblank, audio,
- * SDL_Delay) no cuentan; la espera activa si.  Ventana movil de FPS_AVG_COUNT
- * muestras, como el contador de FPS. */
+ * (GetThreadTimes: user + kernel) sobre la ventana desde la muestra anterior.
+ * Se invoca al refrescar el overlay (~500 ms), no por frame, para eliminar
+ * syscalls repetidas y reducir el error de cuantizacion del scheduler. */
 void Sync::sample_cpu_utilization() {
 #if defined(_XBOX) || defined(WIN)
 	FILETIME creation_ft, exit_ft, kernel_ft, user_ft;
@@ -442,37 +473,27 @@ void Sync::sample_cpu_utilization() {
 		return;
 	}
 
-	ULARGE_INTEGER k_ui, u_ui;
-	k_ui.LowPart  = kernel_ft.dwLowDateTime;
-	k_ui.HighPart = kernel_ft.dwHighDateTime;
-	u_ui.LowPart  = user_ft.dwLowDateTime;
-	u_ui.HighPart = user_ft.dwHighDateTime;
-	const uint64_t cpu_now_us  = (k_ui.QuadPart + u_ui.QuadPart) / 10ULL;
-	const double   wall_now_ms = Constant::getTicks();
+	const uint64_t cpuNow100ns =
+		(((uint64_t)kernel_ft.dwHighDateTime << 32) | kernel_ft.dwLowDateTime) +
+		(((uint64_t)user_ft.dwHighDateTime   << 32) | user_ft.dwLowDateTime);
+	const long long wallNowRaw = Constant::getRawTicks();
 
-	if (cpu_prev_valid) {
-		const uint64_t delta_cpu_us  = (cpu_now_us > cpu_prev_us) ? (cpu_now_us - cpu_prev_us) : 0;
-		const double   delta_wall_us = (wall_now_ms - wall_prev_ms) * 1000.0;
-
-		if (delta_wall_us >= 1000.0) {  // minimo 1 ms para evitar ruido
-			float pct = (float)(((double)delta_cpu_us / delta_wall_us) * 100.0);
-			if (pct < 0.0f)   pct = 0.0f;
-			if (pct > 200.0f) pct = 200.0f;
-
-			cpu_util_buffer[cpu_util_index] = pct;
-			cpu_util_index++;
-			if (cpu_util_index == FPS_AVG_COUNT) cpu_util_index = 0;
-			if (cpu_util_filled < FPS_AVG_COUNT) cpu_util_filled++;
-
-			float sum = 0.0f;
-			for (int i = 0; i < cpu_util_filled; i++) sum += cpu_util_buffer[i];
-			utilization = sum / (float)cpu_util_filled;
-			if (utilization > 100.0f) utilization = 100.0f;
+	if (cpuPrevValid && wallNowRaw > wallPrevRaw) {
+		const double freqMs = Constant::getTickFreqMs();
+		if (freqMs > 0.0) {
+			const uint64_t deltaCpu100ns  = (cpuNow100ns > cpuPrev100ns) ? (cpuNow100ns - cpuPrev100ns) : 0;
+			const double   deltaWall100ns = (double)(wallNowRaw - wallPrevRaw) * (10000.0 / freqMs);
+			if (deltaWall100ns > 0.0) {
+				float pct = (float)(((double)deltaCpu100ns * 100.0) / deltaWall100ns);
+				if (pct < 0.0f)   pct = 0.0f;
+				if (pct > 100.0f) pct = 100.0f;
+				utilization = pct;
+			}
 		}
 	}
 
-	cpu_prev_us    = cpu_now_us;
-	wall_prev_ms   = wall_now_ms;
-	cpu_prev_valid = true;
+	cpuPrev100ns = cpuNow100ns;
+	wallPrevRaw  = wallNowRaw;
+	cpuPrevValid = true;
 #endif
 }

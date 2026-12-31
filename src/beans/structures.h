@@ -76,6 +76,7 @@ struct ListStatus{
 	int posSystem;
 	int posYear;
 	bool onlyParents;
+	bool onlyFavorites;
 	//Es el nombre del zip abierto
 	char zipname[260];
 	//Es el path seleccionado dentro del zip
@@ -92,7 +93,7 @@ struct ListStatus{
 	// Constructor con parametros de entrada
     ListStatus(int _emuLoaded, int _iniPos, int _endPos, int _curPos, int _maxLines, 
                int _layout, bool _animateBkg, int _posManufacturer, int _posSystem, 
-               int _posYear, bool _onlyParents)
+               int _posYear, bool _onlyParents, bool _onlyFavorites)
         : emuLoaded(_emuLoaded),
           iniPos(_iniPos),
           endPos(_endPos),
@@ -103,14 +104,65 @@ struct ListStatus{
           posManufacturer(_posManufacturer),
           posSystem(_posSystem),
           posYear(_posYear),
-          onlyParents(_onlyParents)
+          onlyParents(_onlyParents),
+		  onlyFavorites(_onlyFavorites)
     {
-        // Los arrays de char se siguen inicializando vac�os autom�ticamente
+        // Los arrays de char se siguen inicializando vacios automaticamente
         std::memset(relativePath, 0, sizeof(relativePath));
         std::memset(zippedPath, 0, sizeof(zippedPath));
         std::memset(zipname, 0, sizeof(zipname));
-    }    
-	
+    }   
+
+	int recoverMenuPos(){
+		FILE* infile;
+		string filepath = Constant::getAppDir() + Constant::getFileSep() + MENUTMP;
+		int ret = 0;
+
+		infile = fopen(filepath.c_str(), "rb");
+		if (infile == NULL) {
+			LOG_DEBUG("Error openning file: %s", filepath.c_str());
+			return 1;
+		}
+
+		// Cambiado sizeof(this) por sizeof(ListStatus)
+		if (fread(this, sizeof(struct ListStatus), 1, infile) > 0){
+			LOG_DEBUG("emupos: %d; inipos: %d; endpos: %d; curpos: %d; maxlines: %d; layout: %d; animateBkg: %d", this->emuLoaded,  
+				this->iniPos, this->endPos, this->curPos, this->maxLines, this->layout, this->animateBkg);
+		} else {
+			ret = 1;
+		}
+
+		fclose(infile);
+		return ret;
+	}
+
+	/**
+	 * 
+	 */
+	int saveMenuPos(){
+		FILE* outfile;
+		string filepath = Constant::getAppDir() + Constant::getFileSep() + MENUTMP;
+		int ret = 0;
+		// open file for writing
+		outfile = fopen(filepath.c_str(), "wb");
+		if (outfile == NULL) {
+			LOG_ERROR("Error Writing to File: %s", filepath.c_str());
+			return 1;
+		}
+
+		int flag = 0;
+		flag = fwrite(this, sizeof(struct ListStatus), 1, outfile);
+
+		if (flag) {
+			LOG_DEBUG("Contents of the structure written successfully");
+		} else {
+			LOG_ERROR("Error Writing to File: %s", filepath.c_str());
+			ret = 1;
+		}
+		fclose(outfile);
+		return ret;
+	}
+
 };
 
 struct t_scale_props{
@@ -166,36 +218,22 @@ struct t_scale_props{
 // (1536 lineas de salida). Con una fuente asi se sale del array.
 static uint16_t temp_buffer[2048 * 1152]; // Ocupa aprox 4.5 MB
 
+#define DEFAULT_GAMEDATA_FAVORITE false
+#define DEFAULT_GAMEDATA_PARENTS true
+
 struct GameDataFields{
 private:
-	int lastYear;
-	int lastManufacturer;
-	int lastSystem;
-	bool lastOnlyParents;
-
-public:
-    std::vector<std::string> years;
-    std::vector<std::string> manufacturers;
-    std::vector<std::string> systems;
-
 	int posYear;
 	int posManufacturer;
 	int posSystem;
 	bool onlyParents;
-	
+	bool onlyFavorites;
 
-	GameDataFields(){
-		clear();
-		//By default, show only the parent roms
-		onlyParents = true;
-	}
-
-	void clear(){
-		resetFilters();
-		years.clear();
-		manufacturers.clear();
-		systems.clear();
-	}
+	int lastYear;
+	int lastManufacturer;
+	int lastSystem;
+	bool lastOnlyParents;
+	bool lastOnlyFavorites;
 
 	void resetFilters(){
 		posYear = -1;
@@ -204,6 +242,68 @@ public:
 		lastYear = -1;
 		lastManufacturer = -1;
 		lastSystem = -1;
+	}
+
+public:
+    std::vector<std::string> years;
+    std::vector<std::string> manufacturers;
+    std::vector<std::string> systems;
+	
+	GameDataFields(){
+		//By default, show only the parent roms and don't filter by favorites
+		//onlyFavorites = false, onlyParents = true
+		clear(DEFAULT_GAMEDATA_FAVORITE, DEFAULT_GAMEDATA_PARENTS);
+	}
+
+	void setPosYear(int var){
+		posYear = var;
+		lastYear = var;
+	}
+
+	void setPosManufacturer(int var){
+		posManufacturer = var;
+		lastManufacturer = var;
+	}
+
+	void setPosSystem(int var){
+		posSystem = var;
+		lastSystem = var;
+	}
+
+	void setOnlyParents(bool var){
+		onlyParents = var;
+		lastOnlyParents = var;
+	}
+
+	void setOnlyFavorites(bool var){
+		onlyFavorites = var;
+		lastOnlyFavorites = var;
+	}
+
+	int getPosYear() {return posYear;}
+	int getPosManufacturer(){return posManufacturer;}
+	int getPosSystem(){return posSystem;}
+	bool isOnlyParents(){return onlyParents;}
+	bool isOnlyFavorites(){return onlyFavorites;}
+	int* getPosYearPtr(){return &posYear;}
+	int* getPosManufacturerPtr(){return &posManufacturer;}
+	int* getPosSystemPtr(){return &posSystem;}
+	bool* getOnlyParentsPtr(){return &onlyParents;}
+	bool* getOnlyFavoritesPtr(){return &onlyFavorites;}
+
+	void clear(){
+		clear(onlyFavorites, onlyParents);
+	}
+
+	void clear(bool favor, bool parent){
+		resetFilters();
+		years.clear();
+		manufacturers.clear();
+		systems.clear();
+
+		onlyParents = parent;
+		onlyFavorites = favor;
+		lastOnlyFavorites = onlyFavorites;
 		lastOnlyParents = onlyParents;
 	}
 	
@@ -214,11 +314,12 @@ public:
 	}
 
 	bool filterChanged(){
-		if (posYear != lastYear || posManufacturer != lastManufacturer || posSystem != lastSystem || onlyParents != lastOnlyParents){
+		if (posYear != lastYear || posManufacturer != lastManufacturer || posSystem != lastSystem || onlyParents != lastOnlyParents || onlyFavorites != lastOnlyFavorites){
 			lastYear = posYear;
 			lastManufacturer = posManufacturer;
 			lastSystem = posSystem;
 			lastOnlyParents = onlyParents;
+			lastOnlyFavorites = onlyFavorites;
 			return true;
 		} 
 		return false;
@@ -239,6 +340,10 @@ public:
 	bool filterParent(const bool &parent) {
 		return !onlyParents || parent;
 	}
+
+	bool filterFavorite(const bool &favorite) {
+		return !onlyFavorites || favorite;
+	}
 };
 
 struct GameData {
@@ -256,6 +361,7 @@ struct GameData {
 		sourcefile[0] = '\0';
 		manufacturer[0] = '\0';
 		description[0] = '\0';
+		year = 0;
 	}
 
 	// --- Metodos SET seguros ---
@@ -290,6 +396,19 @@ struct GameData {
 	bool isSystem() const { return *cloneof != '\0' && *romof != '\0'; }
 };
 
+struct t_progress{
+	float progress;
+	bool showProgress;
+	std::string title;
+	std::string txt0;
+	std::string txt1;
+	
+	t_progress(){
+		progress = 0;
+		showProgress = true;
+	}
+};
+
 enum FILE_TYPE
 {
 	FT_DIR = 0, 
@@ -310,15 +429,22 @@ public:
 	// Superficie para cachear textos
 	SDL_Surface *cache;
 	//Detalle del juego
-	const GameData *gameData;
+	GameData gameData;
+	bool hasGameData;
 	//Indica si es un directorio
 	FILE_TYPE fileType;
+	bool isFavorite;        // true si esta marcado como favorito
+    uint32_t playTimeSec;   // Tiempo total jugado en segundos
+	uint32_t startPlaying;
 
 	GameFile() : 
         systemid(0), 
         cache(NULL), 
-        gameData(NULL), 
-        fileType(FT_CARTRIDGE) 
+        hasGameData(false), 
+        fileType(FT_CARTRIDGE),
+		isFavorite(false),
+        playTimeSec(0),
+		startPlaying(0)
     {
     }
 
@@ -327,6 +453,33 @@ public:
 			SDL_FreeSurface(cache);
 			cache = NULL;
 		}
+    }
+};
+
+class GameHistory{
+public:
+	// id de consola
+	std::string consoleName;
+	// Path del fichero
+    std::string longFileName;
+	// Nombre del titulo
+    std::string gameTitle;
+
+	GameHistory(){
+    }
+
+    virtual ~GameHistory(){
+    }
+};
+
+class GameHistoryMenu : public GameHistory {
+public:
+	bool isSection;
+    GameHistoryMenu() : GameHistory() {
+		isSection = false;
+    }
+
+    virtual ~GameHistoryMenu() {
     }
 };
 
@@ -365,13 +518,10 @@ class ConfigMain{
 		bool alsaReset;
 		int background_music;
 		std::string mp3_file;
-		
-		
 		int scaleMode;
 		int aspectRatio;
 		int syncMode;
-		bool sonidoMode;
-	
+		bool sonidoMode;	
 };
 
 struct t_joy_inputs{
@@ -542,7 +692,7 @@ static const int deadzoneValues[DEADZONE_STEPS] = {
 	1000, 2000, 5000, 10000, 15000, 20000, 25000
 };
 /* Indice del 5000 */
-#define DEADZONE_DEFAULT_IDX 2
+#define DEADZONE_DEFAULT_IDX 4
 
 struct t_joy_mapper{
 	/* SDL -> destino: indexadas por lo que entrega el mando */
@@ -929,6 +1079,33 @@ struct t_joy_state {
 		return getCoreBtn(player, btn) || getCoreHat(player, btn) || getCoreAxis(player, btn);
 	}
 
+	/* Igual que getCoreBtn/getCoreHat/getCoreAxis, pero indexando con el INDICE
+	 * SDL crudo en vez de con un id de destino: estado real + direcciones de eje
+	 * convertidas en boton/cruceta (analogDst). Lo usan las hotkeys, cuyo mapper
+	 * guarda indices SDL. */
+	bool getSdlBtnAny(unsigned int player, int sdlBtn){
+		if (player < MAX_PLAYERS && sdlBtn > -1 && sdlBtn < MAX_SDL_BUTTONS){
+			return btn_state[player][sdlBtn] || axisSimBtn[player][sdlBtn];
+		}
+		return false;
+	}
+
+	bool getSdlHatAny(unsigned int player, int sdlHat){
+		if (player < MAX_PLAYERS && sdlHat > -1 && sdlHat < MAX_SDL_HAT_VALUES){
+			return hats_state[player][sdlHat] || axisSimHat[player][sdlHat];
+		}
+		return false;
+	}
+
+	/* Direccion de eje (eje*2 + signo). En Windows los gatillos son las dos
+	 * mitades del eje combinado 2 (LT = 5, RT = 4). */
+	bool getSdlAxis(unsigned int player, int sdlAxis){
+		if (player < MAX_PLAYERS && sdlAxis > -1 && sdlAxis < MAX_SDL_AXIS_DIRS){
+			return axis_state[player][sdlAxis];
+		}
+		return false;
+	}
+
 	/* Magnitud 0..32767 de una direccion FISICA del stick (indice virtual
 	 * eje*2+signo): solo la parte del recorrido que va en ese sentido. */
 	int getPhysAxisMagnitude(unsigned int player, int virtualIdx){
@@ -1133,6 +1310,8 @@ class ConfigEmu{
 		execIdx = 0;
 		syncMode = 0;
 		music_file_index = 0;
+		chd = false;
+		enableRewind = false;
     }
     ~ConfigEmu(){
     }
@@ -1216,6 +1395,24 @@ class ConfigEmu{
 	int scaleIntMode;
 	//Override the main synchronization mode
 	int syncMode;
+
+	/* Antes eran opciones de compilacion de cada core (HAVE_CHD, NO_SRAM,
+	 * SYSTEM_OPT, PATH_REPLACE).  Con todos los cores en un mismo ejecutable
+	 * (Release_dynamic) tienen que decidirse al cargar el juego, y van con el
+	 * emulador en su .cfg de config\. */
+	//Se pueden cargar imagenes CHD: con ellas se calcula el hash de RetroAchievements
+	bool chd;
+	//El core gestiona sus propias partidas: Salvia no guarda la SRAM. "yes", "no" o
+	//los cores a los que se aplica separados por ";" (psx: "pcsxr-360")
+	std::string no_sram;
+	//Los sistemas del mismo core con fichero de opciones propio (core_<sistema>.opt)
+	//se reconocen porque el ultimo trozo de 'system' contiene este texto (PUAE: "Amiga")
+	std::string system_opt;
+	//Las rutas que el core abre y contienen este texto cambian el '+' por "plus"
+	//(blueMSX: "msx2+")
+	std::string path_replace;
+	//Add rewind support for the core
+	bool enableRewind;
 };
 
 struct t_rom_paths{
@@ -1248,15 +1445,19 @@ public:
 		extractedFile.clear();
 	}
 
-	void cd(std::string newDir){
-		pathInZip.push_back(newDir);
+	void cd(const std::string &newDir){
+		std::string cleanDir = Constant::Trim(newDir);
+		if (!cleanDir.empty())
+			pathInZip.push_back(cleanDir);
 	}
 
 	bool cdBack(){
 		if (!pathInZip.empty()) {
 			pathInZip.pop_back();
+			return true;
 		}
-		return !pathInZip.empty();
+		file.clear();
+		return false;
 	}
 
 	std::string getInternalDir(){
@@ -1280,7 +1481,7 @@ public:
 	std::vector<std::string> relativePath;
 	// Directory where the file is
 	std::string dir;
-	// Name of the selected file. It can be a directory or a regula file
+	// Name of the selected file. It can be a directory or a regular file
 	std::string file;
 
 	void clear(){
@@ -1297,19 +1498,23 @@ public:
 		return tmpPath;
 	}
 
-	void addRelativePath(std::string dir){
-		relativePath.push_back(dir);
+	void addRelativePath(const std::string &dir){
+		std::string cleanDir = Constant::Trim(dir);
+		if (!cleanDir.empty())
+			relativePath.push_back(cleanDir);
 	}
 
-	void setRelativePath(std::string dir){
+	void setRelativePath(const std::string &dir){
 		relativePath = Constant::split(dir, Constant::getFileSep());
 	}
 
 	bool cdBack(){
 		if (!relativePath.empty()) {
 			relativePath.pop_back();
+			return true;
 		}
-		return !relativePath.empty();
+		file.clear();
+		return false;
 	}
 };
 

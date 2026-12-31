@@ -8,6 +8,7 @@
 #include <io/fileio.h>
 #include <video/shaderpreset.h>
 #include <audio/sc55synth.h>
+#include <audio/audioout.h>      /* AUDIO_TARGET_MS_DEFAULT */
 #include <audio/mt32synth.h>
 
 #include <libretro/libretro.h>
@@ -35,13 +36,13 @@ CfgLoader::CfgLoader(){
 	emuCfgPos = 0;
 	idxRegion = 0;
 	idxIdioma = 0;
+	firstStart = true;
+	loadSavedMenuPos();
 	initMainConfig();
 	loadMainConfig();
 	loadCoreParams();
-
 	// Se cargan los textos una vez que hemos cargado la configuracion y ya tenemos idioma asignado
 	checkSystemLang();
-	
 	findAllBgMusic();
 	findAllSoundfonts();
 }
@@ -116,6 +117,19 @@ void CfgLoader::initMainConfig(){
 									"\n#SYNC_TO_VIDEO	1"
 									"\n#SYNC_TO_VIDEO_ADAPT	2"
 									"\n#SYNC_NONE		3";
+
+	/* Consigna de latencia del anillo de audio, en milisegundos.  OJO: no es
+	 * la capacidad del anillo (BUFF_SIZE), que se queda grande para absorber
+	 * los tirones del productor.  Es solo el punto de equilibrio del DRC: el
+	 * anillo vive aqui en regimen y usa el resto como colchon transitorio.
+	 * El margen util depende de la salida: ver AUDIO_TARGET_MS_* en
+	 * audio/audioout.h. */
+	configMain[cfg::audioTargetMs] = cfg::t_cfg_props("audioTargetMs", (int)AUDIO_TARGET_MS_DEFAULT);
+	configMain[cfg::audioTargetMs].desc =
+		"#Audio ring target latency in milliseconds (DRC setpoint)."
+		"\n#This does NOT change the ring capacity; the extra capacity is the"
+		"\n#transient cushion. 20-50 ms is the useful range; lower values may"
+		"\n#cause audible gaps depending on the core and the scene.";
 
 	configMain[cfg::libretrosystem] = cfg::t_cfg_props("libretrosystem", dir.getDirActual() + Constant::getFileSep() + "system");
 	configMain[cfg::libretrosystem].desc = "#Directory where the libretro bios are stored";
@@ -699,6 +713,16 @@ void CfgLoader::loadEmuConfig(std::string emuname){
 					} else if (key.compare("syncMode") == 0){
 						//This option is to override the configMain, so the -1 value is for the auto option
 						cfgEmu->config.syncMode = Constant::strToTipo<int>(value) + 1;
+					} else if (key.compare("chd") == 0){
+						cfgEmu->config.chd = value.compare("yes") == 0;
+					} else if (key.compare("no_sram") == 0){
+						cfgEmu->config.no_sram = value;
+					} else if (key.compare("system_opt") == 0){
+						cfgEmu->config.system_opt = value;
+					} else if (key.compare("path_replace") == 0){
+						cfgEmu->config.path_replace = value;
+					} else if (key.compare("enable_rewind") == 0){
+						cfgEmu->config.enableRewind = value.compare("yes") == 0 ? true : false;
 					}
 				}
 			}             
@@ -804,6 +828,19 @@ ConfigEmu* CfgLoader::findCfgEmu(std::string execName){
 	return NULL;
 }
 
+ConfigEmu* CfgLoader::setCfgEmuForConsoleName(const std::string& consoleName){
+	LOG_DEBUG("Buscando el system %s\n", consoleName.c_str());
+	for (unsigned int i=0; i < emulators.size(); i++){
+		if (emulators.at(i)->config.name == consoleName){
+			LOG_DEBUG("Ejecutable %s\n", emulators.at(i)->config.executable.c_str());
+			emuCfgPos = i;
+			//menuBeforeExit.emuLoaded = emuCfgPos;
+			return &emulators.at(i)->config;
+		}
+	}
+	return NULL;
+}
+
 std::map<std::string, std::unique_ptr<cfg::t_emu_props> >& CfgLoader::getLibretroParams() {
     // Retorna la referencia al mapa dentro del vector
     return startupLibretroParams;
@@ -901,16 +938,21 @@ bool CfgLoader::deleteCoreParams(){
 	return false;
 }
 
-void CfgLoader::loadCoreParams(){
-#ifdef SYSTEM_OPT
-	//We recover the menu status to set the emuCfgPos and to store the cfg::lastOptSel
-	struct ListStatus statusMenu;
-	if (recoverGameMenuPos(statusMenu) == 0){
-		configMain[cfg::lastOptSel].setPropValue(statusMenu.emuLoaded);
+void CfgLoader::loadSavedMenuPos(){
+	struct ListStatus menuBeforeExit;
+    if (menuBeforeExit.recoverMenuPos() == 0){
+		//Setting the emulator previously selected
+        this->emuCfgPos = menuBeforeExit.emuLoaded;
 	}
-#endif
-	applyCoreParamsFile(getCoreCfgPath());
+}
 
+void CfgLoader::loadCoreParams(){
+	if (!this->coreSystemOpt().empty()){
+		//We recover the menu status to set the emuCfgPos and to store the cfg::lastOptSel
+		this->configMain[cfg::lastOptSel].setPropValue(this->emuCfgPos);
+	}
+
+	applyCoreParamsFile(getCoreCfgPath());
 	// We do this only one time at the core initialization. It was previously in the emulator loop like 
 	// the aspect ratio or filters options, which have specific hotkeys attached and menu options. I found that at that level,
 	// it can be a bit confusing for the user to select the synchronization mode in combination with the core overrides.
@@ -1040,66 +1082,61 @@ std::string CfgLoader::getCoreCfgPath(bool save){
 	std::string prefixOpt = configMain[cfg::libretro_core].valueStr;
 	std::string pathOpt = configMain[cfg::path_prefix].valueStr + (lastFileSep ? "" : Constant::getFileSep()) + 
 		"config" + Constant::getFileSep() + "core_" + prefixOpt + CORE_OPT_EXT;
-
-// If SYSTEM_OPT is defined, a system configuration file has greater preference in comparison to the core configuration
+// With a system_opt in the emulator config (it was the SYSTEM_OPT preprocessor option), a system configuration
+// file has greater preference in comparison to the core configuration.
 // For example, the PUAE core can emulate 3 different systems: Amiga 500, Amiga 1200 and Amiga CD32. For this systems
 // it might be desirable to have independent configuration (Amiga 1200 is to slow so we enable frameskip, but it's not
 // needed for Amiga 500)
-#ifdef SYSTEM_OPT
+	const std::string sysOpt = coreSystemOpt();
+	if (!sysOpt.empty() && !emulators.empty()){
+		//emuCfgPos will be set at the beginning to the last selected emulator
+		int systemSelected = this->emuCfgPos;
+		vector<string> v = Constant::splitChar(emulators.at(systemSelected)->config.system, '_');
 
-	//emuCfgPos will be set at the beginning to the last selected emulator
-	int systemSelected = this->emuCfgPos;
-	vector<string> v = Constant::splitChar(emulators.at(systemSelected)->config.system, '_');
+		//if the actual selected emulator is not one of this core's systems,
+		//load the last valid one stored in cfg::lastOptSel
+		if (!v.empty() && v.back().find(sysOpt) == string::npos){
+			systemSelected = configMain[cfg::lastOptSel].valueInt;
+			v.clear();
+			if (systemSelected >= 0 && systemSelected < (int)emulators.size())
+				v = Constant::splitChar(emulators.at(systemSelected)->config.system, '_');
+		}
 
-	//if the actual selected emulator is not found in the preprocessor defined, 
-	//load the last valid one stored in cfg::lastOptSel
-	if (!v.empty() && v.back().find(string(SYSTEM_OPT)) == string::npos){
-		systemSelected = configMain[cfg::lastOptSel].valueInt;
-		v = Constant::splitChar(emulators.at(systemSelected)->config.system, '_');
-	}
+		if (!v.empty() && v.back().find(sysOpt) != string::npos){
+			configMain[cfg::lastOptSel].setPropValue(systemSelected);
+			prefixOpt = v.back();
 
-	if (!v.empty() && v.back().find(string(SYSTEM_OPT)) != string::npos){
-		configMain[cfg::lastOptSel].setPropValue(systemSelected);
-		prefixOpt = v.back();
+			std::string tmpPathOpt = configMain[cfg::path_prefix].valueStr + (lastFileSep ? "" : Constant::getFileSep()) + 
+			"config" + Constant::getFileSep() + "core_" + prefixOpt + CORE_OPT_EXT;
 
-		std::string tmpPathOpt = configMain[cfg::path_prefix].valueStr + (lastFileSep ? "" : Constant::getFileSep()) + 
-		"config" + Constant::getFileSep() + "core_" + prefixOpt + CORE_OPT_EXT;
-
-		if (dirutil::fileExists(tmpPathOpt.c_str()) || save){
-			pathOpt = tmpPathOpt;
+			if (dirutil::fileExists(tmpPathOpt.c_str()) || save){
+				pathOpt = tmpPathOpt;
+			}
 		}
 	}
-#endif
 
 	return pathOpt;
 }
 
 /**
- * 
- */
-int CfgLoader::recoverGameMenuPos(struct ListStatus &read_struct){
-    FILE* infile;
-    string filepath = Constant::getAppDir() + Constant::getFileSep() + MENUTMP;
-    int ret = 0;
-
-    // Open person.dat for reading
-    infile = fopen(filepath.c_str(), "rb");
-    if (infile == NULL) {
-        cerr << "Error openning file: " << filepath << endl;
-        return 1;
-    }
-
-    if (fread(&read_struct, sizeof(read_struct), 1, infile) > 0){
-        LOG_DEBUG("emupos: %d; inipos: %d; endpos: %d; curpos: %d; maxlines: %d; layout: %d; animateBkg: %d", read_struct.emuLoaded,  
-			read_struct.iniPos, read_struct.endPos, read_struct.curPos, read_struct.maxLines, read_struct.layout, read_struct.animateBkg);
-        //Setting the emulator selected        
-        emuCfgPos = read_struct.emuLoaded;
-    } else {
-        ret = 1;
-    }
-
-    fclose(infile);
-    return ret;
+* system_opt del core en marcha (ver ConfigEmu::system_opt). Era SYSTEM_OPT, una
+* opcion de compilacion de cada core; ahora va en el .cfg de los emuladores que
+* lo usan, y aqui se busca el de cualquiera de ellos cuyo ejecutable sea el
+* actual. Vacio si ninguno lo tiene.
+*/
+std::string CfgLoader::coreSystemOpt(){
+	std::string exe = Constant::getAppExecutable();
+	Constant::lowerCase(&exe);
+	for (std::size_t i = 0; i < emulators.size(); i++){
+		const ConfigEmu& c = emulators[i]->config;
+		if (c.system_opt.empty()) continue;
+		for (std::size_t j = 0; j < c.cores.size(); j++){
+			std::string core = Constant::Trim(c.cores[j]);
+			Constant::lowerCase(&core);
+			if (core == exe) return c.system_opt;
+		}
+	}
+	return "";
 }
 
 void CfgLoader::findAllBgMusic(){
@@ -1216,7 +1253,13 @@ std::string CfgLoader::saveCoreOverrideParams(int emuIdx){
 		{"network_default_servers", "List of servers to use. Quake specific", &ConfigEmu::network_default_servers},
         {"shaderMode", "Video shader override: name of a preset in assets\\shaders"
 		"\n#(without the .hlslp extension). Leave EMPTY to use the global shader."
-		, &ConfigEmu::shaderName}
+		, &ConfigEmu::shaderName},
+        {"system_opt", "Systems of the same core with their own core options file (config\\core_<system>.opt)."
+		"\n#A system is one of them if the last part of 'system' contains this text. PUAE: Amiga", &ConfigEmu::system_opt},
+        {"path_replace", "The paths opened by the core that contain this text get the '+' replaced by \"plus\"."
+		"\n#blueMSX: msx2+", &ConfigEmu::path_replace},
+        {"no_sram", "The core manages its own saves: Salvia does not save the SRAM. \"yes\", \"no\" or"
+		"\n#the cores it applies to, separated by \";\" (psx: pcsxr-360)", &ConfigEmu::no_sram}
     };
     
     for (std::size_t i = 0; i < sizeof(strings)/sizeof(strings[0]); ++i) {
@@ -1233,7 +1276,7 @@ std::string CfgLoader::saveCoreOverrideParams(int emuIdx){
         {"use_rom_file", "A ROM file is a list of ROMs to be used."
 		"\n#If set to \"no\", the ROMs in the rom directory are scanned."
 		"\n# If set to \"yes\", a ROM file (which is basically a list of ROMs) is used"
-		"\n# instead of attempting to scan. The default is \"no\"."
+		"\n# instead of attempting to scan. The default is \"yes\"."
 		"\n# ROM files are useful for ROMs merged with MAME, where the actual"
 		"\n# ROM names are buried inside a ZIP file.", &ConfigEmu::use_rom_file},
         {"use_extension", "Use the extension when starting the game: \"yes\" or \"no\""
@@ -1245,6 +1288,8 @@ std::string CfgLoader::saveCoreOverrideParams(int emuIdx){
         {"no_uncompress", "Avoids to uncompress the zip file", &ConfigEmu::no_uncompress},
         {"menu_show_directories", "Show directories in the game list", &ConfigEmu::menu_show_directories},
 		{"menu_directory_recursive", "List directory contents recursively", &ConfigEmu::menu_directory_recursive},
+        {"chd", "CHD disc images can be loaded: their RetroAchievements hash is calculated from them", &ConfigEmu::chd},
+		{"enable_rewind", "Enables libretro rewind. The default is \"yes\"", &ConfigEmu::enableRewind},
         //{"generalConfig", &ConfigEmu::generalConfig}
     };
 

@@ -137,6 +137,11 @@ static retro_audio_sample_batch_t audio_batch_cb = NULL;
 static retro_input_poll_t    input_poll_cb  = NULL;
 static retro_input_state_t   input_state_cb = NULL;
 static retro_log_printf_t    log_cb      = NULL;
+/* ★ 1 si el frontend contesta true a RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+ * acepta RETRO_DEVICE_ID_JOYPAD_MASK y devuelve los 16 botones digitales en
+ * un solo int16.  Se pregunta una vez en retro_set_environment y lo consulta
+ * xbox64_input_bitmasks() desde input_n64.c. */
+static bool s_input_bitmasks = false;
 
 /* ====================================================================== */
 /* Geometria de la fase 1                                                 */
@@ -1076,6 +1081,15 @@ void retro_set_environment(retro_environment_t cb)
 {
     environ_cb = cb;
 
+    /* ★ ¿EL FRONTEND DA LOS BOTONES EN UN MAPA?  Es la pregunta oficial del
+     * API (genesis-plus-gx la hace igual); Salvia contesta que si en
+     * salvia.cpp y devuelve el mapa de verdad.  Con esto input_n64.c pide
+     * los 16 botones digitales en una llamada por puerto y frame en vez de
+     * una por boton.  Si el frontend no lo soporta, alli se cae al modo
+     * viejo. */
+    s_input_bitmasks = (cb != NULL &&
+        cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL)) ? true : false;
+
     /* ★ AQUI Y NO EN `retro_init`: el frontend llama a esto ANTES de
      * `retro_init`, y necesita la lista para poder pintar el menu de
      * opciones y para tener valores que devolver cuando el core pregunte
@@ -1181,6 +1195,14 @@ int xbox64_retro_input_state(unsigned puerto, unsigned device,
     return (int)input_state_cb(puerto, device, indice, id);
 }
 
+/* ? El plugin de mandos pregunta si el frontend soporta el mapa de botones
+ * (ver s_input_bitmasks arriba).  La declaracion esta en input_n64.h, asi
+ * que esta definicion hereda enlace C por estar en el mismo `extern "C"`. */
+int xbox64_input_bitmasks(void)
+{
+    return s_input_bitmasks ? 1 : 0;
+}
+
 /* ★ El puente del audio, por el mismo motivo y con el mismo enlace C.
  *
  * `audio_batch_cb` puede aceptar MENOS frames de los que se le dan -- lo
@@ -1221,6 +1243,9 @@ typedef char xbox64_chk_input[
      RETRO_DEVICE_ID_JOYPAD_L      == 10 &&
      RETRO_DEVICE_ID_JOYPAD_R      == 11 &&
      RETRO_DEVICE_ID_JOYPAD_L2     == 12 &&
+     RETRO_DEVICE_ID_JOYPAD_L3     == 14 &&
+     RETRO_DEVICE_ID_JOYPAD_R3     == 15 &&
+     RETRO_DEVICE_ID_JOYPAD_MASK   == 256 &&
      RETRO_DEVICE_NONE             ==  0 &&
      RETRO_DEVICE_JOYPAD           ==  1 &&
      RETRO_DEVICE_ANALOG           ==  5 &&
@@ -1230,7 +1255,7 @@ typedef char xbox64_chk_input[
      RETRO_DEVICE_ID_ANALOG_Y      ==  1) ? 1 : -1];
 
 
-/* ★ LOS DESCRIPTORES SON PARA EL USUARIO, no para el core: son los
+/* LOS DESCRIPTORES SON PARA EL USUARIO, no para el core: son los
  * nombres que Salvia ensenya en su pantalla de remapeo.  A y B del N64 van
  * en A y B del RetroPad (xbox/input_n64.c), o sea en A y B del mando. */
 static const struct retro_input_descriptor s_desc[] = {
@@ -1245,6 +1270,10 @@ static const struct retro_input_descriptor s_desc[] = {
     { P, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L,     "L" },                \
     { P, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,     "R" },                \
     { P, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },            \
+    { P, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y,     "C arriba" },     \
+    { P, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,     "C abajo" },      \
+    { P, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3,    "C izquierda" }, \
+    { P, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3,    "C derecha" },   \
     { P, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT,                        \
          RETRO_DEVICE_ID_ANALOG_X, "Stick X" },                                      \
     { P, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT,                        \
@@ -2325,6 +2354,23 @@ void retro_init(void)
      * `hilo_lista_configurar`).  Asi, con la opcion apagada no corre NI UNA
      * linea de la etapa 5, y ese es el control limpio del A/B. */
     s_lista_ok = 1;
+}
+
+/* [Salvia, core en DLL] Ordinal 102 (CORE_ORD_SALVIA_CORE_SHUTDOWN, en
+ * src/libretro/coredll_abi.h de Salvia): la llama Salvia despues de
+ * `retro_deinit` y antes de descargar la DLL.  `retro_deinit` APARCA los hilos
+ * del emulador y de la lista para reutilizarlos en el siguiente juego del
+ * ejecutable de un solo core (ver su nota), y el de compilar shaders vive lo
+ * que el proceso; con la DLL no hay siguiente juego sobre este codigo, y un
+ * hilo aparcado se despertaria dentro de una DLL ya descargada.  En el
+ * ejecutable de un solo core nadie la llama. */
+extern "C" void gxd3d_tev_async_fin(void);   /* xenon/gx_d3d9_tev.cpp */
+
+extern "C" void salvia_core_shutdown(void)
+{
+    hilo_emu_destruir();
+    hilo_lista_destruir();
+    gxd3d_tev_async_fin();
 }
 
 void retro_deinit(void)

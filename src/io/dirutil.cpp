@@ -114,17 +114,22 @@ bool dirutil::isChild(const std::string& parent, const std::string& child){
 /**
 * Obtiene la extension del fichero (incluyendo el punto)
 */
-string dirutil::getExtension(string file) {
+string dirutil::getExtension(string file, bool includeDot) {
     if (file.empty()) return "";
 
-    // 1. Buscamos el ultimo separador de carpeta para aislar el nombre
+    // Buscamos el ultimo separador de carpeta para aislar el nombre
     size_t lastSep = file.find_last_of("/\\");
     size_t startSearch = (lastSep == string::npos) ? 0 : lastSep + 1;
 
-    // 2. Buscamos el punto solo a partir del nombre del archivo
+    // Buscamos el punto solo a partir del nombre del archivo
     size_t lastDot = file.find_last_of(".");
 
-    // 3. Verificamos que el punto este despues del separador y no sea el primer caracter del nombre
+	// Devolvemos solo la extension sin el punto
+	if (!includeDot && lastDot < file.length() - 1){
+		lastDot++;
+	}
+
+    // Verificamos que el punto este despues del separador y no sea el primer caracter del nombre
     // (Esto evita archivos ocultos sin extension como ".bashrc")
     if (lastDot != string::npos && lastDot >= startSearch && lastDot > 0) {
         string ext = file.substr(lastDot);
@@ -134,7 +139,6 @@ string dirutil::getExtension(string file) {
 
     return "";
 }
-
 
 /**
  *
@@ -423,6 +427,15 @@ string dirutil::getFolder(string file) {
     // Si no hay separadores, es un archivo en el directorio actual
     return ""; //segun prefieras representar el directorio local
 #endif
+}
+
+string dirutil::getLastFolderOrFilename(string file){
+	size_t found = file.find_last_of("/\\");
+	if (found != string::npos) {
+		if (found < file.length() - 1)
+			return file.substr(found + 1);
+	}
+	return file;
 }
 
 /**
@@ -769,4 +782,21 @@ uint32_t dirutil::computeCrcFromFile(const std::string& path, bool* ok){
 	if (!leido) return 0;
 	if (ok) *ok = true;
 	return (uint32_t)c;
+}
+
+
+// Devuelve true si 'filePath' esta directamente dentro de 'dirPath' (sin entrar en subcarpetas)
+bool dirutil::isDirectChildOf(const std::string& filePath, const std::string& dirPath) {
+	if (filePath.length() <= dirPath.length()) {
+		return false;
+	}
+
+	// 1. Comprobar que empieza por la ruta del directorio (insensible a mayusculas en Windows/Xbox)
+	if (_strnicmp(filePath.c_str(), dirPath.c_str(), dirPath.length()) != 0) {
+		return false;
+	}
+
+	// 2. Comprobar que el resto de la ruta NO contiene otra barra '\' o '/' (es decir, no es una subcarpeta)
+	size_t nextSlash = filePath.find_first_of("\\/", dirPath.length());
+	return (nextSlash == std::string::npos);
 }

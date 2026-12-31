@@ -23,6 +23,8 @@
 #include "mamedbg.h"
 #include "mips3.h"
 #include "../../round4p_profile.h"
+#include "state.h"
+#include "perflog.h"
 
 
 #define ENABLE_OVERFLOWS	0
@@ -1727,7 +1729,7 @@ static INLINE void handle_cop0(UINT32 op)
 				case 0x06:	/* TLBWR */	logtlbentry();										break;
 				case 0x08:	/* TLBP */														break;
 				case 0x10:	/* RFE */	invalid_instruction(op);							break;
-				case 0x18:	/* ERET */	log_cb(RETRO_LOG_DEBUG, LOGPRE "ERET\n"); mips3.pc = mips3.cpr[0][COP0_EPC]; SR &= ~SR_EXL; check_irqs();	break;
+				case 0x18:	/* ERET */	mips3.pc = mips3.cpr[0][COP0_EPC]; SR &= ~SR_EXL; check_irqs();	break;
 				default:	invalid_instruction(op);										break;
 			}
 			break;
@@ -2326,6 +2328,7 @@ int mips3_execute(int cycles)
 				for (;;)
 				{
 					int before = mips3_icount;
+					PERF_COUNT(PERF_N_MIPS_RUNS, 1);
 					mips3.pc = ((jit_func)block->code)();
 					if (mips3_icount == before)
 					{
@@ -2355,6 +2358,7 @@ int mips3_execute(int cycles)
 
 		/* instruction fetch */
 		op = ROPCODE(mips3.pc);
+		PERF_COUNT(PERF_N_MIPS_INTERP, 1);
 
 		/* adjust for next PC */
 		if (mips3.nextpc != ~0)

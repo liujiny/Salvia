@@ -56,6 +56,7 @@ public:
 	std::string cm32lRomDir;
 
 	std::string saveCoreParams();
+	void loadSavedMenuPos();
 	void loadCoreParams();
 	// Sincronizacion efectiva: el override del core (ConfigEmu::syncMode, 0 =
 	// Auto) o, si esta en Auto, la general (configMain[cfg::syncMode]).
@@ -90,8 +91,10 @@ public:
     ConfigEmu *getPrevCfgEmu();
 	ConfigEmu *getCfgEmu();
 	ConfigEmu *findCfgEmu(std::string execName);
+	ConfigEmu* setCfgEmuForConsoleName(const std::string&);
 	std::string getCoreCfgPath(bool save=false);
-	int recoverGameMenuPos(struct ListStatus &);
+	//system_opt del core en marcha (ver ConfigEmu::system_opt), o vacio
+	std::string coreSystemOpt();
 
 	std::map<std::string, std::unique_ptr<cfg::t_emu_props> >& getLibretroParams();
 	int emuCfgPos;
@@ -101,6 +104,9 @@ public:
 	int idxRegion;
 	int idxIdioma;
 	t_scale_props current_video_settings;
+
+	//Fields loaded at the initializacion code
+	bool firstStart;
 
 private:
 	static const std::string CONFIGFILE; 

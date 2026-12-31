@@ -10,6 +10,7 @@
 #include <gfx/gfx_utils.h>
 #include <gfx/SDL_gfxPrimitives.h>
 #include <io/joystick.h>
+#include <io/joyprofiles.h>
 #include <image/icons.h>
 #include <utils/langmanager.h>
 #include <video/shaderpreset.h>
@@ -46,13 +47,6 @@ extern std::string downloadCheatWithProgress();
 extern std::string lastCheatSourceName();
 
 const char *scrapOrigins[] = {"SCREENSCRAPER", "THEGAMESDB", "EMPTY"};
-static const std::string TXT_BIOSFOUND = "menu.updater.bios.found";
-static const std::string TXT_BIOSNOTFOUND = "menu.updater.bios.error.notfound";
-static const std::string TXT_BIOSDOWNLOADED = "menu.updater.bios.downloaded";
-static const std::string TXT_BIOSERRORCRC = "menu.updater.bios.error.crc";
-static const std::string TXT_BIOSERRORDOWNLOAD = "menu.updater.bios.error.download";
-static const std::string TXT_BIOSDOWNLOADING = "menu.updater.bios.downloading";
-static const std::string TXT_BIOSCHECKINGCRC = "menu.updater.bios.checkingcrc";
 static const std::string EXT_7ZIP = ".7z";
 
 GestorMenus::GestorMenus(int screenw, int screenh){
@@ -94,6 +88,10 @@ GestorMenus::GestorMenus(int screenw, int screenh){
 	menuLangsIdx = 0;
 	selecAlphaRec = NULL;
 	hBiosDownThread = NULL;
+
+	menuGameFilter = NULL;
+	menuUpdaterBios = NULL;
+	menuUpdaterSbi = NULL;
 }
 
 GestorMenus::~GestorMenus() {
@@ -168,7 +166,7 @@ void GestorMenus::inicializar(CfgLoader *refConfig, Joystick *joystick) {
     Menu* menuVideo = new Menu(LanguageManager::instance()->get("menu.main.video"), menuRaiz);
 	Menu* menuAudio = new Menu(LanguageManager::instance()->get("menu.main.audio"), menuRaiz);
 	Menu* menuEmulation = new Menu(LanguageManager::instance()->get("menu.main.emulation"), menuRaiz);
-	Menu* menuEntrada = new Menu(LanguageManager::instance()->get("menu.main.input"), menuRaiz);
+	menuEntrada = new Menu(LanguageManager::instance()->get("menu.main.input"), menuRaiz);
 	menuCoreOptions = new Menu(LanguageManager::instance()->get("menu.main.core.options"), menuRaiz);
 	menuCheats = new Menu(LanguageManager::instance()->get("menu.main.cheats"), menuRaiz);
 	menuSavestates = new Menu(LanguageManager::instance()->get("menu.main.saves"), face_h_big, this->getW() / 2 - 2 * marginX, menuRaiz);
@@ -176,6 +174,7 @@ void GestorMenus::inicializar(CfgLoader *refConfig, Joystick *joystick) {
 	Menu* menuSearchGamesGuide = new Menu(LanguageManager::instance()->get("menu.guides.title"), face_h_big * 2, this->getW() - marginX, menuRaiz);
 	Menu* parentAchievements = new Menu(LanguageManager::instance()->get("menu.achievement.title"), menuRaiz);
 	Menu* menuUpdater = new Menu(LanguageManager::instance()->get("menu.updater.title"), menuRaiz);
+	menuHistory = new Menu(LanguageManager::instance()->get("menu.history.title"), menuRaiz);
 
 
 	//Rellenamos algunas listas necesarias
@@ -224,6 +223,11 @@ void GestorMenus::inicializar(CfgLoader *refConfig, Joystick *joystick) {
 	menuRaiz->opciones.push_back(new OpcionSubMenu(LanguageManager::instance()->get("menu.achievement.title"), parentAchievements, ico_achievements));
 	menuRaiz->opciones.push_back(submenuSearchGuides);
 	menuRaiz->opciones.push_back(new OpcionSubMenu(LanguageManager::instance()->get("menu.updater.title"), menuUpdater, ico_updater));
+	OpcionSubMenu *submenuHistory = new OpcionSubMenu(LanguageManager::instance()->get("menu.history.title"), menuHistory, ico_history);
+	submenuHistory->callback = &GestorMenus::fillHistoryMenuAction;
+	submenuHistory->context = this;	
+	menuRaiz->opciones.push_back(submenuHistory);
+
 	//Acciones del menu principal para guardar las opciones, volver al juego y salir de Salvia
 	menuRaiz->opciones.push_back(new OpcionExec<CfgLoader>(LanguageManager::instance()->get("menu.main.saveconfig"), &GestorMenus::guardarMainConfig, refConfig, ico_saving, this));
 	menuRaiz->opciones.push_back(new OpcionExec<CONFIG_STATUS>(LanguageManager::instance()->get("menu.main.return"), &GestorMenus::volverEmulacion, &status, ico_resume, this));
@@ -245,6 +249,76 @@ void GestorMenus::inicializar(CfgLoader *refConfig, Joystick *joystick) {
 	todosLosMenus.push_back(menuScrapper);
 	todosLosMenus.push_back(parentAchievements);
 	todosLosMenus.push_back(menuSearchGamesGuide);
+	todosLosMenus.push_back(menuHistory);
+}
+
+std::string GestorMenus::fillHistoryMenuAction(void* inst){
+	GestorMenus* gestorMenus = static_cast<GestorMenus*>(inst);
+	vector<unique_ptr<GameHistory>> listHistory;
+	RomHistory rh;
+
+	gestorMenus->menuHistory->opciones.clear();
+	rh.open();
+	rh.loadHistory(listHistory);
+	std::string lastSystem;
+
+	for (int i=0; i < (int)listHistory.size(); i++){
+		GameHistoryMenu menuElem;
+		menuElem.gameTitle = listHistory[i]->gameTitle;
+		menuElem.longFileName = listHistory[i]->longFileName;
+		menuElem.consoleName = listHistory[i]->consoleName;
+
+		if (lastSystem != menuElem.consoleName){
+			lastSystem = menuElem.consoleName;
+			GameHistoryMenu menuSection;
+			menuSection.gameTitle = listHistory[i]->consoleName;
+			menuSection.longFileName = "";
+			menuSection.consoleName = listHistory[i]->consoleName;
+
+			menuSection.isSection = true;
+			OpcionHistory *historySection = new OpcionHistory(menuSection);
+			historySection->callback = &GestorMenus::removeHistory;
+			historySection->context = inst;
+
+			gestorMenus->menuHistory->opciones.push_back(historySection);
+		}
+
+		OpcionHistory *historyElem = new OpcionHistory(menuElem);
+		historyElem->callback = &GestorMenus::gameLaunchAction;
+		historyElem->context = inst;
+
+		gestorMenus->menuHistory->opciones.push_back(historyElem);
+	}
+	return "";
+}
+
+std::string GestorMenus::gameLaunchAction(void* inst, void* value){
+	GestorMenus* gestorMenus = static_cast<GestorMenus*>(inst);
+	GameHistoryMenu* gameHistoryMenu = static_cast<GameHistoryMenu*>(value);
+
+	if (gameHistoryMenu != NULL){
+		LOG_DEBUG("Launching %s from console %s", gameHistoryMenu->gameTitle.c_str(), gameHistoryMenu->consoleName.c_str());
+		gestorMenus->status = LAUNCH_GAME_HISTORY;
+	}
+		
+	return "";
+}
+
+std::string GestorMenus::removeHistory(void* inst, void* value){
+	GestorMenus* gestorMenus = static_cast<GestorMenus*>(inst);
+	GameHistoryMenu* gameHistoryMenu = static_cast<GameHistoryMenu*>(value);
+
+	if (gameHistoryMenu != NULL){
+		LOG_DEBUG("removing %s from system %s", gameHistoryMenu->gameTitle.c_str(), gameHistoryMenu->consoleName.c_str());
+		RomHistory rh;
+		rh.open();
+		GameHistory gh;
+		gh.consoleName = gameHistoryMenu->consoleName;
+		rh.deleteByName(gh.consoleName);
+		fillHistoryMenuAction(inst);
+	}
+
+	return "";
 }
 
 void GestorMenus::poblarMenuLogros(Menu* parentAchievements, CfgLoader *refConfig){
@@ -340,7 +414,15 @@ void GestorMenus::poblarMenuEmulacion(Menu* menuEmulation, CfgLoader *refConfig)
 	listaLang->callback = &GestorMenus::selectLang;
 	listaLang->context  = langMenuData;
 
+	//--------Actualizar base de datos de roms ---------
+	menuEmulation->opciones.push_back(new OpcionExec<CONFIG_STATUS>(LanguageManager::instance()->get("menu.updatedb.start"), &GestorMenus::updateRomDb, &status, ico_resume, this));
 }
+
+std::string GestorMenus::updateRomDb(CONFIG_STATUS *st){
+	*st = UPDATE_DB;
+	return "";
+}
+
 void GestorMenus::poblarMenuUpdater(Menu* menuEntrada, CfgLoader *refConfig){
 	this->menuUpdaterBios = new Menu(LanguageManager::instance()->get("menu.updater.bios"), menuEntrada);
 	todosLosMenus.push_back(this->menuUpdaterBios);
@@ -357,7 +439,6 @@ void GestorMenus::poblarMenuUpdater(Menu* menuEntrada, CfgLoader *refConfig){
 	submenuUpdaterSbi->callback = &GestorMenus::fillSbiMenuAction;
 	submenuUpdaterSbi->context = this;	
 	menuEntrada->opciones.push_back(submenuUpdaterSbi);
-
 }
 
 std::string GestorMenus::fillSbiMenuAction(void* inst){
@@ -535,25 +616,25 @@ bool GestorMenus::checkBiosCRC(CrcCache &crcCache, t_bios *bios){
 
 	if (dirutil::fileExists(bios->filepath.c_str())){
 		uint32_t crc = 0;
-		bios->textFound = LanguageManager::instance()->get(TXT_BIOSCHECKINGCRC);
+		bios->textFound = LanguageManager::instance()->get("menu.updater.bios.checkingcrc");
 
 		crcCache.getCrc(bios->filepath, crc);   // solo lee el fichero si cambio tamano o fecha
 		char buf[11] = {0}; // Zero-initialize for automatic null termination
 		_snprintf_s(buf, sizeof(buf), _TRUNCATE, "%I32u", crc); 
 		
 		if (!bios->crc.empty() && bios->crc.compare(buf) != 0){
-			bios->textFound = LanguageManager::instance()->get(TXT_BIOSERRORCRC);
+			bios->textFound = LanguageManager::instance()->get("menu.updater.bios.error.crc");
 			bios->status = BS_ERRORCRC;
 			bios->color = clRed;
 			found = false;
 			LOG_DEBUG("Error CRC: %s=%s", bios->filepath.c_str(), buf);
 		} else {
-			bios->textFound = LanguageManager::instance()->get(TXT_BIOSFOUND);
+			bios->textFound = LanguageManager::instance()->get("menu.updater.bios.found");
 			bios->status = BS_FOUND;
 			bios->color = clHighligtOption;
 		}
 	} else {
-		bios->textFound = LanguageManager::instance()->get(TXT_BIOSNOTFOUND);
+		bios->textFound = LanguageManager::instance()->get("menu.updater.bios.error.notfound");
 		bios->status = BS_NOTFOUND;
 		bios->color = clRed;
 		found = false;
@@ -637,7 +718,7 @@ DWORD WINAPI GestorMenus::biosDownThread(LPVOID lpParam) {
 					dir.createDirRecursive(dirBios.c_str());
 
 				biosForSystem->list[i]->color = clWhite;
-				biosForSystem->list[i]->textFound = LanguageManager::instance()->get(TXT_BIOSDOWNLOADING);
+				biosForSystem->list[i]->textFound = LanguageManager::instance()->get("menu.updater.bios.downloading");
 
 				biosOk = downloader.fetchFile(biosForSystem->url + biosForSystem->list[i]->urlpath, 
 					biosForSystem->list[i]->filepath, &(biosForSystem->list[i]->progress), &(biosForSystem->list[i]->kbReceived));
@@ -645,12 +726,12 @@ DWORD WINAPI GestorMenus::biosDownThread(LPVOID lpParam) {
 				biosForSystem->list[i]->kbReceived = 0.0f;   // fin de la descarga: el menu vuelve al texto
 
 				if (!biosOk){
-					biosForSystem->list[i]->textFound = LanguageManager::instance()->get(TXT_BIOSERRORDOWNLOAD);
+					biosForSystem->list[i]->textFound = LanguageManager::instance()->get("menu.updater.bios.error.download");
 					biosForSystem->list[i]->status = BS_ERRORDOWNLOAD;
 					biosForSystem->list[i]->color = clRed;
 					SDL_Delay(1000);
 				} else if (checkBiosCRC(crcCache, biosForSystem->list[i])){
-					biosForSystem->list[i]->textFound = LanguageManager::instance()->get(TXT_BIOSDOWNLOADED);
+					biosForSystem->list[i]->textFound = LanguageManager::instance()->get("menu.updater.bios.downloaded");
 					biosForSystem->list[i]->status = BS_DOWNLOADED;
 
 					if (biosForSystem->decompress && biosForSystem->list[i]->filepath.find(EXT_7ZIP) != std::string::npos){
@@ -771,23 +852,8 @@ void GestorMenus::poblarMenuPad(Menu* menuEntrada, CfgLoader *refConfig, Joystic
 			: LanguageManager::instance()->get(keyName);
 	}
 
-	for (int controlId = 0; controlId < MAX_PLAYERS; controlId++){
-		std::string controlStr = LanguageManager::instance()->get("menu.options.portcontrols") 
-			+ std::string(" ") + Constant::TipoToStr(controlId + 1) + " " +
-			joystick->inputs.names[controlId];
-
-		Menu* menuControlesPuerto = new Menu(controlStr , menuAssignRetro);
-		addControlerOptions(menuControlesPuerto, controlId, joystick, refConfig);
-		addControlerButtons(menuControlesPuerto, controlId, joystick);
-		menuAssignRetro->opciones.push_back(new OpcionSubMenu(controlStr, menuControlesPuerto, ico_remap));
-		todosLosMenus.push_back(menuControlesPuerto);
-	}
-
-	menuAssignRetro->opciones.push_back(new OpcionTxtAndDynValue(LanguageManager::instance()->get("menu.options.retropadconfig"), CfgLoader::appliedFileJoystick));
-	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.savecoreassign"), &GestorMenus::guardarCoreJoysticks, joystick, ico_saving, this));
-	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.savegameassign"), &GestorMenus::guardarGameJoysticks, joystick, ico_saving, this));
-	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.retropaddefaults"), &GestorMenus::restaurarJoyConfig, joystick, ico_reload, this));
-
+	//Poblar menu del pad
+	poblarMenuRetro(refConfig, joystick);
 	//Poblar menu hotkeys
 	poblarMenuHotkeys(menuHotkeys, joystick);
 	//Poblar menu disparo rapido
@@ -958,6 +1024,17 @@ void GestorMenus::poblarMenuLightgun(Menu* menuLightgun, CfgLoader *refConfig){
 }
 
 void GestorMenus::poblarMenuAudio(Menu* menuAudio, CfgLoader *refConfig){
+
+		//--------Consigna de latencia del anillo de audio---------
+	// No es la capacidad (BUFF_SIZE): es el punto de equilibrio del DRC.  Se
+	// aplica en caliente, sin recargar el juego.
+	OpcionInt* audioTarget = new OpcionInt(
+		trOrDefault("menu.options.audiotarget", "Audio latency (ms)"),
+		&refConfig->configMain[cfg::audioTargetMs].getIntRef(), "%.0f ms", 1);
+	audioTarget->minValue = AUDIO_TARGET_MS_MIN;    // mismos limites que AudioRateControl
+	audioTarget->maxValue = AUDIO_TARGET_MS_MAX;
+	menuAudio->opciones.push_back(audioTarget);
+
 	/* Volumen de la musica de menu, en pasos de 10%.  Va aqui, junto al fondo,
 	 * porque este submenu es donde viven los ajustes de presentacion DEL
 	 * FRONTEND (fondo, resolucion, shaders) y la musica de menu es uno mas.
@@ -1169,12 +1246,13 @@ std::string GestorMenus::gameGuideAction(void* inst, void *value){
 }
 
 void GestorMenus::iniciarFiltros(GameDataFields& gameDataFieldsFilter){
-		//Menu para los filtros
+	//Menu para los filtros
 	menuGameFilter = new Menu(LanguageManager::instance()->get("menu.filter.title"));
-	menuGameFilter->opciones.push_back(new OpcionListaRef(LanguageManager::instance()->get("menu.filter.system"), &gameDataFieldsFilter.systems, &gameDataFieldsFilter.posSystem));
-	menuGameFilter->opciones.push_back(new OpcionListaRef(LanguageManager::instance()->get("menu.filter.manufacturer"), &gameDataFieldsFilter.manufacturers, &gameDataFieldsFilter.posManufacturer));
-	menuGameFilter->opciones.push_back(new OpcionListaRef(LanguageManager::instance()->get("menu.filter.year"), &gameDataFieldsFilter.years, &gameDataFieldsFilter.posYear));
-	menuGameFilter->opciones.push_back(new OpcionBool(LanguageManager::instance()->get("menu.filter.parents"), &gameDataFieldsFilter.onlyParents));
+	menuGameFilter->opciones.push_back(new OpcionListaRef(LanguageManager::instance()->get("menu.filter.system"), &gameDataFieldsFilter.systems, gameDataFieldsFilter.getPosSystemPtr()));
+	menuGameFilter->opciones.push_back(new OpcionListaRef(LanguageManager::instance()->get("menu.filter.manufacturer"), &gameDataFieldsFilter.manufacturers, gameDataFieldsFilter.getPosManufacturerPtr()));
+	menuGameFilter->opciones.push_back(new OpcionListaRef(LanguageManager::instance()->get("menu.filter.year"), &gameDataFieldsFilter.years, gameDataFieldsFilter.getPosYearPtr()));
+	menuGameFilter->opciones.push_back(new OpcionBool(LanguageManager::instance()->get("menu.filter.parents"), gameDataFieldsFilter.getOnlyParentsPtr()));
+	menuGameFilter->opciones.push_back(new OpcionBool(LanguageManager::instance()->get("menu.filter.favorite"), gameDataFieldsFilter.getOnlyFavoritesPtr()));
 }
 
 void GestorMenus::poblarMenuCoreOverrides(Menu *menu, CfgLoader *refConfig){
@@ -1184,6 +1262,8 @@ void GestorMenus::poblarMenuCoreOverrides(Menu *menu, CfgLoader *refConfig){
 	const std::string intScaleTypeTxt = LanguageManager::instance()->get("menu.options.integerscale.type");
 	const std::string syncTypeTxt = LanguageManager::instance()->get("menu.options.sync");
 	const std::string showDirTxt = LanguageManager::instance()->get("menu.options.showdir");
+	const std::string rewindTxt = LanguageManager::instance()->get("menu.options.rewind");
+	const std::string databaseTxt = LanguageManager::instance()->get("menu.options.database");
 	const std::string recursiveFilesTxt = LanguageManager::instance()->get("menu.options.listrecursive");
 	const std::string autoOverrideTxt = LanguageManager::instance()->get("menu.core.overrides.auto");
 
@@ -1253,6 +1333,10 @@ void GestorMenus::poblarMenuCoreOverrides(Menu *menu, CfgLoader *refConfig){
 		menuCore->opciones.push_back(new OpcionBool(recursiveFilesTxt, &refConfig->emulators[i]->config.menu_directory_recursive));
 		//Show directories (no effect if menu_directory_recursive enabled)
 		menuCore->opciones.push_back(new OpcionBool(showDirTxt, &refConfig->emulators[i]->config.menu_show_directories));
+		//Enable rewind
+		menuCore->opciones.push_back(new OpcionBool(rewindTxt, &refConfig->emulators[i]->config.enableRewind));
+		//Enable game database
+		menuCore->opciones.push_back(new OpcionBool(databaseTxt, &refConfig->emulators[i]->config.use_rom_file));
 		//Button to save configuration of the selected core
 		t_save_override *overr = new t_save_override(i, refConfig);
 		menuCore->opciones.push_back(new OpcionExec<t_save_override>(LanguageManager::instance()->get("menu.main.saveconfig"), 
@@ -1847,31 +1931,6 @@ std::string GestorMenus::setControllerType(void* inst, void *index, void *values
 	if (!inst || !index || !values) return "";
     t_joyMenuData* joyMenu = static_cast<t_joyMenuData*>(inst);
 	joyMenu->joystick->updateTypes();
-
-	//const int idx = *static_cast<int*>(index);
-	//std::vector<std::string>* labels = static_cast<std::vector<std::string>*>(values);
-	//if (idx < 0 || idx >= (int)labels->size()) return "";
-	//LOG_DEBUG("typeSelected %s", labels->at(idx).c_str());
-	//
-	//for (int i=0; i < MAX_PLAYERS; i++){
-	//	if (joyMenu->joystick->inputs.joyTypeIdx[i] < (int)joyMenu->joystick->g_ports[i].available_types.size()){
-	//		auto joyType = joyMenu->joystick->g_ports[i].available_types[joyMenu->joystick->inputs.joyTypeIdx[i]];
-	//		int optIdx = i;
-	//		if (joyMenu->menu->opciones[optIdx]->tipo == OPC_SUBMENU){
-	//			OpcionSubMenu* submenu = static_cast<OpcionSubMenu*>(joyMenu->menu->opciones[optIdx]);
-	//			//Starting in 1 to not hide the actual joystick selection type
-	//			for (int nButton = 1; nButton < submenu->destino->opciones.size(); ++nButton){
-	//				//if (submenu->destino->opciones[nButton]->tipo == OPC_KEY){								
-	//				//	OpcionKey* key = static_cast<OpcionKey*>(submenu->destino->opciones[nButton]);
-	//				//	key->visible = ((joyType.first & RETRO_DEVICE_MASK) != RETRO_DEVICE_LIGHTGUN);
-	//				//	LOG_DEBUG("turning %s to %s", key->description.c_str(), key->visible ? "on" : "off");
-	//				//}
-	//				submenu->destino->opciones[nButton]->visible = ((joyType.first & RETRO_DEVICE_MASK) != RETRO_DEVICE_LIGHTGUN);
-	//			}
-	//		}
-	//	}
-	//}
-
 	return "";
 }
 
@@ -2225,6 +2284,68 @@ void GestorMenus::poblarMenuRapidFire(Menu* menuRapidFire, Joystick *joystick){
 	}
 }
 
+void GestorMenus::poblarMenuRetro(CfgLoader *refConfig, Joystick *joystick){
+
+	for (int controlId = 0; controlId < MAX_PLAYERS && controlId < (int)menuAssignRetro->opciones.size(); controlId++){
+		 delete ((OpcionSubMenu *)menuAssignRetro->opciones[controlId])->destino;
+		 delete (OpcionSubMenu *)menuAssignRetro->opciones[controlId];
+	}
+	menuAssignRetro->opciones.clear();
+	
+	for (int controlId = 0; controlId < MAX_PLAYERS; controlId++){
+		std::string controlStr = LanguageManager::instance()->get("menu.options.portcontrols") 
+			+ std::string(" ") + Constant::TipoToStr(controlId + 1) + " " +
+			joystick->inputs.names[controlId];
+
+		Menu* menuControlesPuerto = new Menu(controlStr , menuAssignRetro);
+		addControlerOptions(menuControlesPuerto, controlId, joystick, refConfig);
+		addControlerButtons(menuControlesPuerto, controlId, joystick);
+		menuAssignRetro->opciones.push_back(new OpcionSubMenu(controlStr, menuControlesPuerto, ico_remap));
+	}
+
+	menuAssignRetro->opciones.push_back(new OpcionTxtAndDynValue(LanguageManager::instance()->get("menu.options.retropadconfig"), CfgLoader::appliedFileJoystick));
+	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.savecoreassign"), &GestorMenus::guardarCoreJoysticks, joystick, ico_saving, this));
+	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.savegameassign"), &GestorMenus::guardarGameJoysticks, joystick, ico_saving, this));
+	menuAssignRetro->opciones.push_back(new OpcionExec<Joystick>(LanguageManager::instance()->get("menu.options.retropaddefaults"), &GestorMenus::restaurarJoyConfig, joystick, ico_reload, this));
+}
+
+void GestorMenus::setCoreButtonsDesc(Joystick *joystick){
+	//Each control has one entry on the menuAssignRetro
+	for (int controlId=0; controlId < (int)menuAssignRetro->opciones.size() && controlId < MAX_PLAYERS; controlId++){
+		Opcion *opcion = menuAssignRetro->opciones[controlId];
+		if (opcion->tipo == OPC_SUBMENU){
+			OpcionSubMenu *submenu = static_cast<OpcionSubMenu*>(opcion);
+			//Traversing all the keys assigned to each control in the submenu
+			for (int j=0; submenu != NULL && j < (int)submenu->destino->opciones.size(); j++){
+				Opcion *opcionSub = submenu->destino->opciones[j];
+				//If we found a key
+				if (opcionSub->tipo == OPC_KEY){
+					OpcionKey *key = static_cast<OpcionKey*>(opcionSub);
+					if (key != NULL){
+						//LOG_DEBUG("key titulo: %s", key->titulo.getStr().c_str());
+						std::string val;
+						//try to find what kind of key is to find its core translation
+						if (key->tipoKey == KEY_JOY_ANALOG){
+							int analogIdx = 0;
+							while (configurablePortAnalogs[analogIdx] != key->btn && analogIdx < ANALOG_TARGETS){
+								analogIdx++;
+							}
+							if (analogIdx < ANALOG_TARGETS){
+								const int axis = (analogIdx / 2) % 2; // O '1 - ((analogIdx / 2) % 2)' si 0-1 son Arriba/Abajo
+								val = joystick->find_descriptor(controlId, RETRO_DEVICE_ANALOG, analogIdx / 4, axis);
+							}
+						} else {
+							val = joystick->find_descriptor(controlId, RETRO_DEVICE_JOYPAD, 0, key->btn);
+						}
+						//Set the core button text 
+						key->coreTrans = val;
+					}
+				}
+			}
+		}
+	}
+}
+
 void GestorMenus::addControlerButtons(Menu*& menu, int controlId, Joystick *joystick){
 	int num_port_buttons = sizeof(configurablePortButtons) / sizeof(configurablePortButtons[0]);
 	int num_port_hats = sizeof(configurablePortHats) / sizeof(configurablePortHats[0]);
@@ -2235,27 +2356,24 @@ void GestorMenus::addControlerButtons(Menu*& menu, int controlId, Joystick *joys
 		const std::string text = configurablePortHatsStr[retroBtnIdx];
 		const int retroBtnValue = configurablePortHats[retroBtnIdx];
 		const int ico = ico_input_dpad_u + retroBtnIdx <= ico_input_dpad_r ? ico_input_dpad_u + retroBtnIdx : -1;
+		const std::string val = joystick->find_descriptor(controlId, RETRO_DEVICE_JOYPAD, 0, retroBtnValue);
 
-		/* Solo posiciones de cruceta. Antes esto elegia entre KEY_JOY_AXIS y
-		 * KEY_JOY_HAT segun axisAsPad (con un bug: la condicion era sobre un array,
-		 * o sea siempre cierta). Que el stick mueva la cruceta ya no se expresa
-		 * aqui, sino asignando las direcciones del stick a posiciones de hat. */
-		menu->opciones.push_back(new OpcionKey(text, input, &input->mapperCore, controlId, retroBtnValue, KEY_JOY_HAT, TipoKeyStr[KEY_JOY_HAT], ico));
+		menu->opciones.push_back(new OpcionKey(text, val, input, &input->mapperCore, controlId, retroBtnValue, KEY_JOY_HAT, TipoKeyStr[KEY_JOY_HAT], ico));
 	}
 
 	//Adding the buttons elements
 	for (int sdlBtnIdx=0; sdlBtnIdx < num_port_buttons; sdlBtnIdx++){
-		std::string text = configurablePortButtonsStr[sdlBtnIdx];
+		const std::string text = configurablePortButtonsStr[sdlBtnIdx];
 		const int retroBtnValue = configurablePortButtons[sdlBtnIdx];
-		
 		const int btnIdx = joystick->inputs.mapperCore.getSdlBtn(controlId, retroBtnValue);
 		const int axisIdx = joystick->inputs.mapperCore.getSdlAxis(controlId, retroBtnValue);
 		const int ico = ico_input_btn_d + sdlBtnIdx <= ico_input_r2 ? ico_input_btn_d + sdlBtnIdx : -1;
+		const std::string val = joystick->find_descriptor(controlId, RETRO_DEVICE_JOYPAD, 0, retroBtnValue);
 
 		if (btnIdx > -1 || axisIdx == -1){
-			menu->opciones.push_back(new OpcionKey(text, input, &input->mapperCore, controlId, retroBtnValue, KEY_JOY_BTN, TipoKeyStr[KEY_JOY_BTN], ico));
+			menu->opciones.push_back(new OpcionKey(text, val, input, &input->mapperCore, controlId, retroBtnValue, KEY_JOY_BTN, TipoKeyStr[KEY_JOY_BTN], ico));
 		} else if (axisIdx > -1){
-			menu->opciones.push_back(new OpcionKey(text, input, &input->mapperCore, controlId, retroBtnValue, KEY_JOY_AXIS, TipoKeyStr[KEY_JOY_AXIS], ico));
+			menu->opciones.push_back(new OpcionKey(text, val, input, &input->mapperCore, controlId, retroBtnValue, KEY_JOY_AXIS, TipoKeyStr[KEY_JOY_AXIS], ico));
 		}
 	}
 
@@ -2295,7 +2413,13 @@ void GestorMenus::addControlerButtons(Menu*& menu, int controlId, Joystick *joys
 	for (int analogIdx = 0; analogIdx < ANALOG_TARGETS; analogIdx++){
 		const std::string text = configurablePortAnalogsStr[analogIdx];
 		const int retroBtnValue = configurablePortAnalogs[analogIdx];
-		menu->opciones.push_back(new OpcionKey(text, input, &input->mapperCore, controlId,
+		const int axis = (analogIdx / 2) % 2; // O '1 - ((analogIdx / 2) % 2)' si 0-1 son Arriba/Abajo
+
+		std::string val = joystick->find_descriptor(controlId, RETRO_DEVICE_ANALOG, analogIdx / 4, axis);
+		if (!val.empty()){
+			val = val + (analogIdx % 2 == 0 ? "-" : "+");
+		}
+		menu->opciones.push_back(new OpcionKey(text, val, input, &input->mapperCore, controlId,
 			retroBtnValue, KEY_JOY_ANALOG, TipoKeyStr[KEY_JOY_ANALOG], ico_analog_u + (analogIdx % 4)));
 	}
 }
@@ -2342,9 +2466,11 @@ void GestorMenus::cambiarValor(int dir) {
 		b->ejecutar();
     } else if (opt->tipo == OPC_INT) {
 		OpcionInt* i = (OpcionInt*)opt;
-		if (!(dir < 0 && *(i->valor) == 0) || i->allowNegative){
-			*(i->valor) = *(i->valor) + dir;
-		}
+		int v = *(i->valor) + dir;
+		if (!i->allowNegative && v < 0) v = 0;
+		if (v < i->minValue) v = i->minValue;
+		if (v > i->maxValue) v = i->maxValue;
+		*(i->valor) = v;
 		i->description = Constant::string_format(i->format, *(i->valor) / (float)i->divisor);
 	} else if (opt->tipo == OPC_ACHIEVEMENT){
 		for (int i=0; i < this->maxLines -1; i++){
@@ -2418,7 +2544,7 @@ std::string GestorMenus::confirmar(t_option_action *result) {
 		k->lastTimeAsked = SDL_GetTicks();
 		status = POLLING_INPUTS;
 	} else if (opt->tipo == OPC_EXEC || opt->tipo == OPC_SAVESTATE || opt->tipo == OPC_SHOW_TXT || opt->tipo == OPC_SHOW_TXT_VAL 
-		 || opt->tipo == OPC_SHOW_DYNTXT_VAL || opt->tipo == OPC_FAQ_SEARCH || opt->tipo == OPC_FAQ_SELECT) {
+		 || opt->tipo == OPC_SHOW_DYNTXT_VAL || opt->tipo == OPC_FAQ_SEARCH || opt->tipo == OPC_FAQ_SELECT || opt->tipo == OPC_HISTORY) {
 		Opcion* e = (Opcion*)opt;
 		std::string ret = e->ejecutar();
 
@@ -2514,7 +2640,16 @@ void GestorMenus::updateAxis(const SDL_Event &event){
 					/* Los gatillos son la excepcion: no son un boton en las dos plataformas
 					 * (en Windows son las dos mitades del eje 2), asi que esta es la unica
 					 * via de asignacion que les queda viva. */
-					if (k->btn == JOY_AXIS_L2 || k->btn == JOY_AXIS_R2) {
+					/* Los ids van en el espacio de cada mapper: en el del frontend los
+					 * gatillos son JOY_AXIS_L2/R2, y en el del core los botones L2/R2 de
+					 * la RetroPad. Antes solo se miraba el del frontend, y en el menu del
+					 * mando un gatillo analogico no se podia asignar: se ignoraba el eje
+					 * y la espera acababa por tiempo. */
+					const bool esMapperCore = (k->joyMapper == &k->joyInputs->mapperCore);
+					const bool esGatillo = esMapperCore
+						? (k->btn == RETRO_DEVICE_ID_JOYPAD_L2 || k->btn == RETRO_DEVICE_ID_JOYPAD_R2)
+						: (k->btn == JOY_AXIS_L2 || k->btn == JOY_AXIS_R2);
+					if (esGatillo) {
 						k->tipoKey = KEY_JOY_AXIS;
 						k->description = TipoKeyStr[k->tipoKey];
 						/* assignValue solo limpia dentro de su propia tabla, asi que hay que
@@ -2734,6 +2869,12 @@ void GestorMenus::draw(SDL_Surface *video_page){
 
 		SDL_Color valueColor = Constant::colors[clWhite].sdlColor;
 
+		const int screenPos = listPos - this->iniPos;
+        const int fontHeightRect = screenPos * face_h;
+        const int lineBackground = -1;
+        SDL_Color lineTextColor = listPos == this->curPos ? Constant::colors[clBlack].sdlColor : Constant::colors[clWhite].sdlColor;
+		valueColor = listPos == this->curPos ? Constant::colors[clBlack].sdlColor : valueColor;
+
 		if (option->tipo == OPC_SAVESTATE){
 			drawSavestateWithImage(listPos, (OpcionSavestate *) option, video_page);
 			continue;
@@ -2804,21 +2945,22 @@ void GestorMenus::draw(SDL_Surface *video_page){
 					valueColor = Constant::colors[*OptVal->color].sdlColor;
 				}
 			}
-		} else {
+		} else if (option->tipo == OPC_HISTORY){
+			GameHistoryMenu OptVal = static_cast<GameHistoryMenu>(((OpcionHistory *)option)->valor);
+			if (OptVal.isSection && listPos != this->curPos){
+				lineTextColor = Constant::colors[clBkgMenu].sdlColor;
+			}
 			line = option->titulo.getStr().c_str();
+		} else {
+			line = option->titulo.getStr();
 		}
 
-		const int screenPos = listPos - this->iniPos;
-        const int fontHeightRect = screenPos * face_h;
-        const int lineBackground = -1;
-        SDL_Color lineTextColor = listPos == this->curPos ? Constant::colors[clBlack].sdlColor : Constant::colors[clWhite].sdlColor;
-		valueColor = listPos == this->curPos ? Constant::colors[clBlack].sdlColor : valueColor;
+		
+        int y = this->getY() + fontHeightRect;
+		SDL_Rect rectElem = {this->getX(), y, this->getW() - marginX, face_h};
 
         //Drawing a faded background selection rectangle
         if (listPos == this->curPos){
-            int y = this->getY() + fontHeightRect;
-			SDL_Rect rectElem = {this->getX(), y, this->getW() - marginX, face_h};
-			
             if (video_page->h >= 480){
 				SDL_BlitSurface(selecAlphaRec, NULL, video_page, &rectElem);
             } else {
@@ -2836,18 +2978,44 @@ void GestorMenus::draw(SDL_Surface *video_page){
 			Icons::getInstance().drawIcon(video_page, &dstRect, option->icon);
 		}
 
-		Fonts::drawTextTransparent(video_page, fontMenu, line.c_str(), this->getX() + marginIco + Icons::getInstance().icon_w_add, 
+		SDL_Rect txtRectDrawn = Fonts::drawTextTransparent(video_page, fontMenu, line.c_str(), this->getX() + marginIco + Icons::getInstance().icon_w_add, 
                     this->getY() + fontHeightRect, lineTextColor, lineBackground);
 
-		if (option->tipo == OPC_KEY && !((OpcionKey *)option)->description.empty()){
-			drawKeys(listPos, (OpcionKey *)option, video_page);
+		if (option->tipo == OPC_KEY){
+			//Draw the core translation of the button/joystick
+			OpcionKey *OptVal = static_cast<OpcionKey*>(option);
+			if (txtRectDrawn.w > 0 && OptVal != NULL && !OptVal->coreTrans.empty()){
+				line = "(" + OptVal->coreTrans + ")";
+				Fonts::drawTextTransparent(video_page, fontMenu, line.c_str(), 
+					txtRectDrawn.x + txtRectDrawn.w + 5, 
+					this->getY() + fontHeightRect, Constant::colors[listPos == this->curPos ? clDarkBlue : clBlue].sdlColor, lineBackground);
+			}
+
+			//Draw the assigned pad button
+			if (OptVal != NULL && !OptVal->description.empty())
+				drawKeys(listPos, OptVal, video_page);
+
 		} else if (option->tipo == OPC_BOOLEANA){
-			drawBooleanSwitch(listPos, (OpcionBool *)option, video_page);			
+			OpcionBool *OptVal = static_cast<OpcionBool*>(option);
+			if (OptVal == NULL)
+				continue;
+
+			int sw_h = face_h_big - 6;
+			if (sw_h % 2 != 0) sw_h--; 
+			const int sw_w = sw_h * 2;
+			SDL_Rect pos = {getX() + getW() - marginX - sw_w, 
+							getY() + fontHeightRect + 3, 
+							sw_w, sw_h};
+			Icons::getInstance().drawBooleanSwitch(*OptVal->valor, pos, video_page);			
+		} else if (option->tipo == OPC_HISTORY){
+			GameHistoryMenu OptVal = static_cast<GameHistoryMenu>(((OpcionHistory *)option)->valor);
+			if (OptVal.isSection){
+				fastline(video_page, rectElem.x, rectElem.y + rectElem.h, rectElem.x + rectElem.w, rectElem.y + rectElem.h, Constant::colors[clBkgMenu].sdlColor);
+			}
 		} else if (!value.empty()){
 			const int pixelDato = Fonts::getSize(fontMenu, value);
 			Fonts::drawTextTransparent(video_page, fontMenu, value.c_str(), this->getX() + this->getW() - marginX - pixelDato - 1, 
                     this->getY() + fontHeightRect, valueColor);
-
 		}
     }
 
@@ -2895,10 +3063,12 @@ void GestorMenus::drawKeys(int i, OpcionKey *opt, SDL_Surface *video_page){
 	const int fontHeightRect = screenPos * face_h_big;
 	const SDL_Color& lineTextColor = i == this->curPos ? Constant::colors[clBlack].sdlColor : Constant::colors[clWhite].sdlColor;
 
-	std::string titulo = this->menuActual->titulo;
-	Constant::lowerCase(&titulo);
-	//bool isGamepadXbox = titulo.find("xbox") != std::string::npos;
-	bool isGamepadXbox = true;
+	/* Los nombres de los botones salen del mando de ESTA pantalla de asignacion
+	 * (su perfil, ver io/joyprofiles.h), y no del titulo del menu. Hats y ejes
+	 * siguen con sus tablas: la cruceta es igual en todos los mandos y la
+	 * numeracion de los ejes es de la plataforma. */
+	const std::string joyName = (opt->joyInputs != NULL && opt->gamepadId >= 0 && opt->gamepadId < MAX_PLAYERS)
+		? opt->joyInputs->physicalNames[opt->gamepadId] : std::string();
 
 	// 1. Manejo del temporizador (Early exit)
 	Uint32 elapsed = SDL_GetTicks() - opt->lastTimeAsked;
@@ -2918,18 +3088,15 @@ void GestorMenus::drawKeys(int i, OpcionKey *opt, SDL_Surface *video_page){
 			if (dst >= ANALOG_DST_HAT_BASE) {
 				const int h = dst - ANALOG_DST_HAT_BASE;
 				std::string keyStr = Constant::intToString(h);
-				if (isGamepadXbox && h < SDL_HAT_TO_XBOX_SIZE && !SDL_HAT_TO_XBOX[h].empty())
+				if (h < SDL_HAT_TO_XBOX_SIZE && !SDL_HAT_TO_XBOX[h].empty())
 					keyStr = SDL_HAT_TO_XBOX[h];
 				str = TipoKeyStr[KEY_JOY_HAT] + keyStr;
 			} else if (dst >= ANALOG_DST_BTN_BASE) {
 				const int b = dst - ANALOG_DST_BTN_BASE;
-				std::string keyStr = Constant::intToString(b);
-				if (isGamepadXbox && b < SDL_BTN_TO_XBOX_SIZE && SDL_BTN_TO_XBOX[b][0] != '\0')
-					keyStr = std::string(SDL_BTN_TO_XBOX[b]);
-				str = TipoKeyStr[KEY_JOY_BTN] + keyStr;
+				str = TipoKeyStr[KEY_JOY_BTN] + JoyProfiles::buttonText(joyName, b, 12);
 			} else if (dst >= 0) {
 				std::string axisStr = Constant::intToString(dst);
-				if (isGamepadXbox && dst < SDL_JOY_TO_XBOX_SIZE && !SDL_JOY_TO_XBOX[dst].empty())
+				if (dst < SDL_JOY_TO_XBOX_SIZE && !SDL_JOY_TO_XBOX[dst].empty())
 					axisStr = SDL_JOY_TO_XBOX[dst];
 				str = TipoKeyStr[KEY_JOY_ANALOG] + axisStr;
 			} else {
@@ -2971,19 +3138,17 @@ void GestorMenus::drawKeys(int i, OpcionKey *opt, SDL_Surface *video_page){
 			 * gatillos, y su sdlIdBtn es un numero de boton igual que el de
 			 * KEY_JOY_BTN, asi que va a la misma tabla de etiquetas. */
 			const bool isHat = (opt->tipoKey == KEY_JOY_HAT);
-			if (!isHat && isGamepadXbox) {
-				if (sdlIdBtn < SDL_BTN_TO_XBOX_SIZE && SDL_BTN_TO_XBOX[sdlIdBtn][0] != '\0')
-					keyStr = std::string(SDL_BTN_TO_XBOX[sdlIdBtn]);
-			} else if (isGamepadXbox) {
-				if (sdlIdBtn < SDL_HAT_TO_XBOX_SIZE && !SDL_HAT_TO_XBOX[sdlIdBtn].empty())
-					keyStr = SDL_HAT_TO_XBOX[sdlIdBtn];
+			if (!isHat) {
+				keyStr = JoyProfiles::buttonText(joyName, sdlIdBtn, 12);
+			} else if (sdlIdBtn < SDL_HAT_TO_XBOX_SIZE && !SDL_HAT_TO_XBOX[sdlIdBtn].empty()) {
+				keyStr = SDL_HAT_TO_XBOX[sdlIdBtn];
 			}
 			str = (isHat ? TipoKeyStr[KEY_JOY_HAT] : TipoKeyStr[KEY_JOY_BTN]) + keyStr;
 		}
 
 		if (sdlIdAxis > -1) {
 			std::string axisStr = Constant::intToString(sdlIdAxis);
-			if (isGamepadXbox && sdlIdAxis < SDL_JOY_TO_XBOX_SIZE && !SDL_JOY_TO_XBOX[sdlIdAxis].empty())
+			if (sdlIdAxis < SDL_JOY_TO_XBOX_SIZE && !SDL_JOY_TO_XBOX[sdlIdAxis].empty())
 				axisStr = SDL_JOY_TO_XBOX[sdlIdAxis];
 			str += (str.empty() ? "" : ", ") + TipoKeyStr[KEY_JOY_AXIS] + axisStr;
 		}
@@ -3006,37 +3171,6 @@ void GestorMenus::drawKeys(int i, OpcionKey *opt, SDL_Surface *video_page){
 	TTF_Font *fontMenu = Fonts::getFont(Fonts::FONTBIG);
 	Fonts::drawTextTransparent(video_page, fontMenu, str.c_str(), this->getX() + this->getW() - marginX - pixelDato - 1, 
             this->getY() + fontHeightRect, lineTextColor, 0);
-}
-
-void GestorMenus::drawBooleanSwitch(int i, OpcionBool *opcion, SDL_Surface *video_page){
-	// 1. Extraer el valor y definir dimensiones base
-	bool enabled = *opcion->valor;
-	const int screenPos = i - this->iniPos;
-    const int fontHeightRect = screenPos * face_h_big;
-	const int sw_h = face_h_big - 5;
-	const int sw_w = sw_h * 2;
-	const int sw_x = getX() + getW() - marginX - sw_w;
-	const int sw_y = getY() + fontHeightRect + 2;
-
-	// 2. Dibujar el fondo del switch
-	SDL_Rect baseRect = { sw_x, sw_y, sw_w, sw_h };
-	SDL_FillRect(video_page, &baseRect, enabled ? Constant::colors[clSwitchEnabled].color : Constant::colors[clSwitchDisabled].color);
-
-	// 3. Calcular el thumb (boton interno) de forma relativa
-	const int spacing = 4;
-	const int size = sw_h - (spacing * 2);
-	int thumbX = sw_x + (enabled ? (sw_w - size - spacing) : spacing);
-
-	SDL_Rect thumbRect = { thumbX, sw_y + spacing, size, size };
-
-	// 4. Dibujar el thumb segun el estado
-	if (enabled) {
-		SDL_FillRect(video_page, &thumbRect, Constant::colors[clBlack].color);
-	} else {
-		// Usando los campos de thumbRect directamente para evitar sumas manuales
-		rect(video_page, thumbRect.x, thumbRect.y, thumbRect.x + size, thumbRect.y + size, Constant::colors[clBlack].sdlColor);
-		rect(video_page, thumbRect.x + 1, thumbRect.y + 1, thumbRect.x + size - 1, thumbRect.y + size - 1, Constant::colors[clBlack].sdlColor);
-	}
 }
 
 void GestorMenus::drawAskMenu(SDL_Surface *video_page) {

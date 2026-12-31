@@ -5014,7 +5014,7 @@ static int Sh3Run_normal(int cycles)
 
 int Sh3Run(int cycles)
 {
-	#ifdef _XBOX
+#ifdef _XBOX
     const int wait = sh3_wait_slice(cycles);
     if (wait && wait == cycles) return wait;
     cycles -= wait;

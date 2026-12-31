@@ -315,6 +315,9 @@ backends/platform/libretro/src/libretro-gl-context-handoff.cpp
 backends/platform/libretro/src/libretro-graphics-surface.cpp
 backends/platform/libretro/src/libretro-mapper.cpp
 backends/platform/libretro/src/libretro-midi.cpp
+backends/platform/libretro/src/libretro-d3d9.cpp
+backends/platform/libretro/src/libretro-filecache.cpp
+backends/platform/libretro/src/libretro-savestate.cpp
 backends/platform/libretro/src/libretro-options-widget.cpp
 backends/platform/libretro/src/libretro-os-base.cpp
 backends/platform/libretro/src/libretro-os-events.cpp
@@ -1175,6 +1178,7 @@ engines/grim/emi/sound/track.cpp
 engines/grim/emi/sound/vimatrack.cpp
 engines/grim/font.cpp
 engines/grim/gfx_base.cpp
+engines/grim/gfx_d3d9.cpp
 engines/grim/gfx_opengl.cpp
 engines/grim/gfx_opengl_shaders.cpp
 engines/grim/gfx_tinygl.cpp
@@ -2080,6 +2084,7 @@ engines/stark/formats/tm.cpp
 engines/stark/formats/xarc.cpp
 engines/stark/formats/xmg.cpp
 engines/stark/formats/xrc.cpp
+engines/stark/gfx/d3d9.cpp
 engines/stark/gfx/driver.cpp
 engines/stark/gfx/opengl.cpp
 engines/stark/gfx/openglactor.cpp

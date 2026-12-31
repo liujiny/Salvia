@@ -34,6 +34,7 @@
 #include "driver.h"
 #include "state.h"
 #include "log.h"
+#include "perflog.h"
 #include "input.h"
 #include "inptport.h"
 #include "fileio.h"
@@ -545,6 +546,17 @@ void retro_get_system_info(struct retro_system_info *info)
   info->block_extract = true;
 }
 
+#if defined(SLJIT_MAME_SELFTEST)
+/* the self test of sljit on this host (src/lib/sljit/sljit_mame_selftest.c) */
+extern int sljit_mame_selftest(void (*log)(int level, const char *msg));
+
+static void sljit_selftest_log(int level, const char *msg)
+{
+  if (log_cb)
+    log_cb(level ? RETRO_LOG_ERROR : RETRO_LOG_INFO, LOGPRE "%s\n", msg);
+}
+#endif
+
 void retro_init (void)
 {
   struct retro_log_callback log;
@@ -558,6 +570,11 @@ void retro_init (void)
 #endif
 
   check_system_specs();
+
+#if defined(SLJIT_MAME_SELFTEST)
+  sljit_selftest_log(0, "running the sljit self test (SLJIT_MAME_SELFTEST)");
+  sljit_mame_selftest(sljit_selftest_log);
+#endif
 }
 
 
@@ -763,6 +780,9 @@ void retro_run (void)
   if (round4p_profile.previous_exit)
     round4p_profile.outside_ticks += r4p_retro_start - round4p_profile.previous_exit;
 #endif
+#ifdef MAME_PERF_LOG
+  perf_frame_begin();
+#endif
   poll_cb(); /* execute input callback */
 
   if (retro_running == 0) /* first time through the loop */
@@ -810,6 +830,10 @@ void retro_run (void)
 #if X360_MAME_PROFILE
   round4p_profile.mame_frame_ticks += round4p_ticks() - r4p_frame_start;
 #endif
+#ifdef MAME_PERF_LOG
+  perf_frame_end();
+#endif
+  frame_run_since_load = 1;
   if(frameskip_counter <= 11)
     frameskip_counter++;
 

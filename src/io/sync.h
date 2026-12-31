@@ -9,10 +9,7 @@
 
 class AudioRateControl;
 
-//Only to set the number of frames to count on a buffer
-#define FPS_AVG_COUNT 20
 #define FPS_DESIRED 60
-const uint32_t TIME_AVG_COUNT = FPS_AVG_COUNT * 1000;
 
 static const char *FPS_FORMAT = "FPS: %.1f";
 static const char *CPU_FORMAT = "CPU: %.0f%%";
@@ -52,10 +49,13 @@ static const char *CPU_FORMAT = "CPU: %.0f%%";
  *
  * FRAMESKIP (cores con SET_AUDIO_BUFFER_STATUS_CALLBACK, p. ej. FBNeo).  El
  * core decide saltar frames mirando la ocupacion del anillo de audio, que se
- * le pasa en beginGameFrame().  Con el anillo por debajo de CATCHUP_PCT no se
- * espera nada: los frames saltados sirven para recuperar el tiempo perdido y
- * volver a llenar el anillo.  Los frames que el core no dibuja (data == NULL)
- * no se presentan, con un tope de MAX_DUPED_SIN_PRESENTAR seguidos.
+ * le pasa en beginGameFrame().  Si el anillo esta por debajo del 80% de la
+ * consigna del DRC no se espera nada: los frames saltados sirven para
+ * recuperar el tiempo perdido y volver a llenar el anillo.  La ocupacion que
+ * ve el core se normaliza con la consigna al 50%, que es el centro que esos
+ * cores esperaban cuando la consigna era la mitad de la capacidad.  Los frames
+ * que el core no dibuja (data == NULL) no se presentan, con un tope de
+ * MAX_DUPED_SIN_PRESENTAR seguidos.
  *
  * El modo pedido se lee de un int de la configuracion (el que cambian el
  * override del core y el menu) y se aplica en el frame siguiente.
@@ -125,17 +125,17 @@ private:
     unsigned int      vblAncla;
     double            cpuAncla;
     bool              finDeGrupo;   // este frame es el ultimo de su vblank
+    unsigned int      sinEsperaVbl; // frames seguidos con objetivo == ahora
+    unsigned int      esperaExtraCooldown;
 
     /* Contadores de FPS / CPU */
-    uint32_t g_lastFrameTick;
-    int      g_frameTimeIndex;
-    uint32_t g_frameTimes[FPS_AVG_COUNT];
-    uint64_t cpu_prev_us;
-    double   wall_prev_ms;
-    bool     cpu_prev_valid;
-    float    cpu_util_buffer[FPS_AVG_COUNT];
-    int      cpu_util_index;
-    int      cpu_util_filled;
+    uint32_t  fpsFrames;
+    uint32_t  fpsWindowStartTick;
+#if defined(_XBOX) || defined(WIN)
+    uint64_t  cpuPrev100ns;
+    long long wallPrevRaw;
+    bool      cpuPrevValid;
+#endif
 
 #ifdef SYNC_STATS
     double   statIni;

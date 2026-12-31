@@ -835,6 +835,9 @@ public:
 	static int countUserUnlocked(rc_client_t* client);
 	static void updateAchievements(rc_client_t* client);
 	static void send_message_game_loaded();	
+	/* chd del emulador del juego (ConfigEmu::chd): hash de .chd para los logros.
+	 * Era la opcion de compilacion HAVE_CHD; lo fija launchGame. */
+	static void setChdEnabled(bool enabled);
 
 	void doUnload(){
 		rc_client_unload_game(g_client);
@@ -890,6 +893,10 @@ public:
 		core_descriptors = descs;
 		core_descriptor_count = count;
 	}
+
+	/* XOR que hay que aplicar a cada direccion de la RAM del core para verla como
+	 * en un PC (0 = nada). La usan los logros y los cheats de memoria. */
+	static uint32_t memoryByteXor(uint32_t console_id);
 
     // Getters
     const std::string& getUser() const { return ra_user; }

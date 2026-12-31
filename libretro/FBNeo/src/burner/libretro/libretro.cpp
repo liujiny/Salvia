@@ -55,6 +55,8 @@ static int retro_vsnprintf(char *buffer, size_t size, const char *format, va_lis
 #define APP_TITLE "FinalBurn Neo (" SUBSET " subset)"
 #endif
 
+#define SALVIA_ENVIRONMENT_UPDATE_LOAD_PROGRESS (RETRO_ENVIRONMENT_PRIVATE | 1)
+
 int counter;           // General purpose variable used when debugging
 
 static void log_dummy(enum retro_log_level level, const char *fmt, ...) { }
@@ -994,7 +996,8 @@ static void locate_archive(std::vector<located_archive>& pathList, const char* c
 #ifdef SALVIA_GUI
 static void sendLoadProgress(int index, char *real_rom_name){
 	if (index >= 0 && real_rom_name != NULL)
-		HandleMessage(RETRO_LOG_DEBUG, "[FBNeo] Opening ROM file: %s\n", real_rom_name);
+		if (environ_cb)
+			environ_cb(SALVIA_ENVIRONMENT_UPDATE_LOAD_PROGRESS, real_rom_name);
 	else 
 		HandleMessage(RETRO_LOG_DEBUG, "[FBNeo] realname not found\n");
 }
