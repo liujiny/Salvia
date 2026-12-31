@@ -10308,6 +10308,13 @@ static void vdp2_render_band(struct mame_bitmap *bitmap, const struct rectangle 
 
 #if defined(_XBOX) || defined(_XBOX360)
 #include <xtl.h>
+#include <ppcintrinsics.h>
+
+/* Restore Xenon SMT normal thread priority (PowerPC "or 2,2,2") after YieldProcessor() ("or 31,31,31"). */
+#define VDP2_SMT_NORMAL()       __emit(0x7C421378)
+/* Xbox 360 timebase is 49.875 MHz (~50 ticks/us): short spin avoids kernel wake/block jitter. */
+#define VDP2_WORKER_SPIN_TICKS  10000u  /* ~200 us */
+#define VDP2_MAIN_SPIN_TICKS    15000u  /* ~300 us */
 
 /* Native Xbox 360 worker pool: avoids rthreads overhead and pins workers to
    HW4 (Core 2), HW2 (Core 1, idle during VDP2 render), HW5 (Core 2 SMT),
@@ -10319,6 +10326,10 @@ static struct
 	HANDLE done_ev;
 	int index[VDP2_MAX_THREADS];
 	int workers;
+	volatile LONG job_gen;
+	volatile LONG worker_init_gen[VDP2_MAX_THREADS];
+	volatile LONG worker_sleeping[VDP2_MAX_THREADS];
+	volatile LONG main_sleeping;
 	volatile LONG pending;
 	volatile LONG quit;
 	int bands;
@@ -10329,21 +10340,42 @@ static struct
 static DWORD WINAPI vdp2_band_worker(LPVOID arg)
 {
 	const int i = *(const int *)arg;
+	LONG seen_gen = vdp2_mt.worker_init_gen[i];
 	for (;;)
 	{
-		WaitForSingleObject(vdp2_mt.start_ev[i], INFINITE);
-		MemoryBarrier();
+		if (vdp2_mt.job_gen == seen_gen && !vdp2_mt.quit)
+		{
+			unsigned int start_tb = __mftb32();
+			while (vdp2_mt.job_gen == seen_gen && !vdp2_mt.quit
+				&& (unsigned int)(__mftb32() - start_tb) < VDP2_WORKER_SPIN_TICKS)
+				YieldProcessor();
+			VDP2_SMT_NORMAL();
+			while (vdp2_mt.job_gen == seen_gen && !vdp2_mt.quit)
+			{
+				vdp2_mt.worker_sleeping[i] = 1;
+				__sync();
+				if (vdp2_mt.job_gen == seen_gen && !vdp2_mt.quit)
+					WaitForSingleObject(vdp2_mt.start_ev[i], INFINITE);
+				vdp2_mt.worker_sleeping[i] = 0;
+			}
+		}
+		__lwsync();
 		if (vdp2_mt.quit)
 			break;
+		seen_gen = vdp2_mt.job_gen;
 		if (i < vdp2_mt.bands)
 		{
 			struct rectangle screen = vdp2_mt.band[0];
 			struct mame_bitmap *bitmap = vdp2_mt.bitmap;
 			int bands = vdp2_mt.bands;
 			vdp2_render_band(bitmap, &screen, i, bands);
-			MemoryBarrier();
+			__lwsync();
 			if (InterlockedDecrement(&vdp2_mt.pending) == 0)
-				SetEvent(vdp2_mt.done_ev);
+			{
+				__sync();
+				if (vdp2_mt.main_sleeping)
+					SetEvent(vdp2_mt.done_ev);
+			}
 		}
 	}
 	return 0;
@@ -10355,7 +10387,7 @@ static void vdp2_threads_stop(void)
 	if (!vdp2_mt.done_ev && !vdp2_mt.workers)
 		return;
 	vdp2_mt.quit = 1;
-	MemoryBarrier();
+	__sync();
 	for (i = 1; i <= vdp2_mt.workers; i++)
 	{
 		if (vdp2_mt.start_ev[i])
@@ -10404,6 +10436,8 @@ static int vdp2_render_threaded(struct mame_bitmap *bitmap, const struct rectang
 			break;
 		vdp2_mt.index[i] = i;
 		vdp2_mt.start_ev[i] = ev;
+		vdp2_mt.worker_init_gen[i] = vdp2_mt.job_gen;
+		vdp2_mt.worker_sleeping[i] = 0;
 		th = CreateThread(NULL, 128 * 1024, vdp2_band_worker, &vdp2_mt.index[i], CREATE_SUSPENDED, NULL);
 		if (!th)
 		{
@@ -10439,14 +10473,31 @@ static int vdp2_render_threaded(struct mame_bitmap *bitmap, const struct rectang
 	vdp2_mt.bitmap = bitmap;
 	vdp2_mt.bands = bands;
 	vdp2_mt.pending = bands - 1;
-	MemoryBarrier();
+	__lwsync();
+	vdp2_mt.job_gen++;
+	__sync();
 	for (i = 1; i < bands; i++)
-		SetEvent(vdp2_mt.start_ev[i]);
+		if (vdp2_mt.worker_sleeping[i])
+			SetEvent(vdp2_mt.start_ev[i]);
 
 	vdp2_render_band(bitmap, cliprect, 0, bands);
 
-	WaitForSingleObject(vdp2_mt.done_ev, INFINITE);
-	MemoryBarrier();
+	if (vdp2_mt.pending > 0)
+	{
+		unsigned int start_tb = __mftb32();
+		while (vdp2_mt.pending > 0 && (unsigned int)(__mftb32() - start_tb) < VDP2_MAIN_SPIN_TICKS)
+			YieldProcessor();
+		VDP2_SMT_NORMAL();
+		while (vdp2_mt.pending > 0)
+		{
+			vdp2_mt.main_sleeping = 1;
+			__sync();
+			if (vdp2_mt.pending > 0)
+				WaitForSingleObject(vdp2_mt.done_ev, INFINITE);
+			vdp2_mt.main_sleeping = 0;
+		}
+	}
+	__lwsync();
 
 	/* the elements the strips decoded are up to date now */
 	for (i = 0; i < bands; i++)
