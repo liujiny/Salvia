@@ -35,6 +35,23 @@ static UINT64 epic12_xenos_draws, epic12_xenos_feedbacks, epic12_xenos_feedback_
 static Epic12GpuVertex epic12_xenos_vertices[EPIC12_GPU_DRAW_RECTS * 3];
 struct Epic12GpuUniformVertex { float x, y, u, v; };
 static Epic12GpuUniformVertex epic12_xenos_uniform_vertices[EPIC12_GPU_DRAW_RECTS * 3];
+typedef char Epic12VertexStrideIs16[(sizeof(Epic12GpuVertex) == 16 && sizeof(Epic12GpuUniformVertex) == 16) ? 1 : -1];
+
+// Write-Combine physical ring vertex buffer + InsertFence segmented reclamation
+// (avoids DrawPrimitiveUP CPU copy and command-buffer bloat on bullet-hell batches).
+enum {
+	EPIC12_RING_BYTES = 1024 * 1024,
+	EPIC12_RING_SEGS = 8,
+	EPIC12_RING_SEG_BYTES = EPIC12_RING_BYTES / EPIC12_RING_SEGS,
+	EPIC12_RING_MAX_CHUNK_VERTS = 2048 * 3
+};
+static BYTE *epic12_xenos_ring_mem;
+static D3DVertexBuffer epic12_xenos_ring_vb;
+static UINT32 epic12_xenos_ring_head, epic12_xenos_ring_safe;
+static DWORD epic12_xenos_ring_fences[EPIC12_RING_SEGS];
+#if SALVIA_FBNEO_DIAGNOSTICS
+static UINT64 epic12_xenos_ring_wraps, epic12_xenos_ring_waits, epic12_xenos_ring_bytes;
+#endif
 static volatile LONG epic12_xenos_notice;
 static int epic12_xenos_status, epic12_xenos_error;
 static bool epic12_xenos_attributes;
@@ -447,6 +464,10 @@ static void epic12_xenos_report()
 	sprintf(message,"presentation=%s sampling=random-1-in-64",
         epic12_xenos_present_mode==1?"async-vsync":(epic12_xenos_present_mode==2?"sync-fallback":"normal"));
     epic12_xenos_log(message);
+	sprintf(message,"vb_ring active=%d bytes=%I64u wraps=%I64u waits=%I64u",
+		epic12_xenos_ring_mem ? 1 : 0, (unsigned __int64)epic12_xenos_ring_bytes,
+		(unsigned __int64)epic12_xenos_ring_wraps, (unsigned __int64)epic12_xenos_ring_waits);
+	epic12_xenos_log(message);
 	unsigned presentStats[8];
 	SDL_XBOX_GetCoreGpuPresentStats(presentStats);
 	sprintf(message,"present_state requested=%u active=%u failed=%u retained=%u sequence=%u activations=%u fallbacks=%u timeouts=%u",
@@ -504,8 +525,100 @@ static void epic12_gpu_reset()
 	epic12_gpu_staging_reset();
 }
 
+static void epic12_xenos_ring_init()
+{
+	if (epic12_xenos_ring_mem) return;
+	epic12_xenos_ring_mem = (BYTE*)XPhysicalAlloc(
+		EPIC12_RING_BYTES, MAXULONG_PTR, 4096, PAGE_READWRITE | PAGE_WRITECOMBINE);
+	if (!epic12_xenos_ring_mem) {
+		epic12_xenos_log("WC vertex ring alloc failed; using DrawPrimitiveUP");
+		return;
+	}
+	XGSetVertexBufferHeader(EPIC12_RING_BYTES, 0, D3DPOOL_DEFAULT, 0, &epic12_xenos_ring_vb);
+	XGOffsetResourceAddress(&epic12_xenos_ring_vb, epic12_xenos_ring_mem);
+	epic12_xenos_ring_head = 0;
+	epic12_xenos_ring_safe = 0;
+	memset(epic12_xenos_ring_fences, 0, sizeof(epic12_xenos_ring_fences));
+}
+
+static void epic12_xenos_ring_release()
+{
+	if (epic12_xenos_ring_mem) {
+		XPhysicalFree(epic12_xenos_ring_mem);
+		epic12_xenos_ring_mem = NULL;
+	}
+	epic12_xenos_ring_head = 0;
+	epic12_xenos_ring_safe = 0;
+	memset(epic12_xenos_ring_fences, 0, sizeof(epic12_xenos_ring_fences));
+}
+
+static void *epic12_xenos_ring_reserve(D3DDevice *d, UINT32 bytes, UINT32 *out_byte_off)
+{
+	if (!epic12_xenos_ring_mem || !bytes) return NULL;
+	UINT32 aligned = (bytes + 127u) & ~127u;
+	if (aligned > EPIC12_RING_BYTES) return NULL;
+	if (epic12_xenos_ring_head + aligned > EPIC12_RING_BYTES) {
+		if (epic12_xenos_ring_head < EPIC12_RING_BYTES) {
+			DWORD f = d->InsertFence();
+			UINT32 s0 = epic12_xenos_ring_head / EPIC12_RING_SEG_BYTES;
+			for (UINT32 s = s0; s < EPIC12_RING_SEGS; ++s)
+				epic12_xenos_ring_fences[s] = f;
+		}
+		epic12_xenos_ring_head = 0;
+		epic12_xenos_ring_safe = 0;
+#if SALVIA_FBNEO_DIAGNOSTICS
+		++epic12_xenos_ring_wraps;
+#endif
+	}
+	UINT32 end = epic12_xenos_ring_head + aligned;
+	if (end > epic12_xenos_ring_safe) {
+		UINT32 to = (end + EPIC12_RING_SEG_BYTES - 1u) & ~(EPIC12_RING_SEG_BYTES - 1u);
+		if (to > EPIC12_RING_BYTES) to = EPIC12_RING_BYTES;
+		UINT32 s0 = epic12_xenos_ring_safe / EPIC12_RING_SEG_BYTES;
+		UINT32 s1 = to / EPIC12_RING_SEG_BYTES;
+		for (UINT32 s = s0; s < s1 && s < EPIC12_RING_SEGS; ++s) {
+			DWORD f = epic12_xenos_ring_fences[s];
+			if (f) {
+				if (d->IsFencePending(f)) {
+					d->BlockOnFence(f);
+#if SALVIA_FBNEO_DIAGNOSTICS
+					++epic12_xenos_ring_waits;
+#endif
+				}
+				epic12_xenos_ring_fences[s] = 0;
+			}
+		}
+		epic12_xenos_ring_safe = to;
+	}
+	*out_byte_off = epic12_xenos_ring_head;
+	return epic12_xenos_ring_mem + epic12_xenos_ring_head;
+}
+
+static void epic12_xenos_ring_draw(D3DDevice *d, UINT32 byte_off, int vertices, bool count_draw)
+{
+	if (!vertices) return;
+	UINT32 bytes = (UINT32)vertices * 16u;
+	UINT32 aligned = (bytes + 127u) & ~127u;
+	d->DrawVertices(D3DPT_RECTLIST, byte_off >> 4, (UINT)vertices);
+	UINT32 old_seg = byte_off / EPIC12_RING_SEG_BYTES;
+	UINT32 new_head = byte_off + aligned;
+	if (new_head > EPIC12_RING_BYTES) new_head = EPIC12_RING_BYTES;
+	UINT32 new_seg = new_head / EPIC12_RING_SEG_BYTES;
+	if (new_seg > old_seg) {
+		DWORD f = d->InsertFence();
+		for (UINT32 s = old_seg; s < new_seg && s < EPIC12_RING_SEGS; ++s)
+			epic12_xenos_ring_fences[s] = f;
+	}
+	epic12_xenos_ring_head = new_head;
+#if SALVIA_FBNEO_DIAGNOSTICS
+	epic12_xenos_ring_bytes += bytes;
+#endif
+	if (count_draw) ++epic12_xenos_draws;
+}
+
 static void epic12_xenos_release()
 {
+	epic12_xenos_ring_release();
 #define EPIC12_RELEASE(p) if(p) { (p)->Release(); (p)=NULL; }
 	EPIC12_RELEASE(epic12_xenos_state);
 	EPIC12_RELEASE(epic12_xenos_decl);
@@ -546,6 +659,9 @@ static void epic12_gpu_exit()
 	epic12_xenos_draws=epic12_xenos_feedbacks=epic12_xenos_feedback_pixels=0;
 	epic12_xenos_cache_hits=epic12_xenos_upload_pages=epic12_xenos_input_pixels=0;
 	epic12_xenos_raster_commands=epic12_xenos_raster_pixels=0; epic12_xenos_reordered=0;
+#if SALVIA_FBNEO_DIAGNOSTICS
+	epic12_xenos_ring_wraps=epic12_xenos_ring_waits=epic12_xenos_ring_bytes=0;
+#endif
 	memset(epic12_xenos_ticks,0,sizeof(epic12_xenos_ticks));
 	epic12_xenos_peak_ticks=0; epic12_xenos_samples=epic12_xenos_last_report=0;
     memset(epic12_xenos_timing_buckets,0,sizeof(epic12_xenos_timing_buckets));
@@ -687,11 +803,24 @@ static bool epic12_xenos_create()
 		epic12_xenos_tiled=false;
 		if(!epic12_xenos_create_atlas(256) && !epic12_xenos_create_atlas(128)) return epic12_xenos_init_failed("atlas texture",epic12_xenos_last_hr);
 	}
+	epic12_xenos_ring_init();
 	return true;
 }
 
 static void epic12_xenos_quad(float x,float y,float w,float h,float u0,float v0,float u1,float v1)
 {
+	if (epic12_xenos_ring_mem) {
+		UINT32 byte_off = 0;
+		Epic12GpuUniformVertex *dst = (Epic12GpuUniformVertex*)epic12_xenos_ring_reserve(
+			epic12_xenos_device, 3 * sizeof(Epic12GpuUniformVertex), &byte_off);
+		if (dst) {
+			dst[0].x = x;     dst[0].y = y;     dst[0].u = u0; dst[0].v = v0;
+			dst[1].x = x + w; dst[1].y = y;     dst[1].u = u1; dst[1].v = v0;
+			dst[2].x = x;     dst[2].y = y + h; dst[2].u = u0; dst[2].v = v1;
+			epic12_xenos_ring_draw(epic12_xenos_device, byte_off, 3, false);
+			return;
+		}
+	}
 	Epic12GpuUniformVertex v[3]={{x,y,u0,v0},{x+w,y,u1,v0},{x,y+h,u0,v1}};
 	epic12_xenos_device->DrawPrimitiveUP(D3DPT_RECTLIST,1,v,sizeof(v[0]));
 }
@@ -699,6 +828,33 @@ static void epic12_xenos_quad(float x,float y,float w,float h,float u0,float v0,
 static void epic12_xenos_draw(int vertices)
 {
 	if (!vertices) return;
+	if (epic12_xenos_ring_mem) {
+		UINT32 byte_off = 0;
+		if (epic12_xenos_attributes) {
+			Epic12GpuVertex *dst = (Epic12GpuVertex*)epic12_xenos_ring_reserve(
+				epic12_xenos_device, (UINT32)vertices * sizeof(Epic12GpuVertex), &byte_off);
+			if (dst) {
+				memcpy(dst, epic12_xenos_vertices, (size_t)vertices * sizeof(Epic12GpuVertex));
+				epic12_xenos_ring_draw(epic12_xenos_device, byte_off, vertices, true);
+				return;
+			}
+		} else {
+			Epic12GpuUniformVertex *dst = (Epic12GpuUniformVertex*)epic12_xenos_ring_reserve(
+				epic12_xenos_device, (UINT32)vertices * sizeof(Epic12GpuUniformVertex), &byte_off);
+			if (dst) {
+				float invH = 1.0f / (float)epic12_xenos_atlas_height;
+				for (int i = 0; i < vertices; ++i) {
+					const Epic12GpuVertex &v = epic12_xenos_vertices[i];
+					dst[i].x = (float)v.x;
+					dst[i].y = (float)v.y;
+					dst[i].u = v.u * (1.0f / 2048.0f);
+					dst[i].v = v.v * invH;
+				}
+				epic12_xenos_ring_draw(epic12_xenos_device, byte_off, vertices, true);
+				return;
+			}
+		}
+	}
 	if(epic12_xenos_attributes) {
 		epic12_xenos_device->DrawPrimitiveUP(D3DPT_RECTLIST,vertices/3,
 			epic12_xenos_vertices,sizeof(Epic12GpuVertex));
@@ -863,6 +1019,9 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 	d->SetRenderState(D3DRS_SRCBLEND,D3DBLEND_ONE); d->SetRenderState(D3DRS_DESTBLEND,D3DBLEND_ONE);
 	d->SetRenderState(D3DRS_BLENDOP,D3DBLENDOP_ADD);
 	d->SetVertexDeclaration(epic12_xenos_uniform_decl); d->SetVertexShader(epic12_xenos_uniform_vs);
+	if (epic12_xenos_ring_mem) {
+		d->SetStreamSource(0, &epic12_xenos_ring_vb, 0, sizeof(Epic12GpuVertex));
+	}
 	for (int s=0;s<2;++s) {
 		d->SetSamplerState(s,D3DSAMP_MINFILTER,D3DTEXF_POINT); d->SetSamplerState(s,D3DSAMP_MAGFILTER,D3DTEXF_POINT);
 		d->SetSamplerState(s,D3DSAMP_MIPFILTER,D3DTEXF_NONE);
@@ -1048,18 +1207,52 @@ static bool epic12_xenos_run(UINT32 *vram,const Epic12GpuCommand *cmd,int count,
 				(float)c.transparent,(float)c.blend,(float)epic12_gpu_dest_mode(c),(float)epic12_gpu_dest_alpha(c)};
 			d->SetPixelShaderConstantF(0,constants,2);
 		}
-		int vertices=0;
-		for (int i=first;i<end;++i) {
-			if (vertices+epic12_gpu_vertex_count(cmd[i])>EPIC12_GPU_DRAW_RECTS*3) {
-				epic12_xenos_draw(vertices); vertices=0;
+		if (epic12_xenos_ring_mem && epic12_xenos_attributes) {
+			for (int i = first; i < end; ) {
+				int chunk_verts = 0;
+				int j = i;
+				while (j < end) {
+					int vc = epic12_gpu_vertex_count(cmd[j]);
+					if (chunk_verts > 0 && chunk_verts + vc > EPIC12_RING_MAX_CHUNK_VERTS) break;
+					chunk_verts += vc;
+					++j;
+				}
+				UINT32 byte_off = 0;
+				Epic12GpuVertex *dst = (Epic12GpuVertex*)epic12_xenos_ring_reserve(
+					d, (UINT32)chunk_verts * sizeof(Epic12GpuVertex), &byte_off);
+				if (dst) {
+					int written = 0;
+					for (; i < j; ++i)
+						written += epic12_gpu_vertices(cmd[i], bounds, slots, dst + written);
+					epic12_xenos_ring_draw(d, byte_off, written, true);
+				} else {
+					int vertices = 0;
+					for (; i < j; ++i) {
+						if (vertices + epic12_gpu_vertex_count(cmd[i]) > EPIC12_GPU_DRAW_RECTS * 3) {
+							epic12_xenos_draw(vertices); vertices = 0;
+						}
+						vertices += epic12_gpu_vertices(cmd[i], bounds, slots, epic12_xenos_vertices + vertices);
+					}
+					epic12_xenos_draw(vertices);
+				}
 			}
-			vertices+=epic12_gpu_vertices(cmd[i],bounds,slots,epic12_xenos_vertices+vertices);
+		} else {
+			int vertices=0;
+			for (int i=first;i<end;++i) {
+				if (vertices+epic12_gpu_vertex_count(cmd[i])>EPIC12_GPU_DRAW_RECTS*3) {
+					epic12_xenos_draw(vertices); vertices=0;
+				}
+				vertices+=epic12_gpu_vertices(cmd[i],bounds,slots,epic12_xenos_vertices+vertices);
+			}
+			epic12_xenos_draw(vertices);
 		}
-		epic12_xenos_draw(vertices);
 		first=end;
 	}
 	d->SetTexture(1,NULL);
 	epic12_xenos_resolve(0,0,width,height);
+	if (epic12_xenos_ring_mem) {
+		d->SetStreamSource(0, NULL, 0, 0);
+	}
 	d->SetRenderTarget(0,oldTarget); d->SetDepthStencilSurface(oldDepth);
 	epic12_xenos_state->Apply();
 	if(oldTarget) oldTarget->Release(); if(oldDepth) oldDepth->Release();
@@ -1192,6 +1385,11 @@ static bool epic12_xenos_ensure_ready(D3DDevice *d, unsigned generation, bool *r
 			UINT64 readback=epic12_xenos_readback, rasterCommands=epic12_xenos_raster_commands, rasterPixels=epic12_xenos_raster_pixels;
 			UINT64 reordered=epic12_xenos_reordered;
 			epic12_xenos_validated=epic12_xenos_selftest();
+			if(!epic12_xenos_failed && !epic12_xenos_validated && epic12_xenos_ring_mem) {
+				epic12_xenos_log("WC vertex ring self-test failed; checking DrawPrimitiveUP");
+				epic12_xenos_ring_release();
+				epic12_xenos_validated=epic12_xenos_selftest();
+			}
 			if(!epic12_xenos_failed && !epic12_xenos_validated && epic12_xenos_reorder) {
 				epic12_xenos_log("draw reordering validation failed; checking original order");
 				epic12_xenos_reorder=false;
@@ -1239,6 +1437,9 @@ static bool epic12_xenos_ensure_ready(D3DDevice *d, unsigned generation, bool *r
 			epic12_xenos_cache_hits=hits; epic12_xenos_upload_pages=uploads; epic12_xenos_input_pixels=input;
 			epic12_xenos_readback=readback; epic12_xenos_raster_commands=rasterCommands; epic12_xenos_raster_pixels=rasterPixels;
 			epic12_xenos_reordered=reordered;
+#if SALVIA_FBNEO_DIAGNOSTICS
+			epic12_xenos_ring_wraps=epic12_xenos_ring_waits=epic12_xenos_ring_bytes=0;
+#endif
 			if(!epic12_xenos_validated) {
 				epic12_xenos_log("pixel self-test failed; using CPU"); epic12_xenos_failed=true; epic12_xenos_error=4;
 			} else epic12_xenos_log(epic12_xenos_attributes?
