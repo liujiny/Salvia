@@ -175,6 +175,9 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
  bool lp_prev_valid=false;
 #endif
  unsigned pending_link = 0;
+#if SALVIA_CV1K_INDIRECT_PIC
+ unsigned pending_pic = 0;
+#endif
  do {
   bool entry_check_read_map = false;
   UINT8 entry_stamp_ok = 0, entry_sector = 0;
@@ -425,10 +428,16 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
 #if SALVIA_CV1K_DYN_IC
      dyn_ic_invalidate_pc(b.pc);
 #endif
+#if SALVIA_CV1K_INDIRECT_PIC
+     pic_invalidate_target_pc(b.pc);
+#endif
     }
     unlink_target_pc(pc);
 #if SALVIA_CV1K_DYN_IC
     dyn_ic_invalidate_pc(pc);
+#endif
+#if SALVIA_CV1K_INDIRECT_PIC
+    pic_invalidate_target_pc(pc);
 #endif
    }
    compile(b,pc,source);
@@ -505,6 +514,21 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
    }
    pending_link = 0;
   }
+#if SALVIA_CV1K_INDIRECT_PIC && SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
+  if (pending_pic) {
+   if (pic_sites && pending_pic <= pic_site_count) {
+    if (entry_stamp_ok && (!entry_check_read_map || sh3_drc_check_read_map(phys, page))) {
+     UINT32 s_first = 0, s_last = 0;
+     if (entry_stamp_ok == 1 && shadow) {
+      s_first = shadow[index].stamp_first;
+      s_last  = shadow[index].stamp_last;
+     }
+     pic_site_learn(pending_pic, pc, entry, entry_sector, entry_stamp_ok, s_first, s_last);
+    }
+   }
+   pending_pic = 0;
+  }
+#endif
 #if SALVIA_FBNEO_DIAGNOSTICS
   salvia_stamp_diag[0] = (unsigned long long)link_site_count;
 #endif
@@ -585,7 +609,13 @@ template<bool Chained, bool Count> static SH3_DISPATCH_INLINE bool sh3_drc_dispa
   sh3_ppc_state.chain_allow = sh3_chain_allow;
   const INT32 ic_entry=m_sh4_icount;
   const int completed=drc_enter(&sh3_ppc_state, entry);
-  if (Chained && !Count && (completed & 3) == 1) pending_link = (unsigned)completed >> 4;
+  if (Chained && !Count && (completed & 3) == 1) {
+#if SALVIA_CV1K_INDIRECT_PIC
+   if (completed & 4) pending_pic = (unsigned)completed >> 4;
+   else
+#endif
+   pending_link = (unsigned)completed >> 4;
+  }
 #if SALVIA_FBNEO_DIAGNOSTICS
   if ((completed & 3) == 1 && ((unsigned)completed >> 4)) ++salvia_stamp_diag[2];
 #endif

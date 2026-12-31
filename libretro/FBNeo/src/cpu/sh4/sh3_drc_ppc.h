@@ -341,6 +341,53 @@ static int (*drc_enter)(Sh3PpcState*, int (*)(Sh3PpcState*));
 static UINT32 *shared_tail_pc;
 static UINT32 *shared_tail_nopc;
 static UINT32 *shared_rts_tail;
+static UINT32 *shared_shadow_lookup;
+#ifndef SALVIA_CV1K_INDIRECT_PIC
+#define SALVIA_CV1K_INDIRECT_PIC 1
+#endif
+#ifndef SALVIA_CV1K_CODE_PREFETCH
+#define SALVIA_CV1K_CODE_PREFETCH 0
+#endif
+#ifdef SH3_PPC_DRC_TEST
+static int sh3_code_prefetch_lines = SALVIA_CV1K_CODE_PREFETCH;
+#else
+enum { sh3_code_prefetch_lines = SALVIA_CV1K_CODE_PREFETCH };
+#endif
+#if SALVIA_CV1K_INDIRECT_PIC
+// 3-instruction xoris/cmplwi 4-way polymorphic inline cache (PIC) for indirect
+// jumps (JMP/JSR/BRAF/BSRF). Way 0 lives inline at the end of hot_buf; Ways
+// 1..3, RAM stamp checks, and the learning/megamorphic miss stub live in the
+// same block's cold_buf. A 5th distinct target degrades the miss branch to
+// shared_shadow_lookup (128 KiB DYN_IC) without re-entering the C++ dispatcher.
+enum {
+ MAX_PIC_SITES = 16384,
+ PIC_WAYS = 4,
+ PIC_TARGET_BUCKETS = 4096,
+ MAX_PIC_TARGET_NODES = MAX_PIC_SITES * PIC_WAYS * 2
+};
+struct PicSite {
+ UINT32 *way_check[PIC_WAYS];    // [0]=xoris r0,r7,hi; [1]=cmplwi cr0,r0,lo; [2]=bne; (w==0: [3]=b hit)
+ UINT32 *way_hit[PIC_WAYS];      // 8-word hit body in cold_buf ([6] is pre-patched bne cold_exit_blr)
+ UINT32 *miss_branch;            // cold_miss[1]: initially `b cold_learn`, patched to `b shared_shadow_lookup`
+ UINT32 *learn_target;           // cold_learn address for reverting on mapping change
+ UINT32  way_target_pc[PIC_WAYS];
+ UINT8   src_sector;
+ UINT8   way_dst_sector[PIC_WAYS]; // 0xFF = empty
+ UINT8   megamorphic;
+};
+struct PicTargetNode {
+ UINT16 pic_id;
+ UINT8  way;
+ UINT8  pad;
+ UINT32 next;
+};
+static PicSite *pic_sites;
+static unsigned pic_site_count;
+static PicTargetNode *pic_target_nodes;
+static unsigned pic_target_node_count;
+static UINT32 pic_target_head[PIC_TARGET_BUCKETS];
+static unsigned pic_target_bucket(UINT32 pc) { return ((pc >> 1) ^ (pc >> 13)) & (PIC_TARGET_BUCKETS - 1u); }
+#endif
 #ifndef SALVIA_CV1K_RAS
 #define SALVIA_CV1K_RAS 1
 #endif
@@ -505,6 +552,7 @@ static void emit_trampoline()
  E(ppc_d(36, 0, 3, SO(ppc)));                                     // stw  r0, SO(ppc)(r3)
  E(ppc_x(ICOUNT_REG, 12, ICOUNT_REG, 40));                        // subf r31, r12, r31
  shared_rts_tail = NULL;
+ shared_shadow_lookup = NULL;
 #if SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
  {
   UINT32 *shadow_lookup = NULL;
@@ -524,6 +572,7 @@ static void emit_trampoline()
    E(ppc_d(11, 0, 11, 0));                                        // cmpwi r11, 0
    nc[nnc++] = p; E(0x40820000u);                                 // bne ret_blr
    shadow_lookup = p;
+   shared_shadow_lookup = shadow_lookup;
 #if SALVIA_CV1K_DYN_IC
    E(ppc_rlwinm(8, 7, 19, 13, 31));                               // srwi   r8, r7, 13
    E(ppc_x(8, 8, 7, 316));                                        // xor    r8, r8, r7
@@ -621,7 +670,7 @@ static void emit_trampoline()
 #endif
 #undef E
  if ((unsigned)(p - code) > (unsigned)TRAMPOLINE_WORDS) {
-  shared_tail_pc = shared_tail_nopc = shared_rts_tail = NULL;
+  shared_tail_pc = shared_tail_nopc = shared_rts_tail = shared_shadow_lookup = NULL;
  }
  sync_code(code, p);
  drc_enter = (int (*)(Sh3PpcState*, int (*)(Sh3PpcState*)))code;
@@ -660,6 +709,144 @@ static void unlink_target_pc(UINT32 target_pc)
    link_site_revert(link_sites[i]);
  }
 }
+
+#if SALVIA_CV1K_INDIRECT_PIC
+static inline void pic_site_clear_way(PicSite &ps, int w)
+{
+ if (!ps.way_check[w] || ps.way_dst_sector[w] == 0xFF) return;
+ ps.way_check[w][0] = 0x6ce0ffffu; // xoris  r0, r7, 0xffff (never matches 2-byte aligned PC)
+ ps.way_check[w][1] = 0x2800ffffu; // cmplwi cr0, r0, 0xffff
+ ps.way_dst_sector[w] = 0xFF;
+ ps.way_target_pc[w] = 0;
+ sync_code(ps.way_check[w], ps.way_check[w] + 2);
+}
+
+static void pic_invalidate_target_pc(UINT32 target_pc)
+{
+ if (!pic_sites || !pic_target_nodes) return;
+ for (unsigned nid = pic_target_head[pic_target_bucket(target_pc)]; nid; nid = pic_target_nodes[nid].next) {
+  unsigned pid = pic_target_nodes[nid].pic_id;
+  int w = (int)pic_target_nodes[nid].way;
+  if (pid && pid <= pic_site_count) {
+   PicSite &ps = pic_sites[pid];
+   if (ps.way_check[0] && ps.way_dst_sector[w] != 0xFF && ps.way_target_pc[w] == target_pc)
+    pic_site_clear_way(ps, w);
+  }
+ }
+}
+
+static void pic_invalidate_all()
+{
+ if (!pic_sites) return;
+ for (unsigned i = 1; i <= pic_site_count; ++i) {
+  PicSite &ps = pic_sites[i];
+  if (!ps.way_check[0]) continue;
+  for (int w = 0; w < PIC_WAYS; ++w) {
+   if (ps.way_dst_sector[w] != 0xFF) pic_site_clear_way(ps, w);
+  }
+  if (ps.megamorphic && ps.miss_branch && ps.learn_target) {
+   INT32 rel = (INT32)((char*)ps.learn_target - (char*)ps.miss_branch);
+   if (rel >= -0x02000000 && rel < 0x02000000) {
+    *ps.miss_branch = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+    sync_code(ps.miss_branch, ps.miss_branch + 1);
+   }
+   ps.megamorphic = 0;
+  }
+ }
+}
+
+static inline void pic_site_learn(unsigned pid, UINT32 target_pc, int (*entry)(Sh3PpcState*),
+                                  UINT8 dst_sector, UINT8 stamp_ok, UINT32 stamp_first, UINT32 stamp_last)
+{
+ if (!pic_sites || !pid || pid > pic_site_count || !entry || !stamp_ok || (target_pc & 1u)) return;
+ PicSite &ps = pic_sites[pid];
+ if (!ps.way_check[0] || ps.megamorphic) return;
+
+ UINT32 off0 = 0, delta = 0;
+ if (stamp_ok == 1) {
+  if (!code_stamp) return;
+  off0 = stamp_first & ((UINT32)STAMP_LINES - 1u);
+  UINT32 off1 = stamp_last & ((UINT32)STAMP_LINES - 1u);
+  if (off1 == off0) delta = 0;
+  else if (off1 == off0 + 1u) delta = 1;
+  else return;
+ }
+
+ int slot = -1;
+ for (int w = 0; w < PIC_WAYS; ++w) {
+  if (ps.way_dst_sector[w] != 0xFF && ps.way_target_pc[w] == target_pc) {
+   slot = w;
+   break;
+  }
+ }
+ bool need_node = false;
+ if (slot < 0) {
+  for (int w = 0; w < PIC_WAYS; ++w) {
+   if (ps.way_dst_sector[w] == 0xFF) {
+    slot = w;
+    need_node = true;
+    break;
+   }
+  }
+ }
+ if (slot < 0 || (need_node && (!pic_target_nodes || pic_target_node_count + 1u >= (unsigned)MAX_PIC_TARGET_NODES))) {
+  // All 4 ways full (or target-node pool exhausted): degrade miss branch to 128 KiB DYN_IC.
+  if (shared_shadow_lookup && ps.miss_branch) {
+   INT32 rel = (INT32)((char*)shared_shadow_lookup - (char*)ps.miss_branch);
+   if (rel >= -0x02000000 && rel < 0x02000000) {
+    *ps.miss_branch = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+    sync_code(ps.miss_branch, ps.miss_branch + 1);
+    ps.megamorphic = 1;
+   }
+  }
+  return;
+ }
+
+ UINT32 *chk = ps.way_check[slot];
+ UINT32 *hit = ps.way_hit[slot];
+ if (stamp_ok == 2) {
+  UINT32 *br_site = (slot == 0) ? (chk + 3) : hit;
+  INT32 rel = (INT32)((char*)entry - (char*)br_site);
+  if (rel < -0x02000000 || rel >= 0x02000000) return;
+  *br_site = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+  sync_code(br_site, br_site + 1);
+ } else {
+  INT32 rel = (INT32)((char*)entry - (char*)(hit + 7));
+  if (rel < -0x02000000 || rel >= 0x02000000) return;
+  INT16 ha = (INT16)((off0 + 0x8000u) >> 16);
+  INT16 lo = (INT16)(off0 & 0xffffu);
+  hit[0] = ppc_d(15, 10, STAMP_BASE_REG, ha);   // addis r10, r5, ha
+  hit[1] = ppc_d(14, 10, 10, lo);               // addi  r10, r10, lo
+  hit[2] = ppc_d(34, 0, 10, 0);                 // lbz   r0, 0(r10)
+  hit[3] = ppc_d(34, 11, 10, (int)delta);       // lbz   r11, delta(r10)
+  hit[4] = ppc_x(0, 0, 11, 444);                // or    r0, r0, r11
+  hit[5] = ppc_d(11, 0, 0, 0);                  // cmpwi cr0, r0, 0
+  // hit[6] is pre-patched `bne cold_exit_blr`
+  hit[7] = 0x48000000u | ((UINT32)rel & 0x03fffffcu);
+  sync_code(hit, hit + 8);
+  if (slot == 0) {
+   INT32 srel = (INT32)((char*)hit - (char*)(chk + 3));
+   if (srel < -0x02000000 || srel >= 0x02000000) return;
+   chk[3] = 0x48000000u | ((UINT32)srel & 0x03fffffcu);
+  }
+ }
+
+ chk[0] = 0x6ce00000u | (target_pc >> 16);      // xoris  r0, r7, hi
+ chk[1] = 0x28000000u | (target_pc & 0xffffu);  // cmplwi cr0, r0, lo
+ sync_code(chk, chk + (slot == 0 ? 4 : 2));
+
+ ps.way_target_pc[slot]  = target_pc;
+ ps.way_dst_sector[slot] = dst_sector;
+ if (need_node) {
+  unsigned nid = ++pic_target_node_count;
+  unsigned bkt = pic_target_bucket(target_pc);
+  pic_target_nodes[nid].pic_id = (UINT16)pid;
+  pic_target_nodes[nid].way = (UINT8)slot;
+  pic_target_nodes[nid].next = pic_target_head[bkt];
+  pic_target_head[bkt] = nid;
+ }
+}
+#endif
 
 static bool op_may_guard(UINT16 op)
 {
@@ -818,6 +1005,12 @@ struct Compiler {
  bool has_ras_stub;
  UINT32 ras_ret_pc;
  UINT16 ras_push_off, ras_stub_off;
+#if SALVIA_CV1K_INDIRECT_PIC
+ bool has_pic_stub;
+ UINT16 pic_exit_br0_off, pic_exit_br1_off, pic_way0_off;
+ UINT16 pic_way0_stamp_off, pic_cold_way_off[PIC_WAYS];
+ UINT16 pic_miss_off, pic_miss_br_off, pic_learn_off, pic_exit_blr_off;
+#endif
  enum TState { T_UNKNOWN = 0, T_ZERO, T_ONE, T_CR0, T_COPY };
  int t_state, t_cr0_bit;
  bool t_cr0_set, tcopy_arm;
@@ -831,6 +1024,10 @@ struct Compiler {
     ended(false), folded_slot(false), in_delay_slot(false), fuse_active(false), fuse_left(0),
     tail_pc_jumps(0), tail_nopc_jumps(0), tail_pc_off(-1), tail_nopc_off(-1),
     has_ras_stub(false), ras_ret_pc(0), ras_push_off(0), ras_stub_off(0),
+#if SALVIA_CV1K_INDIRECT_PIC
+    has_pic_stub(false), pic_exit_br0_off(0), pic_exit_br1_off(0), pic_way0_off(0),
+    pic_way0_stamp_off(0), pic_miss_off(0), pic_miss_br_off(0), pic_learn_off(0), pic_exit_blr_off(0),
+#endif
     t_state(T_UNKNOWN), t_cr0_bit(2), t_cr0_set(true), tcopy_arm(false)
  {
   source_begin = (UINT32)(uintptr_t)source;
@@ -1139,6 +1336,35 @@ struct Compiler {
    else overflowed = true;
   }
  }
+ bool emit_indirect_pic(int cost) {
+#if SALVIA_CV1K_INDIRECT_PIC && SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
+  if (in_cold || sizeof(void*) != 4 || !shadow || !code_stamp || !shared_shadow_lookup ||
+      !pic_sites || has_pic_stub || (pic_site_count + 1u >= (unsigned)MAX_PIC_SITES))
+   return false;
+  CatGuard catScope(*this, CAT_COMPLETE);
+  has_pic_stub = true;
+  store(7, SO(ppc));                               // stw r7, SO(ppc)(r3)
+  addi(ICOUNT_REG, ICOUNT_REG, -cost);             // addi r31, r31, -cost
+  cmpi(ICOUNT_REG, 0);                             // cmpwi r31, 0
+  pic_exit_br0_off = (UINT16)(out - hot_buf_ptr);
+  emit(0x40810000u);                               // ble cold_exit_blr
+#if !defined(_XBOX)
+  load(0, SO(chain_allow));
+  cmpi(0, 0);
+  pic_exit_br1_off = (UINT16)(out - hot_buf_ptr);
+  emit(0x41820000u);                               // beq cold_exit_blr
+#endif
+  pic_way0_off = (UINT16)(out - hot_buf_ptr);
+  emit(0x6ce0ffffu);                               // [0] xoris  r0, r7, 0xffff
+  emit(0x2800ffffu);                               // [1] cmplwi cr0, r0, 0xffff
+  emit(0x40820000u);                               // [2] bne    cold_way1
+  emit(0x48000000u);                               // [3] b      cold_way0_stamp (or b target0 for ROM)
+  return true;
+#else
+  (void)cost;
+  return false;
+#endif
+ }
  void emit_ras_push(UINT32 ret_pc) {
 #if SALVIA_CV1K_RAS && SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
   if (in_cold || sizeof(void*) != 4 || !shadow || !code_stamp || !shared_rts_tail || !link_sites ||
@@ -1394,23 +1620,59 @@ struct Compiler {
    emit(0x4e800020);
   }
 #endif
+#if SALVIA_CV1K_INDIRECT_PIC && SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
+  if (has_pic_stub && !overflowed) {
+   CatGuard catScope(*this, CAT_EXIT);
+   if (cold_used() + 52u > MAX_COLD_WORDS) { overflowed = true; return false; }
+   pic_way0_stamp_off = (UINT16)(out - cold_buf_ptr);
+   for (int k = 0; k < 6; ++k) emit(0x60000000u);
+   UINT32 *way_dirty[PIC_WAYS];
+   way_dirty[0] = branch(2, false);                // [6] bne cold_exit_blr
+   emit(0x48000000u);                              // [7] b target0
+   pic_cold_way_off[0] = 0;
+   for (int w = 1; w < PIC_WAYS; ++w) {
+    pic_cold_way_off[w] = (UINT16)(out - cold_buf_ptr);
+    emit(0x6ce0ffffu);                             // [0] xoris  r0, r7, 0xffff
+    emit(0x2800ffffu);                             // [1] cmplwi cr0, r0, 0xffff
+    emit(0x40820000u | (9u * 4u));                 // [2] bne +36 (skip 8-word hit body)
+    for (int k = 0; k < 6; ++k) emit(0x60000000u); // [3..8]
+    way_dirty[w] = branch(2, false);               // [9] bne cold_exit_blr
+    emit(0x48000000u);                             // [10] b target_w
+   }
+   pic_miss_off = (UINT16)(out - cold_buf_ptr);
+   imm(RET_REG, 1);                                // li r6, 1
+   pic_miss_br_off = (UINT16)(out - cold_buf_ptr);
+   emit(0x48000000u | 4u);                         // b cold_learn (patched to b shared_shadow_lookup when megamorphic)
+   pic_learn_off = (UINT16)(out - cold_buf_ptr);
+   emit(d(15, RET_REG, 0, 0));                     // lis r6, hi(ret_val)
+   emit(d(24, RET_REG, RET_REG, 5));               // ori r6, r6, lo(ret_val)
+   emit(0x4e800020u);                              // blr
+   pic_exit_blr_off = (UINT16)(out - cold_buf_ptr);
+   for (int w = 0; w < PIC_WAYS; ++w) patch(way_dirty[w]);
+   imm(RET_REG, 1);                                // li r6, 1
+   emit(0x4e800020u);                              // blr
+  }
+#endif
   return !overflowed;
  }
- // Relocate staged hot_buf/cold_buf into [hot_dst, hot_dst+hot_words) and
- // [cold_dst, cold_dst+cold_words), validating every cross-buffer bc (±32 KiB)
- // and unconditional b (±32 MiB) displacement before committing LinkSites and copying.
- bool finalize(UINT32 *hot_dst, UINT32 *cold_dst, UINT32 hot_va, UINT32 cold_va, unsigned sector) {
+ // Relocate staged hot_buf/cold_buf into [hot_dst+pre_words, hot_dst+pre_words+hot_words)
+ // and [cold_dst, cold_dst+cold_words), validating every cross-buffer bc (±32 KiB)
+ // and unconditional b (±32 MiB) displacement before committing LinkSites/PicSites and copying.
+ bool finalize(UINT32 *hot_dst, UINT32 *cold_dst, UINT32 hot_va, UINT32 cold_va, unsigned sector,
+               unsigned pre_words = 0, unsigned pre_lines = 0) {
   if (overflowed) return false;
   unsigned hwords = hot_used();
   unsigned cwords = cold_used();
-  if (hwords > MAX_WORDS || cwords > MAX_COLD_WORDS) return false;
-  // Pass 1: validate and patch all staging-buffer displacements before touching LinkSites.
+  if (hwords + pre_words > MAX_WORDS || cwords > MAX_COLD_WORDS) return false;
+  UINT32 *body_dst = hot_dst + pre_words;
+  UINT32 body_va = hot_va + pre_words * 4u;
+  // Pass 1: validate and patch all staging-buffer displacements before touching LinkSites/PicSites.
   for (int i = 0; i < shared_jump_count; ++i) {
    SharedJumpRef &sj = shared_jumps[i];
    UINT32 *buf_ptr = sj.site.in_cold ? cold_buf_ptr : hot_buf_ptr;
    unsigned lim = sj.site.in_cold ? cwords : hwords;
    if (sj.site.off >= lim || !sj.target) return false;
-   UINT32 site_va = (sj.site.in_cold ? cold_va : hot_va) + (UINT32)sj.site.off * 4u;
+   UINT32 site_va = (sj.site.in_cold ? cold_va : body_va) + (UINT32)sj.site.off * 4u;
    INT64 disp = (INT64)(uintptr_t)sj.target - (INT64)site_va;
    if (disp < -0x02000000LL || disp >= 0x02000000LL || (disp & 3)) return false;
    buf_ptr[sj.site.off] = 0x48000000u | ((UINT32)disp & 0x03fffffcu);
@@ -1418,7 +1680,7 @@ struct Compiler {
   for (int i = 0; i < cold_branch_count; ++i) {
    ColdLongBranch &cb = cold_branches[i];
    if (cb.hot_branch_off >= hwords || cb.cold_target_off >= cwords) return false;
-   UINT32 site_va = hot_va + (UINT32)cb.hot_branch_off * 4u;
+   UINT32 site_va = body_va + (UINT32)cb.hot_branch_off * 4u;
    UINT32 tgt_va  = cold_va + (UINT32)cb.cold_target_off * 4u;
    INT64 disp = (INT64)tgt_va - (INT64)site_va;
    UINT32 insn = hot_buf_ptr[cb.hot_branch_off];
@@ -1436,7 +1698,7 @@ struct Compiler {
    UINT32 *src_buf = s.branch_to_stub.in_cold ? cold_buf_ptr : hot_buf_ptr;
    unsigned src_lim = s.branch_to_stub.in_cold ? cwords : hwords;
    if (s.branch_to_stub.off >= src_lim) return false;
-   UINT32 site_va = (s.branch_to_stub.in_cold ? cold_va : hot_va) + (UINT32)s.branch_to_stub.off * 4u;
+   UINT32 site_va = (s.branch_to_stub.in_cold ? cold_va : body_va) + (UINT32)s.branch_to_stub.off * 4u;
    UINT32 stub_va = cold_va + (UINT32)s.stub_off * 4u;
    INT64 disp = (INT64)stub_va - (INT64)site_va;
    if (disp < -32768LL || disp > 32764LL || (disp & 3)) return false;
@@ -1444,7 +1706,7 @@ struct Compiler {
    unsigned back_lim = s.branch_back.in_cold ? cwords : hwords;
    if (s.branch_back.off > back_lim) return false;
    UINT32 back_site_va = cold_va + (UINT32)s.back_jump_off * 4u;
-   UINT32 back_tgt_va  = (s.branch_back.in_cold ? cold_va : hot_va) + (UINT32)s.branch_back.off * 4u;
+   UINT32 back_tgt_va  = (s.branch_back.in_cold ? cold_va : body_va) + (UINT32)s.branch_back.off * 4u;
    INT64 back_disp = (INT64)back_tgt_va - (INT64)back_site_va;
    if (back_disp < -0x02000000LL || back_disp >= 0x02000000LL || (back_disp & 3)) return false;
    cold_buf_ptr[s.back_jump_off] = 0x48000000u | ((UINT32)back_disp & 0x03fffffcu);
@@ -1458,7 +1720,7 @@ struct Compiler {
     UINT32 *buf_ptr = ref.in_cold ? cold_buf_ptr : hot_buf_ptr;
     unsigned lim = ref.in_cold ? cwords : hwords;
     if (ref.off >= lim) return false;
-    UINT32 site_va = (ref.in_cold ? cold_va : hot_va) + (UINT32)ref.off * 4u;
+    UINT32 site_va = (ref.in_cold ? cold_va : body_va) + (UINT32)ref.off * 4u;
     INT64 disp = (INT64)tgt_va - (INT64)site_va;
     UINT32 insn = buf_ptr[ref.off];
     if ((insn >> 26) == 18u) {
@@ -1478,7 +1740,7 @@ struct Compiler {
     UINT32 *buf_ptr = ref.in_cold ? cold_buf_ptr : hot_buf_ptr;
     unsigned lim = ref.in_cold ? cwords : hwords;
     if (ref.off >= lim) return false;
-    UINT32 site_va = (ref.in_cold ? cold_va : hot_va) + (UINT32)ref.off * 4u;
+    UINT32 site_va = (ref.in_cold ? cold_va : body_va) + (UINT32)ref.off * 4u;
     INT64 disp = (INT64)tgt_va - (INT64)site_va;
     if (disp < -0x02000000LL || disp >= 0x02000000LL || (disp & 3)) return false;
     buf_ptr[ref.off] = (buf_ptr[ref.off] & ~0x03fffffcu) | ((UINT32)disp & 0x03fffffcu);
@@ -1492,7 +1754,7 @@ struct Compiler {
     UINT32 *buf_ptr = ref.in_cold ? cold_buf_ptr : hot_buf_ptr;
     unsigned lim = ref.in_cold ? cwords : hwords;
     if (ref.off >= lim) return false;
-    UINT32 site_va = (ref.in_cold ? cold_va : hot_va) + (UINT32)ref.off * 4u;
+    UINT32 site_va = (ref.in_cold ? cold_va : body_va) + (UINT32)ref.off * 4u;
     INT64 disp = (INT64)tgt_va - (INT64)site_va;
     if (disp < -0x02000000LL || disp >= 0x02000000LL || (disp & 3)) return false;
     buf_ptr[ref.off] = (buf_ptr[ref.off] & ~0x03fffffcu) | ((UINT32)disp & 0x03fffffcu);
@@ -1506,6 +1768,31 @@ struct Compiler {
    hot_buf_ptr[ras_push_off + 1] = d(24, 11, 11, (int)(stub_va & 0xffffu));
   }
 #endif
+#if SALVIA_CV1K_INDIRECT_PIC && SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
+  if (has_pic_stub) {
+   if (pic_exit_br0_off >= hwords || (unsigned)pic_way0_off + 3u >= hwords ||
+       pic_exit_blr_off >= cwords || pic_cold_way_off[1] >= cwords ||
+       pic_way0_stamp_off >= cwords || (unsigned)pic_learn_off + 2u >= cwords ||
+       pic_miss_br_off >= cwords)
+    return false;
+   UINT32 exit_va = cold_va + (UINT32)pic_exit_blr_off * 4u;
+   INT64 d0 = (INT64)exit_va - (INT64)(body_va + (UINT32)pic_exit_br0_off * 4u);
+   if (d0 < -32768LL || d0 > 32764LL || (d0 & 3)) return false;
+   hot_buf_ptr[pic_exit_br0_off] = (hot_buf_ptr[pic_exit_br0_off] & ~0xfffcu) | ((UINT32)d0 & 0xfffcu);
+#if !defined(_XBOX)
+   if (pic_exit_br1_off >= hwords) return false;
+   INT64 d1 = (INT64)exit_va - (INT64)(body_va + (UINT32)pic_exit_br1_off * 4u);
+   if (d1 < -32768LL || d1 > 32764LL || (d1 & 3)) return false;
+   hot_buf_ptr[pic_exit_br1_off] = (hot_buf_ptr[pic_exit_br1_off] & ~0xfffcu) | ((UINT32)d1 & 0xfffcu);
+#endif
+   INT64 dw1 = (INT64)(cold_va + (UINT32)pic_cold_way_off[1] * 4u) - (INT64)(body_va + (UINT32)(pic_way0_off + 2u) * 4u);
+   if (dw1 < -32768LL || dw1 > 32764LL || (dw1 & 3)) return false;
+   hot_buf_ptr[pic_way0_off + 2u] = 0x40820000u | ((UINT32)dw1 & 0xfffcu);
+   INT64 ds0 = (INT64)(cold_va + (UINT32)pic_way0_stamp_off * 4u) - (INT64)(body_va + (UINT32)(pic_way0_off + 3u) * 4u);
+   if (ds0 < -0x02000000LL || ds0 >= 0x02000000LL || (ds0 & 3)) return false;
+   hot_buf_ptr[pic_way0_off + 3u] = 0x48000000u | ((UINT32)ds0 & 0x03fffffcu);
+  }
+#endif
   for (int i = 0; i < pending_link_count; ++i) {
    PendingLinkSite &pl = pending_links[i];
    unsigned plim = pl.patch_ref.in_cold ? cwords : hwords;
@@ -1514,14 +1801,14 @@ struct Compiler {
    if (pl.patch_ref.off >= plim || pl.slow_ref.off >= slim || (unsigned)pl.ret_imm_ref.off + 1u >= rlim)
     return false;
   }
-  // Pass 2: commit LinkSites (all validations passed) and copy hot/cold buffers.
+  // Pass 2: commit LinkSites/PicSites (all validations passed) and copy hot/cold buffers.
 #if SALVIA_CV1K_STAMP_PROBE >= 1 && SALVIA_CV1K_SHADOW
   for (int i = 0; i < pending_link_count; ++i) {
    PendingLinkSite &pl = pending_links[i];
    UINT32 *patch_buf = pl.patch_ref.in_cold ? cold_buf_ptr : hot_buf_ptr;
    UINT32 *ret_buf   = pl.ret_imm_ref.in_cold ? cold_buf_ptr : hot_buf_ptr;
-   UINT32 *real_site = (pl.patch_ref.in_cold ? cold_dst : hot_dst) + pl.patch_ref.off;
-   UINT32 *real_slow = (pl.slow_ref.in_cold ? cold_dst : hot_dst) + pl.slow_ref.off;
+   UINT32 *real_site = (pl.patch_ref.in_cold ? cold_dst : body_dst) + pl.patch_ref.off;
+   UINT32 *real_slow = (pl.slow_ref.in_cold ? cold_dst : body_dst) + pl.slow_ref.off;
    INT32 slow_rel = (INT32)((char*)real_slow - (char*)real_site);
    patch_buf[pl.patch_ref.off] = 0x48000000u | ((UINT32)slow_rel & 0x03fffffcu);
    unsigned lid = 0;
@@ -1550,8 +1837,45 @@ struct Compiler {
    ret_buf[pl.ret_imm_ref.off]     = d(15, RET_REG, 0, (int)(ret_val >> 16));
    ret_buf[pl.ret_imm_ref.off + 1] = d(24, RET_REG, RET_REG, (int)(ret_val & 0xffffu));
   }
+#if SALVIA_CV1K_INDIRECT_PIC
+  if (has_pic_stub) {
+   unsigned pid = 0;
+   if (pic_sites && pic_site_count + 1u < (unsigned)MAX_PIC_SITES) {
+    pid = ++pic_site_count;
+    PicSite &ps = pic_sites[pid];
+    ps.way_check[0] = body_dst + pic_way0_off;
+    ps.way_hit[0]   = cold_dst + pic_way0_stamp_off;
+    for (int w = 1; w < PIC_WAYS; ++w) {
+     ps.way_check[w] = cold_dst + pic_cold_way_off[w];
+     ps.way_hit[w]   = cold_dst + pic_cold_way_off[w] + 3;
+    }
+    ps.miss_branch  = cold_dst + pic_miss_br_off;
+    ps.learn_target = cold_dst + pic_learn_off;
+    ps.src_sector   = (UINT8)sector;
+    ps.megamorphic  = 0;
+    for (int w = 0; w < PIC_WAYS; ++w) {
+     ps.way_target_pc[w]  = 0;
+     ps.way_dst_sector[w] = 0xFF;
+    }
+   }
+   UINT32 ret_val = pid ? (1u | 4u | (pid << 4)) : 1u;
+   cold_buf_ptr[pic_learn_off]     = d(15, RET_REG, 0, (int)(ret_val >> 16));
+   cold_buf_ptr[pic_learn_off + 1] = d(24, RET_REG, RET_REG, (int)(ret_val & 0xffffu));
+  }
 #endif
-  if (hwords && hot_dst) memcpy(hot_dst, hot_buf_ptr, (size_t)hwords * 4u);
+#endif
+  if (pre_words && hot_dst) {
+   UINT32 line1 = (hot_va & ~127u) + 128u;
+   UINT32 *p = hot_dst;
+   *p++ = d(15, 11, 0, (int)(line1 >> 16));       // lis  r11, hi(line1)
+   *p++ = d(24, 11, 11, (int)(line1 & 0xffffu));  // ori  r11, r11, lo(line1)
+   *p++ = x(0, 0, 11, 278);                       // dcbt 0, r11
+   for (unsigned k = 1; k < pre_lines; ++k) {
+    *p++ = d(14, 0, 0, (int)(k * 128u));          // li   r0, k*128
+    *p++ = x(0, 11, 0, 278);                      // dcbt r11, r0
+   }
+  }
+  if (hwords && body_dst) memcpy(body_dst, hot_buf_ptr, (size_t)hwords * 4u);
   if (cwords && cold_dst) memcpy(cold_dst, cold_buf_ptr, (size_t)cwords * 4u);
   return true;
  }
@@ -2297,7 +2621,10 @@ struct Compiler {
    if(call) { int pr=reg(G_PR,false); imm(pr,pc+4); dirty(pr); emit_ras_push(pc+4); }
    cycles+=((op&0xf0ff)==0x402b)?1:2;
    folded_slot=delay_instruction(slot);
-   if (folded_slot) finish_delay(false, true, op==0x000b);
+   if (folded_slot) {
+    if (op == 0x000b || !emit_indirect_pic(cycles))
+     finish_delay(false, true, op==0x000b);
+   }
    else { constant(SO(delay),pc+2); finish(pc+2,cycles,1,false,true); }
    ended=true; return true;
   }
@@ -2325,6 +2652,10 @@ static bool allocate()
  code_stamp=(UINT8*)drc_alloc_zero(STAMP_LINES);
 #endif
  link_sites=(LinkSite*)drc_alloc_zero((size_t)MAX_LINK_SITES*sizeof(LinkSite));
+#if SALVIA_CV1K_INDIRECT_PIC
+ pic_sites=(PicSite*)drc_alloc_zero((size_t)MAX_PIC_SITES*sizeof(PicSite));
+ pic_target_nodes=(PicTargetNode*)drc_alloc_zero((size_t)MAX_PIC_TARGET_NODES*sizeof(PicTargetNode));
+#endif
 #ifdef _XBOX
  code=xbox_code;
 #else
@@ -2332,6 +2663,9 @@ static bool allocate()
  if(code==MAP_FAILED)code=NULL;
 #endif
  if(!blocks || !lookup || !slot_sector || !slot_stores || !code || !link_sites
+#if SALVIA_CV1K_INDIRECT_PIC
+    || !pic_sites || !pic_target_nodes
+#endif
 #if SALVIA_FBNEO_DIAGNOSTICS
     || !slot_aot_state || !slot_gen
 #endif
@@ -2356,6 +2690,10 @@ static bool allocate()
   drc_free(code_stamp); code_stamp=NULL;
 #endif
   drc_free(link_sites); link_sites=NULL; link_site_count=0;
+#if SALVIA_CV1K_INDIRECT_PIC
+  drc_free(pic_sites); pic_sites=NULL; pic_site_count=0;
+  drc_free(pic_target_nodes); pic_target_nodes=NULL; pic_target_node_count=0;
+#endif
 #ifndef _XBOX
   if(code)munmap(code,CACHE_BYTES);
 #endif
@@ -2363,6 +2701,11 @@ static bool allocate()
  }
  link_site_count = 0;
  memset(link_target_head, 0, sizeof(link_target_head));
+#if SALVIA_CV1K_INDIRECT_PIC
+ pic_site_count = 0;
+ pic_target_node_count = 0;
+ memset(pic_target_head, 0, sizeof(pic_target_head));
+#endif
  ras_clear();
 #if SALVIA_CV1K_DYN_IC
  dyn_ic_reset();
@@ -2412,6 +2755,23 @@ static void arena_reuse_sector(unsigned sector)
    }
   }
  }
+#if SALVIA_CV1K_INDIRECT_PIC
+ if (pic_sites) {
+  for (unsigned i = 1; i <= pic_site_count; ++i) {
+   PicSite &ps = pic_sites[i];
+   if (!ps.way_check[0]) continue;
+   if (ps.src_sector == (UINT8)sector) {
+    ps.way_check[0] = NULL;
+    for (int w = 0; w < PIC_WAYS; ++w) ps.way_dst_sector[w] = 0xFF;
+   } else {
+    for (int w = 0; w < PIC_WAYS; ++w) {
+     if (ps.way_dst_sector[w] == (UINT8)sector)
+      pic_site_clear_way(ps, w);
+    }
+   }
+  }
+ }
+#endif
  // Handing this sector out again is the only way generated code is freed, so
  // every shadow record that named code in it stops answering from here.
 #if SALVIA_CV1K_SHADOW
@@ -2584,7 +2944,7 @@ static void compile(Block &block, UINT32 pc, const UINT16 *source)
   if(c.overflowed || c.exit_count>MAX_INSNS*3-3 || c.write_check_count>=MAX_INSNS-1 ||
      c.slow_mem_count>=MAX_INSNS-1 || c.cold_branch_count>=MAX_INSNS-1 ||
      c.hot_used()>MAX_WORDS-256 ||
-     c.exit_count*16 + c.slow_mem_count*20 + c.cold_branch_count*48 + 128 > MAX_COLD_WORDS) {
+     c.exit_count*16 + c.slow_mem_count*20 + c.cold_branch_count*48 + 192 > MAX_COLD_WORDS) {
    sh3_block_end_reason=END_WINDOW; break;
   } // reserve the largest instruction and exit
   UINT16 op=source[count];
@@ -2795,28 +3155,37 @@ static void compile(Block &block, UINT32 pc, const UINT16 *source)
   c.protect_code(block.words);
   unsigned hot_words = c.hot_used();
   unsigned cold_words = c.cold_used();
+  unsigned pre_lines = 0, pre_words = 0;
+  if (sizeof(void*) == 4 && sh3_code_prefetch_lines > 0 && hot_words > 32u) {
+   unsigned max_lines = (hot_words - 1u) >> 5;
+   pre_lines = (unsigned)sh3_code_prefetch_lines;
+   if (pre_lines > 3u) pre_lines = 3u;
+   if (pre_lines > max_lines) pre_lines = max_lines;
+   if (pre_lines) pre_words = 3u + (pre_lines - 1u) * 2u;
+  }
+  unsigned total_hot_words = hot_words + pre_words;
   unsigned hot_off = 0, cold_off = 0;
   unsigned saved_sector = cur_sector, saved_start = win_start, saved_hot = win_hot, saved_cold = win_cold, saved_end = win_end;
-  if(emit_ok && arena_alloc_block(hot_words, cold_words, hot_off, cold_off)) {
+  if(emit_ok && arena_alloc_block(total_hot_words, cold_words, hot_off, cold_off)) {
    UINT32 *hot_va = code + hot_off;
    UINT32 *cold_va = code + cold_off;
-   if(c.finalize(hot_va, cold_va, (UINT32)(uintptr_t)hot_va, (UINT32)(uintptr_t)cold_va, cur_sector)) {
+   if(c.finalize(hot_va, cold_va, (UINT32)(uintptr_t)hot_va, (UINT32)(uintptr_t)cold_va, cur_sector, pre_words, pre_lines)) {
     ++sh3_gen_blocks;
     for(int i=0;i<CAT_COUNT;i++)sh3_gen_words[i]+=c.cat_words[i];
     block.entry=(int (*)(Sh3PpcState*))hot_va;
-    last_hot_ptr = hot_va; last_hot_words = hot_words;
+    last_hot_ptr = hot_va; last_hot_words = total_hot_words;
     last_cold_ptr = cold_va; last_cold_words = cold_words;
     if(!s_in_aot_precompile) {
-     sync_code(hot_va, hot_va + hot_words);
+     sync_code(hot_va, hot_va + total_hot_words);
      if(cold_words) sync_code(cold_va, cold_va + cold_words);
     } else {
      if(hot_off < s_aot_sync_lo) s_aot_sync_lo = hot_off;
-     if(hot_off + hot_words > s_aot_sync_hi) s_aot_sync_hi = hot_off + hot_words;
+     if(hot_off + total_hot_words > s_aot_sync_hi) s_aot_sync_hi = hot_off + total_hot_words;
      if(cold_words) {
       if(cold_off < s_aot_sync_lo) s_aot_sync_lo = cold_off;
       if(cold_off + cold_words > s_aot_sync_hi) s_aot_sync_hi = cold_off + cold_words;
      }
-     s_aot_words_added += ((hot_words + 3u) & ~3u) + cold_words;
+     s_aot_words_added += ((total_hot_words + 3u) & ~3u) + cold_words;
     }
     if(win_end > sh3_drc_work.arena_peak) sh3_drc_work.arena_peak = win_end;
    } else if(cur_sector == saved_sector && win_start == saved_start) {
@@ -2875,6 +3244,9 @@ static void sh3_drc_mapping_changed(UINT32 start, UINT32 end, INT32 type)
   Sh3Ppc::ras_clear();
 #if SALVIA_CV1K_DYN_IC
   Sh3Ppc::dyn_ic_reset();
+#endif
+#if SALVIA_CV1K_INDIRECT_PIC
+  Sh3Ppc::pic_invalidate_all();
 #endif
  }
  const Sh3Ppc::RamWindow &ram=Sh3Ppc::ram_window;
@@ -2985,6 +3357,11 @@ static void sh3_drc_reset()
  Sh3Ppc::arena_reset_state();
  Sh3Ppc::link_site_count = 0;
  memset(Sh3Ppc::link_target_head, 0, sizeof(Sh3Ppc::link_target_head));
+#if SALVIA_CV1K_INDIRECT_PIC
+ Sh3Ppc::pic_site_count = 0;
+ Sh3Ppc::pic_target_node_count = 0;
+ memset(Sh3Ppc::pic_target_head, 0, sizeof(Sh3Ppc::pic_target_head));
+#endif
  Sh3Ppc::ras_clear();
 #if SALVIA_CV1K_DYN_IC
  Sh3Ppc::dyn_ic_reset();
@@ -3008,8 +3385,13 @@ static void sh3_drc_exit()
  sh3_ppc_state.code_stamp=NULL;
 #endif
  Sh3Ppc::drc_free(Sh3Ppc::link_sites); Sh3Ppc::link_sites=NULL; Sh3Ppc::link_site_count=0;
+#if SALVIA_CV1K_INDIRECT_PIC
+ Sh3Ppc::drc_free(Sh3Ppc::pic_sites); Sh3Ppc::pic_sites=NULL; Sh3Ppc::pic_site_count=0;
+ Sh3Ppc::drc_free(Sh3Ppc::pic_target_nodes); Sh3Ppc::pic_target_nodes=NULL; Sh3Ppc::pic_target_node_count=0;
+ memset(Sh3Ppc::pic_target_head, 0, sizeof(Sh3Ppc::pic_target_head));
+#endif
  Sh3Ppc::drc_enter=NULL;
- Sh3Ppc::shared_tail_pc=NULL; Sh3Ppc::shared_tail_nopc=NULL; Sh3Ppc::shared_rts_tail=NULL;
+ Sh3Ppc::shared_tail_pc=NULL; Sh3Ppc::shared_tail_nopc=NULL; Sh3Ppc::shared_rts_tail=NULL; Sh3Ppc::shared_shadow_lookup=NULL;
  Sh3Ppc::ras_clear();
 #if SALVIA_CV1K_DYN_IC
  Sh3Ppc::dyn_ic_reset();

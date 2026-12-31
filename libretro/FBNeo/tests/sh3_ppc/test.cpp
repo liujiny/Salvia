@@ -1277,6 +1277,151 @@ int main() {
   }
   printf("EDGE Level 1 COLD SPLIT (32KiB bi-dir windows / cold-in-cold stubs / multi-window rollover) PASS cases=%u\n", cs_cases);
  }
+ {
+  // 3-instruction xoris/cmplwi 4-way Polymorphic Inline Cache (PIC) + megamorphic
+  // degradation to DYN_IC + ROM direct jump + SMC/sector/mapping invalidation.
+  unsigned pic_cases = 0;
+  Sh3SetDrcReadMirror(NULL,0,0,0);
+  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_RAM);
+  Sh3SetDrcRam(NULL,0,0,0);
+  if (Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000)) return 87;
+  sh3_drc_reset();
+
+  // 1) 4-way polymorphic JSR @R5 + RTS learning, then 5th+6th targets degrade to megamorphic DYN_IC.
+  {
+   for (unsigned k = 0; k < 6; ++k) {
+    UINT16 *c = (UINT16*)(ram + 0x1900u + k * 0x20u);
+    c[0] = (UINT16)(0x7000u | (k + 1u));
+    c[1] = 0x000b;
+    c[2] = 0x0009;
+   }
+   UINT32 *tbl = (UINT32*)(ram + 0x4000u);
+   for (unsigned i = 0; i < 8; ++i) tbl[i] = 0x0c001900u + (i & 3u) * 0x20u;
+   UINT16 *p = (UINT16*)(ram + 0x1800u);
+   p[0] = 0x6566; p[1] = 0x450b; p[2] = 0x0009; p[3] = 0x4410; p[4] = 0x8bfa; p[5] = 0xffff;
+
+   state(1);
+   m_pc = 0x0c001800u; m_r[0] = 0; m_r[4] = 8; m_r[6] = 0x0c004000u; m_sh4_icount = 400;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 2000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 88;
+   if (got.pc != 0x0c00180au || got.r[0] != 20u) return 89;
+   if (Sh3Ppc::pic_site_count != 1u) return 90;
+   const Sh3Ppc::PicSite &ps = Sh3Ppc::pic_sites[1];
+   if (ps.megamorphic != 0) return 91;
+   for (int w = 0; w < 4; ++w) {
+    UINT32 exp_pc = 0x0c001900u + (UINT32)w * 0x20u;
+    if (ps.way_dst_sector[w] == 0xFF || ps.way_target_pc[w] != exp_pc) return 92;
+    if (ps.way_check[w][0] != (0x6ce00000u | (exp_pc >> 16))) return 93;
+    if (ps.way_check[w][1] != (0x28000000u | (exp_pc & 0xffffu))) return 94;
+   }
+
+   // Run 5th + 6th distinct targets through the SAME PIC site -> triggers megamorphic degradation to DYN_IC.
+   tbl[0] = 0x0c001980u; tbl[1] = 0x0c0019a0u; tbl[2] = 0x0c001900u;
+   tbl[3] = 0x0c0019a0u; tbl[4] = 0x0c001980u; tbl[5] = 0x0c001960u;
+   state(1);
+   m_pc = 0x0c001800u; m_r[0] = 0; m_r[4] = 6; m_r[6] = 0x0c004000u; m_sh4_icount = 400;
+   before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 2000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) return 95;
+   if (got.pc != 0x0c00180au || got.r[0] != 27u) return 96;
+   if (ps.megamorphic != 1) return 97;
+   INT32 exp_rel = (INT32)((char*)Sh3Ppc::shared_shadow_lookup - (char*)ps.miss_branch);
+   if (*ps.miss_branch != (0x48000000u | ((UINT32)exp_rel & 0x03fffffcu))) return 98;
+
+   // Single-target invalidation must reset way 0 xoris/cmplwi back to 0xFFFF sentinel.
+   Sh3Ppc::pic_invalidate_target_pc(0x0c001900u);
+   if (ps.way_dst_sector[0] != 0xFF || ps.way_check[0][0] != 0x6ce0ffffu || ps.way_check[0][1] != 0x2800ffffu) return 99;
+   ++pic_cases;
+  }
+
+  // 2) ROM direct-jump PIC (no stamp check) + mapping-change full invalidation.
+  {
+   sh3_drc_reset();
+   UINT8 *rom_buf = (UINT8*)calloc(1, 0x10000);
+   memset(rom_buf, 0xff, 0x10000);
+   Sh3MapMemory(rom_buf, 0x00000000, 0x0000ffff, MAP_ROM);
+   UINT16 *r0 = (UINT16*)(rom_buf + 0x1000u);
+   r0[0] = 0x452b; r0[1] = 0x0009;
+   UINT16 *r1 = (UINT16*)(rom_buf + 0x1040u);
+   r1[0] = 0x7003; r1[1] = 0x4410; r1[2] = 0x8bdc; r1[3] = 0xffff;
+   state(1);
+   m_pc = 0x00001000u; m_r[0] = 0; m_r[4] = 5; m_r[5] = 0x00001040u; m_sh4_icount = 200;
+   Sh3PpcState before = sh3_ppc_state;
+   memcpy(saved, ram, 0x10000);
+   sh3_drc_dispatch_impl<true, false>();
+   Sh3PpcState got = sh3_ppc_state;
+   memcpy(actual, ram, 0x10000);
+   sh3_ppc_state = before; memcpy(ram, saved, 0x10000);
+   unsigned wd = 0;
+   while (m_sh4_icount > got.icount && wd++ < 1000) step();
+   if (memcmp(&sh3_ppc_state, &got, sizeof(got)) != 0 || memcmp(ram, actual, 0x10000) != 0) { free(rom_buf); return 100; }
+   if (got.pc != 0x00001046u || got.r[0] != 15u) { free(rom_buf); return 101; }
+   if (Sh3Ppc::pic_site_count != 1u || Sh3Ppc::pic_sites[1].way_target_pc[0] != 0x00001040u) { free(rom_buf); return 102; }
+   Sh3MapMemory(ram, 0x00000000, 0x0000ffff, MAP_ROM);
+   free(rom_buf);
+   if (Sh3Ppc::pic_sites[1].way_dst_sector[0] != 0xFF || Sh3Ppc::pic_sites[1].way_check[0][0] != 0x6ce0ffffu) return 103;
+   ++pic_cases;
+  }
+  printf("EDGE 3-insn xoris/cmplwi 4-way PIC / megamorphic->DYN_IC / ROM-direct / invalidate PASS cases=%u\n", pic_cases);
+ }
+ {
+  // Entry dcbt code prefetch (SALVIA_CV1K_CODE_PREFETCH): default 0 emits no dcbt;
+  // 1 and 2 prepend 3/5-word dcbt prologues on long blocks (>32 / >64 words) while
+  // keeping self-loops, cross-buffer branches, and execution bit-exact.
+  unsigned pf_cases = 0;
+  Sh3SetDrcReadMirror(NULL,0,0,0);
+  Sh3MapMemory(ram,0x0c000000,0x0c00ffff,MAP_RAM);
+  Sh3SetDrcRam(NULL,0,0,0);
+  if (Sh3SetDrcRam(ram,0x0c000000,0x10000,0x10000)) return 104;
+  UINT16 *p = (UINT16*)(ram + 0x1b00u);
+  unsigned n = 0;
+  for (unsigned k = 0; k < 10; ++k) {
+   p[n++] = 0x6452; // mov.l @r5, r4
+   p[n++] = 0x304c; // add r4, r0
+   p[n++] = 0x7001; // add #1, r0
+  }
+  p[n++] = 0x4310; // dt r3
+  p[n++] = (UINT16)(0x8b00u | ((UINT8)(-(int)(n + 2)))); // bf 0x1b00
+  p[n++] = 0xffff;
+
+  Sh3Ppc::sh3_code_prefetch_lines = 0;
+  sh3_drc_reset();
+  Sh3Ppc::Block blk0;
+  Sh3Ppc::compile(blk0, 0x0c001b00u, p);
+  if (!blk0.entry || Sh3Ppc::last_hot_words <= 64u) return 105;
+  if (Sh3Ppc::last_hot_ptr[2] == 0x7c005a2cu) return 106;
+  ++pf_cases;
+
+  for (int pf = 1; pf <= 2; ++pf) {
+   Sh3Ppc::sh3_code_prefetch_lines = pf;
+   sh3_drc_reset();
+   Sh3Ppc::Block blkp;
+   Sh3Ppc::compile(blkp, 0x0c001b00u, p);
+   if (!blkp.entry) return 107;
+   if (Sh3Ppc::last_hot_ptr[2] != 0x7c005a2cu) return 108; // dcbt 0, r11
+   if (pf == 2 && Sh3Ppc::last_hot_ptr[4] != 0x7c0b022cu) return 109; // dcbt r11, r0
+   state(1);
+   *(UINT32*)(ram + 0x4000u) = 7u;
+   m_pc = 0x0c001b00u; m_r[0] = 0; m_r[3] = 4; m_r[5] = 0x0c004000u; m_sh4_icount = 400;
+   check();
+   ++pf_cases;
+  }
+  Sh3Ppc::sh3_code_prefetch_lines = SALVIA_CV1K_CODE_PREFETCH;
+  printf("EDGE SALVIA_CV1K_CODE_PREFETCH (0/1/2 lines dcbt prologue + self-loop) PASS cases=%u\n", pf_cases);
+ }
  Sh3SetDrcRam(NULL,0,0,0);
  printf("PASS %u cases compiled %u fallback %u\n",cases,compiled,fallback);
  Sh3Exit();return 0;
