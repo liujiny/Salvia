@@ -14,10 +14,19 @@
 
 #ifdef _XBOX
 #include <xtl.h>
+#include <ppcintrinsics.h>
+
+// Restore Xenon SMT normal thread priority (PowerPC "or 2,2,2") after YieldProcessor() ("or 31,31,31").
+#define BURN_RENDER_SMT_NORMAL() __emit(0x7C421378)
+// Xbox 360 timebase is 49.875 MHz (~50 ticks/us): 10000 ticks ~= 200 us.
+enum { BURN_RENDER_SPIN_TICKS = 10000 };
 
 class BURN_RENDER_ALIGN BurnRenderWorker {
 	HANDLE thread, ready, complete;
-	bool quitting, pending;
+	volatile LONG state;           // 0 = idle, 1 = work, 2 = quit
+	volatile LONG worker_sleeping;
+	volatile LONG waiter_sleeping;
+	bool pending;
 	INT32 top, bottom, index;
 	void (*draw)(INT32, INT32, INT32);
 
@@ -28,19 +37,40 @@ class BURN_RENDER_ALIGN BurnRenderWorker {
 		XSetThreadProcessor(GetCurrentThread(), worker->index * 2);
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 		for (;;) {
-			WaitForSingleObject(worker->ready, INFINITE);
-			if (worker->quitting) return 0;
+			if (worker->state == 0) {
+				unsigned int start_tb = __mftb32();
+				while (worker->state == 0 && (unsigned int)(__mftb32() - start_tb) < BURN_RENDER_SPIN_TICKS)
+					YieldProcessor();
+				BURN_RENDER_SMT_NORMAL();
+				while (worker->state == 0) {
+					worker->worker_sleeping = 1;
+					__sync();
+					if (worker->state == 0)
+						WaitForSingleObject(worker->ready, INFINITE);
+					worker->worker_sleeping = 0;
+				}
+			}
+			__lwsync();
+			if (worker->state == 2) return 0;
 			worker->draw(worker->top, worker->bottom, worker->index);
-			SetEvent(worker->complete);
+			__lwsync();
+			worker->state = 0;
+			__sync();
+			if (worker->waiter_sleeping)
+				SetEvent(worker->complete);
 		}
 	}
 
 public:
-	BurnRenderWorker() : thread(NULL), ready(NULL), complete(NULL), quitting(false), pending(false) {}
+	BurnRenderWorker() : thread(NULL), ready(NULL), complete(NULL), state(0),
+		worker_sleeping(0), waiter_sleeping(0), pending(false) {}
 	bool init(void (*callback)(INT32, INT32, INT32), INT32 workerIndex) {
 		index = workerIndex;
 		draw = callback;
-		quitting = pending = false;
+		state = 0;
+		worker_sleeping = 0;
+		waiter_sleeping = 0;
+		pending = false;
 		ready = CreateEvent(NULL, FALSE, FALSE, NULL);
 		complete = CreateEvent(NULL, FALSE, FALSE, NULL);
 		if (ready && complete) thread = CreateThread(NULL, 64 * 1024, run, this, 0, NULL);
@@ -54,33 +84,53 @@ public:
 		if (!thread) return false;
 		top = first; bottom = last;
 		pending = true;
-		SetEvent(ready);
+		__lwsync();
+		state = 1;
+		__sync();
+		if (worker_sleeping)
+			SetEvent(ready);
 		return true;
 	}
 	bool poll_complete() {
 		if (!pending) return true;
-		if (WaitForSingleObject(complete, 0) == WAIT_OBJECT_0) {
-			pending = false;
-			return true;
-		}
-		return false;
+		if (state != 0) return false;
+		__lwsync();
+		pending = false;
+		return true;
 	}
 	void finish() {
-		if (pending) {
-			WaitForSingleObject(complete, INFINITE);
-			pending = false;
+		if (!pending) return;
+		if (state != 0) {
+			unsigned int start_tb = __mftb32();
+			while (state != 0 && (unsigned int)(__mftb32() - start_tb) < BURN_RENDER_SPIN_TICKS)
+				YieldProcessor();
+			BURN_RENDER_SMT_NORMAL();
+			while (state != 0) {
+				waiter_sleeping = 1;
+				__sync();
+				if (state != 0)
+					WaitForSingleObject(complete, INFINITE);
+				waiter_sleeping = 0;
+			}
 		}
+		__lwsync();
+		pending = false;
 	}
 	void exit() {
 		if (!thread) return;
 		finish();
-		quitting = true;
+		__lwsync();
+		state = 2;
+		__sync();
 		SetEvent(ready);
 		WaitForSingleObject(thread, INFINITE);
 		CloseHandle(thread);
 		CloseHandle(ready);
 		CloseHandle(complete);
 		thread = ready = complete = NULL;
+		state = 0;
+		worker_sleeping = 0;
+		waiter_sleeping = 0;
 	}
 };
 

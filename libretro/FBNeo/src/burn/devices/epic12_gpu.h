@@ -1877,6 +1877,7 @@ struct Epic12StagHelperJob {
 };
 static Epic12StagHelperJob s_stag_helper = {0};
 static HANDLE s_stag_helper_thread = NULL;
+#define EPIC12_SMT_NORMAL() __emit(0x7C421378)
 
 static DWORD WINAPI epic12_stag_helper_proc(LPVOID)
 {
@@ -1885,6 +1886,7 @@ static DWORD WINAPI epic12_stag_helper_proc(LPVOID)
 		if (s_stag_helper.state < 0) break;
 		while (s_stag_helper.state > 0) {
 			if (s_stag_helper.state == 2) {
+				EPIC12_SMT_NORMAL();
 				if (s_stag_helper.mode == EPIC12_H_BATCH) {
 					for (int i = s_stag_helper.batch_first; i < s_stag_helper.batch_last; ++i) {
 						const Epic12StagBatchOp &op = s_stag_helper.batch_ops[i];
@@ -1916,6 +1918,7 @@ static DWORD WINAPI epic12_stag_helper_proc(LPVOID)
 				YieldProcessor();
 			}
 		}
+		EPIC12_SMT_NORMAL();
 	}
 	return 0;
 }
@@ -1941,6 +1944,7 @@ static inline void epic12_stag_helper_end_frame()
 {
 	if (s_stag_helper_thread) {
 		while (s_stag_helper.state == 2) { YieldProcessor(); }
+		EPIC12_SMT_NORMAL();
 		s_stag_helper.state = 0;
 		MemoryBarrier();
 	}
@@ -1965,6 +1969,7 @@ static void epic12_helper_dispatch_uploads(const Epic12UploadPageJob *jobs, int 
 		s_stag_helper.state = 2;
 		epic12_upload_page_range(jobs, 0, mid, atlas_bits, atlas_pitch, tiled, alpha_trim);
 		while (s_stag_helper.state == 2) { YieldProcessor(); }
+		EPIC12_SMT_NORMAL();
 		MemoryBarrier();
 		return;
 	}
@@ -2004,6 +2009,7 @@ static inline void epic12_staging_rasterize_blit(UINT32 *d_row, const UINT32 *s_
 		epic12_staging_rasterize_blit_core(d_row, s_row, dimx, half, EPIC12_VRAM_STRIDE,
 			flipx, transparent, tint_mode, lut_r, lut_g, lut_b, true);
 		while (s_stag_helper.state == 2) { YieldProcessor(); }
+		EPIC12_SMT_NORMAL();
 		MemoryBarrier();
 		return;
 	}
@@ -2227,6 +2233,7 @@ static inline void epic12_flush_stag_batch(Epic12StagBatchOp *batch, int &batch_
 				epic12_staging_rasterize_blit_core(op.d_row, op.s_row, op.w, half, EPIC12_VRAM_STRIDE,
 					op.flipx, op.trans, op.tint_mode, op.lut_r, op.lut_g, op.lut_b, true);
 				while (s_stag_helper.state == 2) { YieldProcessor(); }
+				EPIC12_SMT_NORMAL();
 				MemoryBarrier();
 				batch_n = 0;
 				return;
@@ -2278,6 +2285,7 @@ static inline void epic12_flush_stag_batch(Epic12StagBatchOp *batch, int &batch_
 				epic12_staging_rasterize_blit_core(upper.d_row, upper.s_row, upper.w, upper.h,
 					upper.s_step, 0, 0, 0, upper.lut_r, upper.lut_g, upper.lut_b, true);
 			while (s_stag_helper.state == 2) { YieldProcessor(); }
+			EPIC12_SMT_NORMAL();
 			MemoryBarrier();
 			batch_n = 0;
 			return;
@@ -2583,6 +2591,7 @@ static inline int epic12_gpu_staging_stream(UINT32 start_addr)
                 s_stag_helper.state = 2;
                 epic12_staging_draw_column_rows(m_bitmaps, destination, columns, 0, columns.height/2);
                 while (s_stag_helper.state == 2) { YieldProcessor(); }
+                EPIC12_SMT_NORMAL();
                 MemoryBarrier();
             } else
 #endif
@@ -2621,6 +2630,7 @@ static inline int epic12_gpu_staging_stream(UINT32 start_addr)
 					s_stag_helper.state = 2;
 					epic12_staging_repeat16_core(d_row, s_row, half, EPIC12_VRAM_STRIDE, step_count, tint_mode, no_ov);
 					while (s_stag_helper.state == 2) { YieldProcessor(); }
+					EPIC12_SMT_NORMAL();
 					MemoryBarrier();
 				} else
 #endif
