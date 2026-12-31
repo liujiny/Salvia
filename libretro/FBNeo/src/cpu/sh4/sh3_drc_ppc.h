@@ -288,14 +288,21 @@ struct RamWindow {
 };
 static RamWindow ram_window;
 #ifdef _XBOX
-// The XEX's static data is executable, as used by the existing PPC cores.
-// XPhysicalAlloc and the CRT heap must not be used for generated instructions.
+// Dedicated executable uninitialized section (/SECTION:.jitc,ERW):
+// isolates 32 MiB JIT code from .data globals with proper ERW flags and 0 raw file bytes.
+#pragma bss_seg(".jitc")
 static __declspec(align(128)) UINT32 xbox_code[CACHE_BYTES / 4];
+#pragma bss_seg()
+static inline void *drc_alloc_zero(size_t n) { return BurnLargeAlloc(n); }
+static inline void  drc_free(void *p) { BurnLargeFree(p); }
 static __declspec(naked) void invalidate_line(int offset, const void *base)
 {
  __asm { icbi r3, r4 }
  __asm { blr }
 }
+#else
+static inline void *drc_alloc_zero(size_t n) { return calloc(1, n); }
+static inline void  drc_free(void *p) { free(p); }
 #endif
 
 static void sync_code(UINT32 *begin, UINT32 *end)
@@ -2302,22 +2309,22 @@ static bool allocate()
 {
  if (failed) return false;
  if (blocks) return true;
- blocks=(Block*)calloc(TABLE_SIZE,sizeof(Block));
- lookup=(Lookup*)calloc(CACHE_SETS,sizeof(Lookup));
+ blocks=(Block*)drc_alloc_zero((size_t)TABLE_SIZE*sizeof(Block));
+ lookup=(Lookup*)drc_alloc_zero((size_t)CACHE_SETS*sizeof(Lookup));
  slot_sector=(UINT8*)malloc(TABLE_SIZE);
  if(slot_sector)memset(slot_sector,0xFF,TABLE_SIZE); // no slot has code yet
  slot_stores=(UINT8*)calloc(TABLE_SIZE,1);
 #if SALVIA_FBNEO_DIAGNOSTICS
  slot_aot_state=(UINT8*)calloc(TABLE_SIZE,1);
- slot_gen=(UINT32*)calloc(TABLE_SIZE,sizeof(UINT32));
+ slot_gen=(UINT32*)drc_alloc_zero((size_t)TABLE_SIZE*sizeof(UINT32));
 #endif
 #if SALVIA_CV1K_SHADOW
- shadow=(Shadow*)calloc(CACHE_SETS,sizeof(Shadow));
+ shadow=(Shadow*)drc_alloc_zero((size_t)CACHE_SETS*sizeof(Shadow));
 #endif
 #if SALVIA_CV1K_STAMP_PROBE
- code_stamp=(UINT8*)calloc(STAMP_LINES,1);
+ code_stamp=(UINT8*)drc_alloc_zero(STAMP_LINES);
 #endif
- link_sites=(LinkSite*)calloc(MAX_LINK_SITES,sizeof(LinkSite));
+ link_sites=(LinkSite*)drc_alloc_zero((size_t)MAX_LINK_SITES*sizeof(LinkSite));
 #ifdef _XBOX
  code=xbox_code;
 #else
@@ -2335,20 +2342,20 @@ static bool allocate()
     || !code_stamp
 #endif
     ) {
-  free(blocks); blocks=NULL; free(lookup); lookup=NULL;
+  drc_free(blocks); blocks=NULL; drc_free(lookup); lookup=NULL;
   free(slot_sector); slot_sector=NULL;
   free(slot_stores); slot_stores=NULL;
 #if SALVIA_FBNEO_DIAGNOSTICS
   free(slot_aot_state); slot_aot_state=NULL;
-  free(slot_gen); slot_gen=NULL;
+  drc_free(slot_gen); slot_gen=NULL;
 #endif
 #if SALVIA_CV1K_SHADOW
-  free(shadow); shadow=NULL;
+  drc_free(shadow); shadow=NULL;
 #endif
 #if SALVIA_CV1K_STAMP_PROBE
-  free(code_stamp); code_stamp=NULL;
+  drc_free(code_stamp); code_stamp=NULL;
 #endif
-  free(link_sites); link_sites=NULL; link_site_count=0;
+  drc_free(link_sites); link_sites=NULL; link_site_count=0;
 #ifndef _XBOX
   if(code)munmap(code,CACHE_BYTES);
 #endif
@@ -2985,22 +2992,22 @@ static void sh3_drc_reset()
 }
 static void sh3_drc_exit()
 {
- free(Sh3Ppc::blocks); Sh3Ppc::blocks=NULL;
- free(Sh3Ppc::lookup); Sh3Ppc::lookup=NULL;
+ Sh3Ppc::drc_free(Sh3Ppc::blocks); Sh3Ppc::blocks=NULL;
+ Sh3Ppc::drc_free(Sh3Ppc::lookup); Sh3Ppc::lookup=NULL;
  free(Sh3Ppc::slot_sector); Sh3Ppc::slot_sector=NULL;
  free(Sh3Ppc::slot_stores); Sh3Ppc::slot_stores=NULL;
 #if SALVIA_FBNEO_DIAGNOSTICS
  free(Sh3Ppc::slot_aot_state); Sh3Ppc::slot_aot_state=NULL;
- free(Sh3Ppc::slot_gen); Sh3Ppc::slot_gen=NULL;
+ Sh3Ppc::drc_free(Sh3Ppc::slot_gen); Sh3Ppc::slot_gen=NULL;
 #endif
 #if SALVIA_CV1K_SHADOW
- free(Sh3Ppc::shadow); Sh3Ppc::shadow=NULL;
+ Sh3Ppc::drc_free(Sh3Ppc::shadow); Sh3Ppc::shadow=NULL;
 #endif
 #if SALVIA_CV1K_STAMP_PROBE
- free(Sh3Ppc::code_stamp); Sh3Ppc::code_stamp=NULL;
+ Sh3Ppc::drc_free(Sh3Ppc::code_stamp); Sh3Ppc::code_stamp=NULL;
  sh3_ppc_state.code_stamp=NULL;
 #endif
- free(Sh3Ppc::link_sites); Sh3Ppc::link_sites=NULL; Sh3Ppc::link_site_count=0;
+ Sh3Ppc::drc_free(Sh3Ppc::link_sites); Sh3Ppc::link_sites=NULL; Sh3Ppc::link_site_count=0;
  Sh3Ppc::drc_enter=NULL;
  Sh3Ppc::shared_tail_pc=NULL; Sh3Ppc::shared_tail_nopc=NULL; Sh3Ppc::shared_rts_tail=NULL;
  Sh3Ppc::ras_clear();
