@@ -13,6 +13,9 @@
 #include <string/stdstring.h>
 #include "libretro-deps/libFLAC/include/FLAC/all.h"
 #include "log.h"
+#if defined(_XBOX) || defined(_XBOX360)
+#include <xtl.h>
+#endif
 /*#define LOG_LOAD */
 
 
@@ -161,6 +164,105 @@ static struct hard_disk_file *disk_handle[4];
 
 /* system BIOS */
 static int system_bios;
+
+#if defined(_XBOX) || defined(_XBOX360)
+#define MAME_XBOX_LARGE_SLOTS	256
+#define MAME_XBOX_KIND_XPHYS	1
+#define MAME_XBOX_KIND_VALLOC	2
+
+struct mame_xbox_large_entry
+{
+	void *ptr;
+	UINT8 kind;
+};
+
+static struct mame_xbox_large_entry mame_xbox_large[MAME_XBOX_LARGE_SLOTS];
+
+static void *mame_xbox_alloc(size_t bytes)
+{
+	const size_t mb16 = (size_t)16u << 20;
+	const size_t kb64 = (size_t)64u << 10;
+	void *p = NULL;
+	UINT8 kind = 0;
+	int i, slot = -1;
+
+	if (bytes >= ((size_t)8u << 20))
+	{
+		size_t aligned16 = (bytes + mb16 - 1) & ~(mb16 - 1);
+		p = XPhysicalAlloc(aligned16, MAXULONG_PTR, mb16, PAGE_READWRITE | MEM_16MB_PAGES);
+		if (p)
+			kind = MAME_XBOX_KIND_XPHYS;
+	}
+	if (!p && bytes >= ((size_t)256u << 10))
+	{
+		size_t aligned64 = (bytes + kb64 - 1) & ~(kb64 - 1);
+		p = XPhysicalAlloc(aligned64, MAXULONG_PTR, kb64, PAGE_READWRITE | MEM_LARGE_PAGES);
+		if (p)
+			kind = MAME_XBOX_KIND_XPHYS;
+		else
+		{
+			p = VirtualAlloc(NULL, aligned64, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+			if (p)
+				kind = MAME_XBOX_KIND_VALLOC;
+		}
+	}
+	if (p)
+	{
+		for (i = 0; i < MAME_XBOX_LARGE_SLOTS; i++)
+		{
+			if (mame_xbox_large[i].ptr == NULL)
+			{
+				slot = i;
+				break;
+			}
+		}
+		if (slot >= 0)
+		{
+			mame_xbox_large[slot].ptr = p;
+			mame_xbox_large[slot].kind = kind;
+			return p;
+		}
+		if (kind == MAME_XBOX_KIND_XPHYS)
+			XPhysicalFree(p);
+		else
+			VirtualFree(p, 0, MEM_RELEASE);
+	}
+	return malloc(bytes);
+}
+
+void mame_xbox_free(void *ptr)
+{
+	int i;
+
+	if (!ptr)
+		return;
+	for (i = 0; i < MAME_XBOX_LARGE_SLOTS; i++)
+	{
+		if (mame_xbox_large[i].ptr == ptr)
+		{
+			UINT8 kind = mame_xbox_large[i].kind;
+			mame_xbox_large[i].ptr = NULL;
+			mame_xbox_large[i].kind = 0;
+			if (kind == MAME_XBOX_KIND_XPHYS)
+				XPhysicalFree(ptr);
+			else
+				VirtualFree(ptr, 0, MEM_RELEASE);
+			return;
+		}
+	}
+	free(ptr);
+}
+#else
+static void *mame_xbox_alloc(size_t bytes)
+{
+	return malloc(bytes);
+}
+
+void mame_xbox_free(void *ptr)
+{
+	free(ptr);
+}
+#endif
 
 
 /***************************************************************************
@@ -632,7 +734,7 @@ int new_memory_region(int num, size_t length, UINT32 flags)
     if (num < MAX_MEMORY_REGIONS)
     {
         Machine->memory_region[num].length = length;
-        Machine->memory_region[num].base = malloc(length);
+        Machine->memory_region[num].base = mame_xbox_alloc(length);
         return (Machine->memory_region[num].base == NULL) ? 1 : 0;
     }
     else
@@ -644,7 +746,7 @@ int new_memory_region(int num, size_t length, UINT32 flags)
                 Machine->memory_region[i].length = length;
                 Machine->memory_region[i].type = num;
                 Machine->memory_region[i].flags = flags;
-                Machine->memory_region[i].base = malloc(length);
+                Machine->memory_region[i].base = mame_xbox_alloc(length);
                 return (Machine->memory_region[i].base == NULL) ? 1 : 0;
             }
         }
@@ -664,7 +766,7 @@ void free_memory_region(int num)
 
 	if (num < MAX_MEMORY_REGIONS)
 	{
-		free(Machine->memory_region[num].base);
+		mame_xbox_free(Machine->memory_region[num].base);
 		memset(&Machine->memory_region[num], 0, sizeof(Machine->memory_region[num]));
 	}
 	else
@@ -673,7 +775,7 @@ void free_memory_region(int num)
 		{
 			if (Machine->memory_region[i].type == num)
 			{
-				free(Machine->memory_region[i].base);
+				mame_xbox_free(Machine->memory_region[i].base);
 				memset(&Machine->memory_region[i], 0, sizeof(Machine->memory_region[i]));
 				return;
 			}
@@ -916,7 +1018,7 @@ void bitmap_free(struct mame_bitmap *bitmap)
 
 void *auto_malloc(size_t size)
 {
-	void *result = malloc(size);
+	void *result = mame_xbox_alloc(size);
 	if (result)
 	{
 		struct malloc_info *info;
@@ -966,7 +1068,7 @@ void auto_free(void)
 	while (malloc_list_index > 0 && malloc_list[malloc_list_index - 1].tag >= tag)
 	{
 		struct malloc_info *info = &malloc_list[--malloc_list_index];
-		free(info->ptr);
+		mame_xbox_free(info->ptr);
 	}
 }
 
@@ -988,7 +1090,7 @@ void auto_free_ptr(void *ptr)
 	for (i = malloc_list_index - 1; i >= 0; i--)
 		if (malloc_list[i].ptr == ptr)
 		{
-			free(ptr);
+			mame_xbox_free(ptr);
 			memmove(&malloc_list[i], &malloc_list[i + 1], (malloc_list_index - i - 1) * sizeof(malloc_list[0]));
 			malloc_list_index--;
 			return;

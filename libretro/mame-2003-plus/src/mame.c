@@ -430,7 +430,7 @@ static int run_machine(void)
 						   the size of the regions freed */
 						for (i = 0; i < memory_region_length(region); i++)
 							memory_region(region)[i] = mame_rand_video();
-						free(Machine->memory_region[region].base);
+						mame_xbox_free(Machine->memory_region[region].base);
 						Machine->memory_region[region].base = 0;
 					}
 

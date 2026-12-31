@@ -423,6 +423,7 @@ size_t memory_region_length(int num);
 /* number, or one of the REGION_XXX identifiers defined above */
 int new_memory_region(int num, size_t length, UINT32 flags);
 void free_memory_region(int num);
+void mame_xbox_free(void *ptr);
 
 /* common coin counter helpers */
 #define COIN_COUNTERS	8	/* total # of coin counters */
